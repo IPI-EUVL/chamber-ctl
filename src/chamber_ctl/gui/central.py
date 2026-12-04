@@ -723,20 +723,28 @@ class CentralGUI:
 
 		exposure_tab = ttk.Frame(workspace)
 		workspace.add(exposure_tab, text=ACQUISITION_WORKSPACE_TABS[0])
+		exposure_comp = None
 		try:
-			comp = ExposureControllerGUI(
+			exposure_comp = ExposureControllerGUI(
 				exposure_tab,
 				own_window=False,
 				source_options_provider=self.__configured_sources,
 			)
-			self.__register_component("Acquisition / Exposure", comp, "close")
+			self.__register_component("Acquisition / Exposure", exposure_comp, "close")
 		except Exception as exc:
 			self.__add_error_content(exposure_tab, "Exposure", exc)
 
 		diagnostics_tab = ttk.Frame(workspace)
 		workspace.add(diagnostics_tab, text=ACQUISITION_WORKSPACE_TABS[1])
 		try:
-			comp = AcquisitionGUI(diagnostics_tab, own_window=False, data_path=DEFAULT_DATA_PATH)
+			comp = AcquisitionGUI(
+				diagnostics_tab,
+				own_window=False,
+				data_path=DEFAULT_DATA_PATH,
+				diagnostic_calibration_provider=(
+					None if exposure_comp is None else exposure_comp.get_control_source_calibration
+				),
+			)
 			self.__register_component("Acquisition / Capture Diagnostics", comp, "close")
 		except Exception as exc:
 			self.__add_error_content(diagnostics_tab, "Capture Diagnostics", exc)

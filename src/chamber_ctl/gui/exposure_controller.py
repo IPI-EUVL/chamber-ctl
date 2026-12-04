@@ -333,6 +333,14 @@ class ExposureControllerGUI():
         except ValueError:
             return SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)
 
+    def get_control_source_calibration(self) -> SourceCalibrationBinding | None:
+        source_key = self.__control_source_key()
+        return next(
+            (binding for binding in self.__source_calibrations if binding.source_key == source_key),
+            None,
+        )
+
+
     def __refresh_observer_live_sources(self) -> None:
         handle = getattr(self, "_ExposureControllerGUI__subsystem", None)
         if handle is None:
@@ -433,12 +441,16 @@ class ExposureControllerGUI():
     def __update_live_status(self):
         laser_status = None
         acquisition_status = self.__get_acquisition_status()
-        dose_value = self.__dose_kv.value if self.__dose_kv is not None else None
-        if dose_value is None and acquisition_status is not None:
-            dose_value = acquisition_status.get("accumulated_dose_mj_cm2")
-        time_value = self.__time_kv.value if self.__time_kv is not None else None
-        if time_value is None and acquisition_status is not None:
-            time_value = acquisition_status.get("transmitting_runtime_seconds")
+        dose_value = (
+            acquisition_status.get("accumulated_dose_mj_cm2")
+            if acquisition_status is not None
+            else (self.__dose_kv.value if self.__dose_kv is not None else None)
+        )
+        time_value = (
+            acquisition_status.get("transmitting_runtime_seconds")
+            if acquisition_status is not None
+            else (self.__time_kv.value if self.__time_kv is not None else None)
+        )
         self.__refresh_observer_live_sources()
         self.__update_live_source_rows(dose_value, time_value)
         live_status = dict(acquisition_status or {})

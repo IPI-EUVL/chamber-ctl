@@ -136,14 +136,14 @@ def test_exposure_status_preserves_zero_runtime_from_acquisition_status() -> Non
     assert status["transmitting_runtime_seconds"] == 0.0
 
 
-def test_exposure_live_labels_fall_back_to_acquisition_status_metrics() -> None:
+def test_exposure_live_labels_prefer_acquisition_status_metrics() -> None:
     gui = object.__new__(ExposureControllerGUI)
     gui._ExposureControllerGUI__acquisition_status_kv = _Value(
         b'{"state":"running","accumulated_dose_mj_cm2":2.5,"transmitting_runtime_seconds":0.0,'
         b'"dose_rate_mj_cm2_s":1.25,"dose_rate_window_seconds":0.5}'
     )
-    gui._ExposureControllerGUI__dose_kv = _Value(None)
-    gui._ExposureControllerGUI__time_kv = _Value(None)
+    gui._ExposureControllerGUI__dose_kv = _Value(0.0)
+    gui._ExposureControllerGUI__time_kv = _Value(99.0)
     gui._ExposureControllerGUI__status_dose_value = _Label()
     gui._ExposureControllerGUI__status_time_value = _Label()
     gui._ExposureControllerGUI__live_dose_text = _Value(None)
@@ -175,6 +175,17 @@ def test_exposure_live_labels_fall_back_to_acquisition_status_metrics() -> None:
     assert gui._ExposureControllerGUI__live_dose_rate_text.value == "1.250 mJ/cm2/s"
     assert gui._ExposureControllerGUI__live_dose_rate_window_text.value == "500 ms rolling"
     assert gui._ExposureControllerGUI__live_runtime_text.value == "Transmitting time: 0.00 s"
+
+    # The legacy scalar still publishes zero for an uncalibrated diagnostic;
+    # the structured status must preserve the distinction from measured zero.
+    gui._ExposureControllerGUI__acquisition_status_kv.value = (
+        b'{"state":"diagnostic_running","accumulated_dose_mj_cm2":null,'
+        b'"transmitting_runtime_seconds":0.0,"dose_rate_mj_cm2_s":null}'
+    )
+    gui._ExposureControllerGUI__update_live_status()
+
+    assert gui._ExposureControllerGUI__live_dose_text.value == "N/A"
+    assert gui._ExposureControllerGUI__live_dose_rate_text.value == "N/A"
 
 
 def test_exposure_subscribes_to_source_qualified_observer_live_values() -> None:
@@ -229,3 +240,14 @@ def test_exposure_renders_control_and_default_observer_live_rows(monkeypatch) ->
         "1.25 s",
     ]
     assert all(label.visible for label in observer_labels)
+
+def test_exposure_exposes_the_control_sources_selected_calibration() -> None:
+    source = SourceKey("red_pitaya", "red-pitaya")
+    binding = SourceCalibrationBinding(source.source_kind, source.source_id, uuid.uuid4(), 1)
+    gui = object.__new__(ExposureControllerGUI)
+    gui._ExposureControllerGUI__source_calibrations = (binding,)
+    gui._ExposureControllerGUI__acquisition_status_kv = _Value(
+        b'{"source_kind":"red_pitaya","source_id":"red-pitaya"}'
+    )
+
+    assert gui.get_control_source_calibration() == binding

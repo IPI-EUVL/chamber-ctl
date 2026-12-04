@@ -29,6 +29,7 @@ class LiveDoseAccumulator:
         *,
         maximum_runtime_gap_seconds: float = 0.25,
         dose_rate_window_seconds: float = 0.5,
+        allow_sequence_gaps: bool = False,
     ) -> None:
         if maximum_runtime_gap_seconds <= 0:
             raise ValueError("maximum_runtime_gap_seconds must be positive.")
@@ -37,6 +38,7 @@ class LiveDoseAccumulator:
         self.calibration = calibration
         self.maximum_runtime_gap_ns = int(maximum_runtime_gap_seconds * 1e9)
         self.dose_rate_window_ns = int(dose_rate_window_seconds * 1e9)
+        self.allow_sequence_gaps = bool(allow_sequence_gaps)
         self.reset()
 
     def reset(self) -> None:
@@ -78,7 +80,13 @@ class LiveDoseAccumulator:
                 self.dose_rate_mj_cm2_s,
             )
         if report.sequence > self._expected_sequence:
-            raise PulseSequenceGap(f"Pulse sequence gap: expected {self._expected_sequence}, received {report.sequence}.")
+            if not self.allow_sequence_gaps:
+                raise PulseSequenceGap(f"Pulse sequence gap: expected {self._expected_sequence}, received {report.sequence}.")
+            self._expected_sequence = report.sequence
+            self._previous_monotonic_ns = None
+            self._previous_was_running_and_transmitting = False
+            self._dose_rate_samples.clear()
+            self.dose_rate_mj_cm2_s = None
 
         pulse_dose = self.calibration.dose_for_integral(report.analysis.integral_volt_seconds)
         current_valid = self._running and self._transmitting

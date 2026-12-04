@@ -10,6 +10,28 @@ published by the EUV Acquisition Controller. It supports idle-only continuous
 and one-shot diagnostic captures, manual flush and stop, and remote simulator
 fault controls when the connected acquisition source advertises them.
 
+For calibrated live dose and dose rate, select the capture source's calibration
+before starting the diagnostic. In **Acquisition → Exposure**, open
+**Acquisition Sources → Configure...**, choose `red_pitaya/red-pitaya` and its
+calibration profile revision, click **Add or update**, then **Save**. The source
+editor requires one source marked **Use this source for default analysis**.
+Return to **Capture Diagnostics** and click **Start Continuous** or **One Shot**;
+an exposure does not need to be started or queued. The diagnostic uses the
+selected capture source's calibration even if another source is the default
+for post-exposure analysis.
+
+Diagnostic dose accumulates from calibrated pulse reports, and the dose-rate
+display uses a 500 ms rolling window. Transmitting time remains zero because a
+diagnostic is not an exposure. Without a calibration selection, waveforms and
+capture-integrity monitoring remain available, while dose and dose rate show
+**N/A** and the status says **dose calibration unavailable**. The rate also
+becomes unavailable when no fresh pulse arrives within its rolling window.
+
+The selection is kept in the current GUI session; select it again after reopening
+the GUI. A diagnostic takes its calibration when it starts, so stop and restart
+the diagnostic after changing the selection. Command-line and standalone
+diagnostics do not currently supply a calibration selection.
+
 The same operations are available through DDS from the command line:
 
 ```powershell

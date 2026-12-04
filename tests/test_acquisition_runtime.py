@@ -105,6 +105,20 @@ def test_live_accumulator_deduplicates_replays_and_rejects_sequence_gaps() -> No
         accumulator.ingest(_report(session_id, 2, 20_000_000))
 
 
+def test_live_accumulator_can_resynchronize_observed_dose_after_a_sequence_gap() -> None:
+    accumulator = LiveDoseAccumulator(_profile(), allow_sequence_gaps=True)
+    session_id = uuid.uuid4()
+
+    first = accumulator.ingest(_report(session_id, 0, 0))
+    after_gap = accumulator.ingest(_report(session_id, 2, 500_000_000))
+    resumed = accumulator.ingest(_report(session_id, 3, 1_000_000_000))
+
+    assert after_gap.accumulated_dose_mj_cm2 == pytest.approx(2 * first.pulse_dose_mj_cm2)
+    assert after_gap.dose_rate_mj_cm2_s is None
+    assert resumed.accumulated_dose_mj_cm2 == pytest.approx(3 * first.pulse_dose_mj_cm2)
+    assert resumed.dose_rate_mj_cm2_s == pytest.approx(2 * first.pulse_dose_mj_cm2)
+
+
 def test_live_accumulator_records_unexpected_positive_dose_and_ignores_negative_noise() -> None:
     accumulator = LiveDoseAccumulator(_profile())
     session_id = uuid.uuid4()

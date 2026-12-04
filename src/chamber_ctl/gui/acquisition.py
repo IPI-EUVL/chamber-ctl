@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
@@ -18,6 +19,7 @@ from chamber_ctl import ECS_IP
 from chamber_ctl.data.acquisition_preview import AcquisitionPreview
 from chamber_ctl.data.capture_cadence import DecodedLiveCadence, decode_live_cadence
 from chamber_ctl.data.capture_cadence_graph import ensure_capture_cadence_graph
+from chamber_ctl.data.calibration import SourceCalibrationBinding
 from chamber_ctl.gui.capture_cadence_plot import show_capture_cadence_figure
 from chamber_ctl.interfaces.capture_cadence_interface import CaptureCadenceChart
 from chamber_ctl.interfaces.scope_interface import PhosphorScopeTk
@@ -283,6 +285,8 @@ def acquisition_status_detail(status: dict) -> str:
             f"{mode}; {reports} pulse report(s); {transferred} snapshot(s) transferred; "
             f"{pending} pending"
         )
+        if status.get("diagnostic_dose_calibrated") is False:
+            detail += "; dose calibration unavailable"
         error = status.get("diagnostic_error")
         return detail if not error else f"{detail}; {error}"
     if state in {"running", "finalizing"}:
@@ -345,10 +349,12 @@ class AcquisitionGUI:
         own_window: bool = True,
         dds_ip: str = ECS_IP,
         data_path: str | None = None,
+        diagnostic_calibration_provider: Callable[[], SourceCalibrationBinding | None] | None = None,
     ) -> None:
         self.__root = root
         self.__own_window = own_window
         self.__data_path = data_path
+        self.__diagnostic_calibration_provider = diagnostic_calibration_provider
         self.__run = True
         self.__dds_connected = False
         self.__status: dict | None = None
@@ -765,10 +771,30 @@ class AcquisitionGUI:
         self.__work_queue.put(("event", (action, event_name, payload, label, timeout_seconds)))
 
     def __start_continuous(self) -> None:
-        self.__queue_event("start", DIAGNOSTIC_EVENTS["start"], bytes(), "Continuous diagnostic", 45.0)
+        self.__queue_event(
+            "start",
+            DIAGNOSTIC_EVENTS["start"],
+            self.__diagnostic_calibration_payload(),
+            "Continuous diagnostic",
+            45.0,
+        )
 
     def __one_shot(self) -> None:
-        self.__queue_event("one_shot", DIAGNOSTIC_EVENTS["one_shot"], bytes(), "One-shot diagnostic", 75.0)
+        self.__queue_event(
+            "one_shot",
+            DIAGNOSTIC_EVENTS["one_shot"],
+            self.__diagnostic_calibration_payload(),
+            "One-shot diagnostic",
+            75.0,
+        )
+
+    def __diagnostic_calibration_payload(self) -> bytes:
+        if self.__diagnostic_calibration_provider is None:
+            return bytes()
+        binding = self.__diagnostic_calibration_provider()
+        if binding is None:
+            return bytes()
+        return json.dumps(binding.to_dict(), separators=(",", ":")).encode("utf-8")
 
     def __flush(self) -> None:
         self.__queue_event("flush", DIAGNOSTIC_EVENTS["flush"], bytes(), "Diagnostic flush", 20.0)

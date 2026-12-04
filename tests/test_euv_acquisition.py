@@ -916,16 +916,24 @@ def test_unsolicited_digitizer_stop_fails_diagnostic_with_original_reason() -> N
     assert "Pulse clipping threshold exceeded" in subsystem._diagnostic.terminal_error
 
 
-def test_ambiguous_diagnostic_start_remains_owned_and_is_stopped_after_reconnect() -> None:
+def test_ambiguous_diagnostic_start_remains_owned_and_is_stopped_after_reconnect(tmp_path) -> None:
     from chamber_ctl.subsystems.euv_acquisition_controller import EuvAcquisitionSubsystem
     from euv_acquisition.session import CapturePurpose, CaptureSessionManifest, CaptureSessionState
 
+    profile = _profile()
+    repository = CalibrationRepository(tmp_path)
+    repository.create(profile)
+    repository.close()
+    source = SourceKey("simulated", "fixture")
+    binding = SourceCalibrationBinding(source.source_kind, source.source_id, profile.profile_id, profile.revision)
     subsystem = object.__new__(EuvAcquisitionSubsystem)
     subsystem._run_lock = __import__("threading").RLock()
     subsystem._run = None
     subsystem._diagnostic = None
     subsystem._diagnostic_start_pending = True
     subsystem._diagnostic_error = None
+    subsystem._source_key = source
+    subsystem._data_path = tmp_path
     subsystem._ensure_capture_client = lambda **_kwargs: object()
     subsystem._log = lambda *_args, **_kwargs: None
     commands = []
@@ -948,12 +956,14 @@ def test_ambiguous_diagnostic_start_remains_owned_and_is_stopped_after_reconnect
     subsystem._capture_command = start_command
 
     with pytest.raises(TimeoutError, match="response lost"):
-        subsystem._start_diagnostic("continuous", object())
+        subsystem._start_diagnostic("continuous", object(), calibration_binding=binding)
 
     diagnostic = subsystem._diagnostic
     assert diagnostic is not None
     assert diagnostic.state == "error"
     assert diagnostic.session_id == uuid.UUID(commands[1][1]["session_id"])
+    assert diagnostic.accumulator is not None
+    assert diagnostic.accumulator.calibration == profile
     active = CaptureSessionManifest(
         server_boot_id=uuid.uuid4(),
         session_id=diagnostic.session_id,
@@ -1454,3 +1464,180 @@ def test_one_shot_first_pulse_timeout_starts_after_source_is_ready(monkeypatch) 
     subsystem._advance_diagnostic()
     assert stopped == ["One-shot diagnostic timed out before receiving a pulse."]
     assert diagnostic.terminal_error == "Timed out waiting for the first diagnostic pulse."
+
+
+def test_diagnostic_pulses_publish_calibrated_dose_and_rate_without_transmitting_runtime() -> None:
+    import threading
+    import time
+
+    from chamber_ctl.data.acquisition_runtime import LiveDoseAccumulator
+    from chamber_ctl.subsystems.euv_acquisition_controller import EuvAcquisitionSubsystem, _DiagnosticCapture
+    from euv_acquisition.models import NativePulseAnalysis, PulseQuality, PulseReport
+
+    class _Publisher:
+        def __init__(self) -> None:
+            self.value = None
+
+    session_id = uuid.uuid4()
+    accumulator = LiveDoseAccumulator(_profile())
+    diagnostic = _DiagnosticCapture(
+        session_id,
+        "continuous",
+        "red_pitaya",
+        "red-pitaya",
+        time.monotonic(),
+        accumulator=accumulator,
+    )
+
+    def report(sequence: int, captured_at_ns: int) -> PulseReport:
+        return PulseReport(
+            session_id=session_id,
+            sequence=sequence,
+            captured_at_unix_ns=captured_at_ns,
+            captured_at_monotonic_ns=captured_at_ns,
+            analysis=NativePulseAnalysis(0.0, 0.14, 0.0, 0.1, 0.1, PulseQuality.OK, "native-v1"),
+        )
+
+    subsystem = object.__new__(EuvAcquisitionSubsystem)
+    subsystem._last_publish = float("-inf")
+    subsystem._run_lock = threading.RLock()
+    subsystem._timing_status_lock = threading.Lock()
+    subsystem._timing_status = None
+    subsystem._timing_status_received_at = 0.0
+    subsystem._run = None
+    subsystem._diagnostic = diagnostic
+    subsystem._board_status = {}
+    subsystem._capture_client = object()
+    subsystem._deferred_finalization_detail = None
+    subsystem._diagnostic_error = None
+    subsystem._last_diagnostic_summary = None
+    subsystem._dose_publisher = _Publisher()
+    subsystem._time_publisher = _Publisher()
+    subsystem._status_publisher = _Publisher()
+    subsystem._health_publisher = _Publisher()
+    subsystem._cadence_publisher = _Publisher()
+
+    subsystem._ingest_diagnostic_report(report(0, 0))
+    first_dose = accumulator.accumulated_dose_mj_cm2
+    subsystem._ingest_diagnostic_report(report(1, 500_000_000))
+    subsystem._publish_values()
+
+    status = json.loads(subsystem._status_publisher.value)
+    assert status["accumulated_dose_mj_cm2"] == pytest.approx(2 * first_dose)
+    assert status["dose_rate_mj_cm2_s"] == pytest.approx(2 * first_dose)
+    assert status["transmitting_runtime_seconds"] == 0.0
+    assert subsystem._dose_publisher.value == pytest.approx(2 * first_dose)
+
+
+def test_diagnostic_start_queues_the_explicit_source_calibration() -> None:
+    import queue
+    import threading
+
+    from chamber_ctl.subsystems.euv_acquisition_controller import EuvAcquisitionSubsystem
+
+    class _Handle:
+        def __init__(self) -> None:
+            self.failed = []
+            self.feedback_values = []
+
+        def fail(self, value) -> None:
+            self.failed.append(value)
+
+        def feedback(self, value) -> None:
+            self.feedback_values.append(value)
+
+    binding = SourceCalibrationBinding("red_pitaya", "red-pitaya", uuid.uuid4(), 2)
+    subsystem = object.__new__(EuvAcquisitionSubsystem)
+    subsystem._run_lock = threading.RLock()
+    subsystem._run = None
+    subsystem._diagnostic = None
+    subsystem._diagnostic_start_pending = False
+    subsystem._deferred_finalization_detail = None
+    subsystem._recovery_active = False
+    subsystem._recovery_requests = queue.Queue()
+    subsystem._control_requests = queue.Queue()
+    handle = _Handle()
+
+    subsystem._queue_diagnostic_start(
+        "continuous",
+        json.dumps(binding.to_dict()).encode("utf-8"),
+        handle,
+    )
+
+    request = subsystem._control_requests.get_nowait()
+    assert request.payload["calibration_binding"] == binding
+    assert handle.failed == []
+    assert handle.feedback_values
+
+
+def test_diagnostic_start_loads_the_explicit_calibration(tmp_path) -> None:
+    import threading
+
+    from chamber_ctl.subsystems.euv_acquisition_controller import EuvAcquisitionSubsystem
+    from euv_acquisition.models import NativePulseAnalysis, PulseQuality, PulseReport
+    from euv_acquisition.session import CapturePurpose, CaptureSessionManifest, CaptureSessionState
+
+    profile = _profile()
+    repository = CalibrationRepository(tmp_path)
+    repository.create(profile)
+    repository.close()
+    source = SourceKey("red_pitaya", "red-pitaya")
+    binding = SourceCalibrationBinding(source.source_kind, source.source_id, profile.profile_id, profile.revision)
+    subsystem = object.__new__(EuvAcquisitionSubsystem)
+    subsystem._run_lock = threading.RLock()
+    subsystem._timing_status_lock = threading.Lock()
+    subsystem._timing_status = None
+    subsystem._timing_status_received_at = 0.0
+    subsystem._run = None
+    subsystem._diagnostic = None
+    subsystem._diagnostic_start_pending = True
+    subsystem._source_key = source
+    subsystem._data_path = tmp_path
+    subsystem._ensure_capture_client = lambda **_kwargs: object()
+    subsystem._log = lambda *_args, **_kwargs: None
+
+    def capture_command(command, payload):
+        if command == "status":
+            return {
+                "capabilities": {
+                    "capture_purpose": True,
+                    "purge_snapshot": True,
+                    "discard_diagnostic_session": True,
+                },
+                "session": None,
+            }
+        if command == "start_capture":
+            session = CaptureSessionManifest(
+                server_boot_id=uuid.uuid4(),
+                session_id=uuid.UUID(payload["session_id"]),
+                state=CaptureSessionState.ACTIVE,
+                source_kind=source.source_kind,
+                source_id=source.source_id,
+                started_at_unix_ns=1,
+                purpose=CapturePurpose.DIAGNOSTIC,
+            )
+            return {"session": session.to_dict()}
+        raise AssertionError(command)
+
+    subsystem._capture_command = capture_command
+
+    subsystem._start_diagnostic("continuous", object(), calibration_binding=binding)
+
+    assert subsystem._diagnostic.accumulator is not None
+    assert subsystem._diagnostic.accumulator.calibration == profile
+    session_id = subsystem._diagnostic.session_id
+
+    def report(sequence: int) -> PulseReport:
+        return PulseReport(
+            session_id=session_id,
+            sequence=sequence,
+            captured_at_unix_ns=sequence * 10_000_000,
+            captured_at_monotonic_ns=sequence * 10_000_000,
+            analysis=NativePulseAnalysis(0.0, 0.14, 0.0, 0.1, 0.1, PulseQuality.OK, "native-v1"),
+        )
+
+    subsystem._ingest_diagnostic_report(report(0))
+    first_dose = subsystem._diagnostic.accumulator.accumulated_dose_mj_cm2
+    subsystem._ingest_diagnostic_report(report(2))
+
+    assert subsystem._diagnostic.accumulator.accumulated_dose_mj_cm2 == pytest.approx(2 * first_dose)

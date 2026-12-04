@@ -39,6 +39,7 @@ from chamber_ctl.data.calibration import (
     SOURCE_CALIBRATIONS_TAG,
     CalibrationProfile,
     CalibrationRepository,
+    SourceCalibrationBinding,
     SourceKey,
     source_calibration_for_source,
     source_configuration_from_run_tags,
@@ -232,6 +233,7 @@ class _DiagnosticCapture:
     source_kind: str
     source_id: str
     started_monotonic: float
+    accumulator: LiveDoseAccumulator | None = None
     cadence: CaptureCadenceTracker = field(default_factory=CaptureCadenceTracker)
     state: str = "running"
     report_count: int = 0
@@ -244,6 +246,7 @@ class _DiagnosticCapture:
     completion_handles: list[object] = field(default_factory=list)
     timing_observation_fault: tuple[uuid.UUID | None, str] | None = None
     next_cleanup_attempt_monotonic: float = 0.0
+    last_pulse_monotonic: float | None = None
 
 
 @dataclass(frozen=True)
@@ -447,8 +450,15 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._queue_diagnostic_start("one_shot", payload, handle)
 
     def _queue_diagnostic_start(self, mode: str, payload, handle) -> None:
-        if payload != b"":
-            handle.fail(b"Acquisition diagnostic start does not accept a payload.")
+        try:
+            raw_payload = bytes(payload)
+            calibration_binding = (
+                None
+                if not raw_payload
+                else SourceCalibrationBinding.from_dict(json.loads(raw_payload.decode("utf-8")))
+            )
+        except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            handle.fail(f"Invalid diagnostic calibration: {exc}".encode("utf-8", errors="replace"))
             return
         with self._run_lock:
             if self._run is not None:
@@ -461,7 +471,13 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 handle.fail(b"Acquisition diagnostics cannot start while artifact recovery is required or active.")
                 return
             self._diagnostic_start_pending = True
-        self._control_requests.put(_AcquisitionControlRequest("diagnostic_start", {"mode": mode}, handle))
+        self._control_requests.put(
+            _AcquisitionControlRequest(
+                "diagnostic_start",
+                {"mode": mode, "calibration_binding": calibration_binding},
+                handle,
+            )
+        )
         handle.feedback(f"Acquisition {mode.replace('_', '-')} diagnostic queued.".encode("utf-8"))
 
     def _on_diagnostic_flush(self, _sender_uuid, payload, handle) -> None:
@@ -1031,7 +1047,11 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         deferred = False
         try:
             if request.action == "diagnostic_start":
-                result = self._start_diagnostic(request.payload["mode"], request.handle)
+                result = self._start_diagnostic(
+                    request.payload["mode"],
+                    request.handle,
+                    calibration_binding=request.payload["calibration_binding"],
+                )
                 deferred = result is None
             elif request.action == "diagnostic_flush":
                 result = self._flush_diagnostic()
@@ -1062,7 +1082,13 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             if not deferred:
                 request.handle.ret(result)
 
-    def _start_diagnostic(self, mode: str, handle) -> bytes | None:
+    def _start_diagnostic(
+        self,
+        mode: str,
+        handle,
+        *,
+        calibration_binding: SourceCalibrationBinding | None = None,
+    ) -> bytes | None:
         if mode not in {"continuous", "one_shot"}:
             raise ValueError(f"Unknown acquisition diagnostic mode {mode!r}.")
         with self._run_lock:
@@ -1077,6 +1103,33 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             "capture_purpose",
             "purge_snapshot",
             "discard_diagnostic_session",
+        )
+        calibration = None
+        if calibration_binding is not None:
+            configured_source = getattr(self, "_source_key", DEFAULT_CAPTURE_SOURCE)
+            if calibration_binding.source_key != configured_source:
+                raise ValueError(
+                    "Diagnostic calibration belongs to "
+                    f"{calibration_binding.source_kind}/{calibration_binding.source_id}, not configured source "
+                    f"{configured_source.source_kind}/{configured_source.source_id}."
+                )
+            repository = CalibrationRepository(self._data_path)
+            try:
+                calibration = repository.get(
+                    calibration_binding.profile_id,
+                    calibration_binding.revision,
+                )
+            finally:
+                repository.close()
+            if calibration is None:
+                raise ValueError(
+                    f"Diagnostic calibration {calibration_binding.profile_id} "
+                    f"revision {calibration_binding.revision} was not found."
+                )
+        accumulator = (
+            None
+            if calibration is None
+            else LiveDoseAccumulator(calibration, allow_sequence_gaps=True)
         )
         raw_session = status.get("session")
         if raw_session is not None:
@@ -1102,10 +1155,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 status,
                 started_monotonic,
                 f"Diagnostic start outcome is unknown after {type(exc).__name__}: {exc}",
+                accumulator=accumulator,
             )
             raise
         try:
             session = self._diagnostic_session_from_status(result, expected_session_id=session_id)
+            if calibration_binding is not None and calibration_binding.source_key != SourceKey(
+                session.source_kind,
+                session.source_id,
+            ):
+                raise ValueError("Diagnostic capture source does not match its calibration binding.")
         except Exception as exc:
             self._retain_uncertain_diagnostic_start(
                 session_id,
@@ -1113,6 +1172,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 status,
                 started_monotonic,
                 f"Diagnostic start response could not be verified: {type(exc).__name__}: {exc}",
+                accumulator=accumulator,
             )
             raise
         diagnostic = _DiagnosticCapture(
@@ -1122,6 +1182,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             source_id=session.source_id,
             # Source startup must not consume the first-pulse waiting period.
             started_monotonic=time.monotonic(),
+            accumulator=accumulator,
         )
         diagnostic.cadence.reset(session_id)
         self._refresh_cadence_rate(diagnostic=diagnostic)
@@ -1150,6 +1211,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         status: dict,
         started_monotonic: float,
         detail: str,
+        *,
+        accumulator: LiveDoseAccumulator | None = None,
     ) -> None:
         diagnostic = _DiagnosticCapture(
             session_id=session_id,
@@ -1157,6 +1220,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             source_kind=str(status.get("source_kind") or "unknown"),
             source_id=str(status.get("source_id") or "unknown"),
             started_monotonic=started_monotonic,
+            accumulator=accumulator,
             state="error",
             terminal_error=detail,
         )
@@ -1571,18 +1635,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 report = PulseReport.from_dict(capture_client.get_report(timeout=0))
             except queue.Empty:
                 break
-            with self._run_lock:
-                diagnostic = self._require_diagnostic()
-                if report.session_id != diagnostic.session_id:
-                    raise RuntimeError("Diagnostic pulse report belongs to another capture session.")
-                if diagnostic.last_sequence is not None and report.sequence <= diagnostic.last_sequence:
-                    raise RuntimeError("Diagnostic pulse reports are out of order.")
-                diagnostic.cadence.ingest(
-                    observation_from_report(report),
-                    received_at_monotonic_ns=time.monotonic_ns(),
-                )
-                diagnostic.last_sequence = report.sequence
-                diagnostic.report_count += 1
+            self._ingest_diagnostic_report(report)
         while True:
             try:
                 manifest = capture_client.get_snapshot(timeout=0)
@@ -1608,6 +1661,24 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     diagnostic.stop_reason = reason
                     diagnostic.terminal_error = f"Digitizer stopped the diagnostic capture: {reason}"
         self._import_pending_diagnostic_snapshots()
+
+    def _ingest_diagnostic_report(self, report: PulseReport) -> None:
+        with self._run_lock:
+            diagnostic = self._require_diagnostic()
+            if report.session_id != diagnostic.session_id:
+                raise RuntimeError("Diagnostic pulse report belongs to another capture session.")
+            if diagnostic.last_sequence is not None and report.sequence <= diagnostic.last_sequence:
+                raise RuntimeError("Diagnostic pulse reports are out of order.")
+            if diagnostic.accumulator is not None:
+                diagnostic.accumulator.ingest(report)
+            diagnostic.cadence.ingest(
+                observation_from_report(report),
+                received_at_monotonic_ns=time.monotonic_ns(),
+            )
+            diagnostic.last_sequence = report.sequence
+            diagnostic.report_count += 1
+            diagnostic.last_pulse_monotonic = time.monotonic()
+
 
     @staticmethod
     def _drain_capture_events(capture_client: AcquisitionClient) -> None:
@@ -2028,6 +2099,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             if run is None and diagnostic is None:
                 dose = 0.0
                 runtime = 0.0
+                dose_rate = None
+                dose_rate_window_seconds = 0.5
                 status = {
                     "state": "recovery_required" if self._deferred_finalization_detail is not None else "idle",
                     "run_id": None,
@@ -2062,6 +2135,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     and pulse_age <= run.accumulator.dose_rate_window_ns / 1e9
                     else None
                 )
+                dose_rate_window_seconds = run.accumulator.dose_rate_window_ns / 1e9
                 with self._timing_status_lock:
                     timing = self._timing_status
                 startup_grace_deadline = (
@@ -2130,8 +2204,24 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 )
             else:
                 self._refresh_cadence_rate(diagnostic=diagnostic)
-                dose = 0.0
+                accumulator = diagnostic.accumulator
+                dose = None if accumulator is None else accumulator.accumulated_dose_mj_cm2
                 runtime = 0.0
+                pulse_age = (
+                    None
+                    if diagnostic.last_pulse_monotonic is None
+                    else time.monotonic() - diagnostic.last_pulse_monotonic
+                )
+                dose_rate = (
+                    accumulator.dose_rate_mj_cm2_s
+                    if accumulator is not None
+                    and pulse_age is not None
+                    and pulse_age <= accumulator.dose_rate_window_ns / 1e9
+                    else None
+                )
+                dose_rate_window_seconds = (
+                    accumulator.dose_rate_window_ns / 1e9 if accumulator is not None else 0.5
+                )
                 status = {
                     "state": f"diagnostic_{diagnostic.state}",
                     "run_id": None,
@@ -2146,7 +2236,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "last_sequence": diagnostic.last_sequence,
                     "clipped_pulse_count": 0,
                     "last_pulse_clipped": False,
-                    "last_pulse_age_seconds": None,
+                    "last_pulse_age_seconds": pulse_age,
                     "pulse_loss": False,
                     "recovery_ready": False,
                     "resume_authorized": False,
@@ -2154,6 +2244,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "finalization_phase": diagnostic.state if diagnostic.state != "running" else None,
                     "finalization_detail": diagnostic.terminal_error or diagnostic.stop_reason,
                     "diagnostic_mode": diagnostic.mode,
+                    "diagnostic_dose_calibrated": accumulator is not None,
                     "diagnostic_report_count": diagnostic.report_count,
                     "pending_snapshot_count": len(diagnostic.pending_snapshots),
                     "processed_snapshot_count": len(diagnostic.processed_snapshot_ids),
@@ -2176,10 +2267,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             status["configured_source_id"] = source_key.source_id
             status["accumulated_dose_mj_cm2"] = dose
             status["transmitting_runtime_seconds"] = runtime
-            status["dose_rate_mj_cm2_s"] = dose_rate if run is not None else None
-            status["dose_rate_window_seconds"] = (
-                run.accumulator.dose_rate_window_ns / 1e9 if run is not None else 0.5
-            )
+            status["dose_rate_mj_cm2_s"] = dose_rate
+            status["dose_rate_window_seconds"] = dose_rate_window_seconds
             if run is not None:
                 cadence_payload = run.cadence.snapshot().encode(context="exposure", run_id=run.run_id)
             elif diagnostic is not None:
@@ -2193,7 +2282,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             self._run_lock.release()
         self._publish_health_payload(health_payload)
         if self._dose_publisher is not None:
-            self._dose_publisher.value = dose
+            self._dose_publisher.value = 0.0 if dose is None else dose
             self._time_publisher.value = runtime
             self._status_publisher.value = __import__("json").dumps(status, allow_nan=False, separators=(",", ":")).encode("utf-8")
         cadence_publisher = getattr(self, "_cadence_publisher", None)
