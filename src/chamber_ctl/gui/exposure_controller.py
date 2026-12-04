@@ -333,14 +333,6 @@ class ExposureControllerGUI():
         except ValueError:
             return SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)
 
-    def get_control_source_calibration(self) -> SourceCalibrationBinding | None:
-        source_key = self.__control_source_key()
-        return next(
-            (binding for binding in self.__source_calibrations if binding.source_key == source_key),
-            None,
-        )
-
-
     def __refresh_observer_live_sources(self) -> None:
         handle = getattr(self, "_ExposureControllerGUI__subsystem", None)
         if handle is None:

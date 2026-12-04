@@ -1,10 +1,10 @@
 from dataclasses import replace
-import json
 import uuid
+
+import pytest
 
 import chamber_ctl.gui.central as central_gui
 from chamber_ctl.data.acquisition_preview import AcquisitionPreview
-from chamber_ctl.data.calibration import SourceCalibrationBinding
 from chamber_ctl.gui.acquisition import (
     AcquisitionGUI,
     AcquisitionPreviewHistory,
@@ -227,7 +227,8 @@ def test_diagnostic_actions_allow_source_startup_and_one_shot_completion() -> No
     assert [(entry[0], entry[-1]) for entry in queued] == [("start", 45.0), ("one_shot", 75.0)]
 
 
-def test_acquisition_workspace_passes_selected_calibration_to_diagnostics(monkeypatch) -> None:
+@pytest.mark.parametrize("exposure_fails", [False, True])
+def test_acquisition_workspace_keeps_diagnostic_configuration_independent(monkeypatch, exposure_fails) -> None:
     notebooks = []
 
     class _Widget:
@@ -249,15 +250,11 @@ def test_acquisition_workspace_passes_selected_calibration_to_diagnostics(monkey
     root_notebook = _Notebook()
     exposure_call = {}
 
-    binding = SourceCalibrationBinding("red_pitaya", "red-pitaya", uuid.uuid4(), 1)
-
-    class _Exposure:
-        def get_control_source_calibration(self):
-            return binding
-
     def build_exposure(root, **kwargs):
         exposure_call.update(root=root, **kwargs)
-        return _Exposure()
+        if exposure_fails:
+            raise RuntimeError("Exposure panel unavailable")
+        return object()
 
     acquisition_call = {}
 
@@ -274,7 +271,8 @@ def test_acquisition_workspace_passes_selected_calibration_to_diagnostics(monkey
     gui._CentralGUI__notebook = root_notebook
     gui._CentralGUI__configured_sources = lambda: ()
     gui._CentralGUI__register_component = lambda *_args: None
-    gui._CentralGUI__add_error_content = lambda *_args: None
+    errors = []
+    gui._CentralGUI__add_error_content = lambda *_args: errors.append(_args)
 
     gui._CentralGUI__build_acquisition_tab()
 
@@ -283,24 +281,12 @@ def test_acquisition_workspace_passes_selected_calibration_to_diagnostics(monkey
     assert [text for _tab, text in workspace.tabs] == list(ACQUISITION_WORKSPACE_TABS)
     assert exposure_call["root"] is workspace.tabs[0][0]
     assert acquisition_call["root"] is workspace.tabs[1][0]
-    assert acquisition_call["diagnostic_calibration_provider"]() == binding
-
-
-def test_diagnostic_start_serializes_the_selected_control_source_calibration() -> None:
-    binding = SourceCalibrationBinding("red_pitaya", "red-pitaya", uuid.uuid4(), 3)
-    queued = []
-    gui = object.__new__(AcquisitionGUI)
-    gui._AcquisitionGUI__diagnostic_calibration_provider = lambda: binding
-    gui._AcquisitionGUI__queue_event = lambda *args: queued.append(args)
-
-    gui._AcquisitionGUI__start_continuous()
-
-    action, event_name, payload, label, timeout = queued[0]
-    assert action == "start"
-    assert event_name == b"acquisition_test_start"
-    assert json.loads(payload) == binding.to_dict()
-    assert label == "Continuous diagnostic"
-    assert timeout == 45.0
+    assert acquisition_call == {
+        "root": workspace.tabs[1][0],
+        "own_window": False,
+        "data_path": central_gui.DEFAULT_DATA_PATH,
+    }
+    assert len(errors) == int(exposure_fails)
 
 
 def test_diagnostic_status_reports_when_live_dose_has_no_calibration() -> None:

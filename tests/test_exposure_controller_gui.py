@@ -240,14 +240,3 @@ def test_exposure_renders_control_and_default_observer_live_rows(monkeypatch) ->
         "1.25 s",
     ]
     assert all(label.visible for label in observer_labels)
-
-def test_exposure_exposes_the_control_sources_selected_calibration() -> None:
-    source = SourceKey("red_pitaya", "red-pitaya")
-    binding = SourceCalibrationBinding(source.source_kind, source.source_id, uuid.uuid4(), 1)
-    gui = object.__new__(ExposureControllerGUI)
-    gui._ExposureControllerGUI__source_calibrations = (binding,)
-    gui._ExposureControllerGUI__acquisition_status_kv = _Value(
-        b'{"source_kind":"red_pitaya","source_id":"red-pitaya"}'
-    )
-
-    assert gui.get_control_source_calibration() == binding

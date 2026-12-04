@@ -10,27 +10,27 @@ published by the EUV Acquisition Controller. It supports idle-only continuous
 and one-shot diagnostic captures, manual flush and stop, and remote simulator
 fault controls when the connected acquisition source advertises them.
 
-For calibrated live dose and dose rate, select the capture source's calibration
-before starting the diagnostic. In **Acquisition → Exposure**, open
-**Acquisition Sources → Configure...**, choose `red_pitaya/red-pitaya` and its
-calibration profile revision, click **Add or update**, then **Save**. The source
-editor requires one source marked **Use this source for default analysis**.
-Return to **Capture Diagnostics** and click **Start Continuous** or **One Shot**;
-an exposure does not need to be started or queued. The diagnostic uses the
-selected capture source's calibration even if another source is the default
-for post-exposure analysis.
+For calibrated live dose and dose rate, open **Acquisition → Capture Diagnostics**
+and choose the correct stored profile revision from its **Calibration** dropdown.
+Use **Refresh** to reload the available profiles. Click **Start Continuous** or
+**One Shot** to begin. The diagnostic tab owns this selection independently of
+the exposure configuration panel; an exposure does not need to be configured,
+started, or queued. The selected profile is bound to the acquisition controller's
+configured capture source when the diagnostic starts.
 
 Diagnostic dose accumulates from calibrated pulse reports, and the dose-rate
 display uses a 500 ms rolling window. Transmitting time remains zero because a
-diagnostic is not an exposure. Without a calibration selection, waveforms and
-capture-integrity monitoring remain available, while dose and dose rate show
+diagnostic is not an exposure. Choose **Waveforms only (no calibration)** to
+inspect pulses without converting them to dose. Waveforms and capture-integrity
+monitoring remain available in this mode, while dose and dose rate show
 **N/A** and the status says **dose calibration unavailable**. The rate also
 becomes unavailable when no fresh pulse arrives within its rolling window.
 
 The selection is kept in the current GUI session; select it again after reopening
-the GUI. A diagnostic takes its calibration when it starts, so stop and restart
-the diagnostic after changing the selection. Command-line and standalone
-diagnostics do not currently supply a calibration selection.
+the GUI. A diagnostic takes its calibration when it starts. Selection controls
+are locked while capture is active or starting; stop the diagnostic before
+choosing a different profile for the next capture. Command-line diagnostics
+continue to run without a calibration selection.
 
 The same operations are available through DDS from the command line:
 

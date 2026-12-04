@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import threading
 import time
 import tkinter as tk
 import uuid
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
@@ -19,7 +19,7 @@ from chamber_ctl import ECS_IP
 from chamber_ctl.data.acquisition_preview import AcquisitionPreview
 from chamber_ctl.data.capture_cadence import DecodedLiveCadence, decode_live_cadence
 from chamber_ctl.data.capture_cadence_graph import ensure_capture_cadence_graph
-from chamber_ctl.data.calibration import SourceCalibrationBinding
+from chamber_ctl.data.calibration import CalibrationRepository, SourceCalibrationBinding, SourceKey
 from chamber_ctl.gui.capture_cadence_plot import show_capture_cadence_figure
 from chamber_ctl.interfaces.capture_cadence_interface import CaptureCadenceChart
 from chamber_ctl.interfaces.scope_interface import PhosphorScopeTk
@@ -36,6 +36,31 @@ SIMULATOR_SET_EVENT = b"set_acquisition_simulator_control"
 SIMULATOR_RESTORE_EVENT = b"restore_acquisition_simulator_controls"
 AUTHORIZE_RECOVERY_EVENT = b"resume_acquisition_interlock"
 RECOVER_ORPHAN_EVENT = b"recover_orphaned_capture_session"
+UNCALIBRATED_DIAGNOSTIC = "Waveforms only (no calibration)"
+
+
+def diagnostic_capture_source(status: dict | None) -> SourceKey | None:
+    if not isinstance(status, dict):
+        return None
+    for kind_key, id_key in (
+        ("configured_source_kind", "configured_source_id"),
+        ("source_kind", "source_id"),
+    ):
+        kind, source_id = status.get(kind_key), status.get(id_key)
+        if isinstance(kind, str) and isinstance(source_id, str) and kind.strip() and source_id.strip():
+            return SourceKey(kind, source_id)
+    return None
+
+
+def diagnostic_calibration_options(data_path: str) -> dict[str, tuple[uuid.UUID, int]]:
+    repository = CalibrationRepository(data_path)
+    try:
+        return {
+            f"{profile.name} r{profile.revision} | {profile.profile_id}": (profile.profile_id, profile.revision)
+            for profile in repository.list_all()
+        }
+    finally:
+        repository.close()
 
 
 @dataclass(frozen=True)
@@ -349,12 +374,13 @@ class AcquisitionGUI:
         own_window: bool = True,
         dds_ip: str = ECS_IP,
         data_path: str | None = None,
-        diagnostic_calibration_provider: Callable[[], SourceCalibrationBinding | None] | None = None,
     ) -> None:
         self.__root = root
         self.__own_window = own_window
         self.__data_path = data_path
-        self.__diagnostic_calibration_provider = diagnostic_calibration_provider
+        self.__calibration_options: dict[str, tuple[uuid.UUID, int]] = {}
+        self.__calibration_source: SourceKey | None = None
+        self.__calibration_loading = False
         self.__run = True
         self.__dds_connected = False
         self.__status: dict | None = None
@@ -397,6 +423,8 @@ class AcquisitionGUI:
         self.__preview_text = tk.StringVar(value="No waveform preview received.")
         self.__history_text = tk.StringVar(value="0 / 0")
         self.__result_text = tk.StringVar(value="No acquisition action requested.")
+        self.__calibration_choice = tk.StringVar(value=UNCALIBRATED_DIAGNOSTIC)
+        self.__calibration_note = tk.StringVar(value="Select a calibration here for diagnostic dose and dose rate.")
         self.__laser_enabled = tk.BooleanVar(value=True)
         self.__chopper_enabled = tk.BooleanVar(value=True)
         self.__pll_locked = tk.BooleanVar(value=True)
@@ -404,6 +432,7 @@ class AcquisitionGUI:
         self.__build_ui()
         self.__worker = threading.Thread(target=self.__worker_loop, name="acquisition-gui-worker", daemon=True)
         self.__worker.start()
+        self.__refresh_calibrations()
         self.__setup_client(dds_ip)
         self.__ui_job = self.__root.after(self.UI_UPDATE_MS, self.__ui_tick)
 
@@ -535,14 +564,29 @@ class AcquisitionGUI:
         diagnostic.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
         for column in range(4):
             diagnostic.columnconfigure(column, weight=1)
+        calibration = ttk.Frame(diagnostic)
+        calibration.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        calibration.columnconfigure(1, weight=1)
+        ttk.Label(calibration, text="Calibration").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.__calibration_combo = ttk.Combobox(
+            calibration, textvariable=self.__calibration_choice,
+            values=(UNCALIBRATED_DIAGNOSTIC,), state="readonly", width=35,
+        )
+        self.__calibration_combo.grid(row=0, column=1, sticky="ew")
+        self.__calibration_combo.bind("<<ComboboxSelected>>", self.__select_diagnostic_calibration)
+        self.__calibration_refresh_button = ttk.Button(calibration, text="Refresh", command=self.__refresh_calibrations)
+        self.__calibration_refresh_button.grid(row=0, column=2, padx=(6, 0))
+        ttk.Label(diagnostic, textvariable=self.__calibration_note, wraplength=500).grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(0, 6),
+        )
         self.__start_button = ttk.Button(diagnostic, text="Start Continuous", command=self.__start_continuous)
         self.__one_shot_button = ttk.Button(diagnostic, text="One Shot", command=self.__one_shot)
         self.__flush_button = ttk.Button(diagnostic, text="Flush", command=self.__flush)
         self.__stop_button = ttk.Button(diagnostic, text="Stop", command=self.__stop)
-        self.__start_button.grid(row=0, column=0, sticky="ew", padx=(0, 3))
-        self.__one_shot_button.grid(row=0, column=1, sticky="ew", padx=3)
-        self.__flush_button.grid(row=0, column=2, sticky="ew", padx=3)
-        self.__stop_button.grid(row=0, column=3, sticky="ew", padx=(3, 0))
+        self.__start_button.grid(row=2, column=0, sticky="ew", padx=(0, 3))
+        self.__one_shot_button.grid(row=2, column=1, sticky="ew", padx=3)
+        self.__flush_button.grid(row=2, column=2, sticky="ew", padx=3)
+        self.__stop_button.grid(row=2, column=3, sticky="ew", padx=(3, 0))
 
         simulator = ttk.LabelFrame(controls, text="Simulator Inputs", padding=8)
         simulator.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
@@ -701,6 +745,13 @@ class AcquisitionGUI:
                     finally:
                         if reader is not None:
                             reader.close()
+                elif kind == "calibrations":
+                    try:
+                        options = diagnostic_calibration_options(payload)
+                    except Exception as exc:
+                        self.__ui_queue.put(("calibrations_error", str(exc)))
+                    else:
+                        self.__ui_queue.put(("calibrations", options))
                 elif kind == "event":
                     action, event_name, event_payload, label, timeout_seconds = payload
                     provider = self.__events.get(event_name)
@@ -771,29 +822,72 @@ class AcquisitionGUI:
         self.__work_queue.put(("event", (action, event_name, payload, label, timeout_seconds)))
 
     def __start_continuous(self) -> None:
-        self.__queue_event(
-            "start",
-            DIAGNOSTIC_EVENTS["start"],
-            self.__diagnostic_calibration_payload(),
-            "Continuous diagnostic",
-            45.0,
-        )
+        self.__start_diagnostic("start", "Continuous diagnostic", 45.0)
 
     def __one_shot(self) -> None:
+        self.__start_diagnostic("one_shot", "One-shot diagnostic", 75.0)
+
+    def __start_diagnostic(self, action: str, label: str, timeout_seconds: float) -> None:
+        try:
+            payload = self.__diagnostic_calibration_payload()
+        except ValueError as exc:
+            self.__result_text.set(f"{label} not started: {exc}")
+            return
         self.__queue_event(
-            "one_shot",
-            DIAGNOSTIC_EVENTS["one_shot"],
-            self.__diagnostic_calibration_payload(),
-            "One-shot diagnostic",
-            75.0,
+            action, DIAGNOSTIC_EVENTS[action], payload, label, timeout_seconds,
         )
 
+    def __refresh_calibrations(self) -> None:
+        if self.__calibration_loading:
+            return
+        if self.__data_path is None:
+            self.__calibration_note.set("Calibration library unavailable; dose and dose rate will show N/A.")
+            return
+        self.__calibration_loading = True
+        self.__calibration_note.set("Loading calibration profiles...")
+        self.__render_controls()
+        self.__work_queue.put(("calibrations", self.__data_path))
+
+    def __apply_calibration_options(self, options: dict[str, tuple[uuid.UUID, int]]) -> None:
+        selected = self.__calibration_options.get(self.__calibration_choice.get())
+        self.__calibration_options = options
+        self.__calibration_combo.configure(values=(UNCALIBRATED_DIAGNOSTIC, *options))
+        label = next((label for label, value in options.items() if value == selected), UNCALIBRATED_DIAGNOSTIC)
+        self.__calibration_choice.set(label)
+        self.__calibration_loading = False
+        self.__select_diagnostic_calibration()
+        if not options:
+            self.__calibration_note.set("No calibration profiles found; waveforms remain available. Create a profile, then Refresh.")
+
+    def __select_diagnostic_calibration(self, _event=None) -> None:
+        self.__calibration_source = diagnostic_capture_source(self.__status)
+        if self.__calibration_choice.get() == UNCALIBRATED_DIAGNOSTIC:
+            self.__calibration_note.set("Waveforms only: dose and dose rate will show N/A.")
+        else:
+            self.__calibration_note.set("Selected calibration applies when you start this diagnostic capture.")
+
+    def __sync_diagnostic_source(self, status: dict) -> None:
+        source = diagnostic_capture_source(status)
+        if source != self.__calibration_source:
+            selected = self.__calibration_choice.get() != UNCALIBRATED_DIAGNOSTIC
+            self.__calibration_source = source
+            if selected:
+                self.__calibration_choice.set(UNCALIBRATED_DIAGNOSTIC)
+                self.__calibration_note.set("Capture source changed; select its diagnostic calibration again.")
+
     def __diagnostic_calibration_payload(self) -> bytes:
-        if self.__diagnostic_calibration_provider is None:
+        if self.__calibration_loading:
+            raise ValueError("Wait for calibration profiles to finish loading.")
+        label = self.__calibration_choice.get()
+        if label == UNCALIBRATED_DIAGNOSTIC:
             return bytes()
-        binding = self.__diagnostic_calibration_provider()
-        if binding is None:
-            return bytes()
+        profile = self.__calibration_options.get(label)
+        if profile is None:
+            raise ValueError("Select an available calibration profile or choose waveforms only.")
+        source = diagnostic_capture_source(self.__status)
+        if source is None or source != self.__calibration_source:
+            raise ValueError("Capture source changed or is unavailable; reselect its diagnostic calibration.")
+        binding = SourceCalibrationBinding(source.source_kind, source.source_id, profile[0], profile[1])
         return json.dumps(binding.to_dict(), separators=(",", ":")).encode("utf-8")
 
     def __flush(self) -> None:
@@ -867,6 +961,11 @@ class AcquisitionGUI:
                 elif kind == "cadence_plot_error":
                     self.__cadence_plot_pending = False
                     self.__result_text.set(f"Could not prepare capture integrity graph: {payload}")
+                elif kind == "calibrations":
+                    self.__apply_calibration_options(payload)
+                elif kind == "calibrations_error":
+                    self.__calibration_loading = False
+                    self.__calibration_note.set(f"Could not refresh calibrations: {payload}")
                 elif kind == "feedback":
                     _action, message = payload
                     self.__result_text.set(message)
@@ -929,6 +1028,7 @@ class AcquisitionGUI:
         self.__cadence_quality_text.set(f"Evidence: {cadence.quality.value.replace('_', '-')}")
 
     def __render_status(self, status: dict) -> None:
+        self.__sync_diagnostic_source(status)
         state = str(status.get("state", "unknown"))
         self.__state_text.set(f"Acquisition: {state.replace('_', ' ')}")
         source_kind = status.get("source_kind") or "unknown"
@@ -964,8 +1064,15 @@ class AcquisitionGUI:
     def __render_controls(self) -> None:
         allowed = acquisition_control_state(self.__status, dds_connected=self.__dds_connected)
         diagnostic_pending = bool(self.__pending_actions & {"start", "one_shot", "flush", "stop"})
-        self.__set_widget_enabled(self.__start_button, allowed.start_enabled and not diagnostic_pending)
-        self.__set_widget_enabled(self.__one_shot_button, allowed.one_shot_enabled and not diagnostic_pending)
+        start_ready = allowed.start_enabled and not diagnostic_pending and not self.__calibration_loading
+        self.__set_widget_enabled(self.__start_button, start_ready)
+        self.__set_widget_enabled(self.__one_shot_button, allowed.one_shot_enabled and start_ready)
+        self.__set_widget_enabled(
+            self.__calibration_combo, start_ready and self.__data_path is not None,
+        )
+        self.__set_widget_enabled(
+            self.__calibration_refresh_button, start_ready and self.__data_path is not None,
+        )
         self.__set_widget_enabled(self.__flush_button, allowed.flush_enabled and not diagnostic_pending)
         self.__set_widget_enabled(self.__stop_button, allowed.stop_enabled and not diagnostic_pending)
         simulator_pending = any(action.startswith("simulator:") for action in self.__pending_actions)
@@ -1057,7 +1164,8 @@ class AcquisitionGUI:
 
 def main() -> None:
     root = tk.Tk()
-    application = AcquisitionGUI(root)
+    data_root = os.environ.get("EUVL_PATH")
+    application = AcquisitionGUI(root, data_path=None if data_root is None else os.path.join(data_root, "datasets"))
     try:
         root.mainloop()
     finally:
