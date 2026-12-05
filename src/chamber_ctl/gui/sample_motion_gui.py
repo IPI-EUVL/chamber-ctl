@@ -9,6 +9,7 @@ from tkinter import ttk
 
 import ipi_ecs.core.tcp as tcp
 import ipi_ecs.dds.client as client
+from ipi_ecs.dds.resource_session import ResourceSession
 import ipi_ecs.dds.subsystem as subsystem
 import ipi_ecs.dds.types as types
 from ipi_ecs.cli.captive_cli import wait_for
@@ -46,6 +47,7 @@ class SampleMotionDDSClient:
         self.__did_config = False
 
         self.__subsystem = None
+        self.__operator_session = None
 
         self.__position_kv = None
         self.__offset_kv = None
@@ -96,6 +98,8 @@ class SampleMotionDDSClient:
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        self.__operator_session = ResourceSession(handle, [(uuids.UUID_SAMPLE_MOTION_CONTROLLER, b"control")],
+                                                 mode=b"operator", purpose="Sample stage operator controls")
 
         self.__sample_kv = handle.add_remote_kv(
             uuids.UUID_SAMPLE_MOTION_CONTROLLER,
@@ -223,7 +227,7 @@ class SampleMotionDDSClient:
             try:
                 if cmd == "goto_position" and self.__goto_event is not None:
                     self.__set_event_state(True, "Goto in progress...")
-                    evt_handle = self.__goto_event.call([float(payload[0]), float(payload[1])], [uuids.UUID_SAMPLE_MOTION_CONTROLLER])
+                    evt_handle = self.__operator_session.call(self.__goto_event, [float(payload[0]), float(payload[1])], target=[uuids.UUID_SAMPLE_MOTION_CONTROLLER])
                     if evt_handle is None:
                         self.__result = "goto send failed"
                         self.__set_event_state(False, result_text=self.__result, success=False)
@@ -240,12 +244,12 @@ class SampleMotionDDSClient:
                     ok = evt_handle.get_state(uuids.UUID_SAMPLE_MOTION_CONTROLLER) == client.EVENT_OK
                     self.__set_event_state(False, result_text=self.__result, success=ok)
                 elif cmd == "offset" and self.__offset_kv is not None:
-                    awaiter = self.__offset_kv.try_set([float(payload[0]), float(payload[1])])
-                    wait_for(awaiter, timeout=5.0)
-                    self.__result = "offset updated"
+                    awaiter = self.__operator_session.set(self.__offset_kv, [float(payload[0]), float(payload[1])])
+                    result, _state, reason = wait_for(awaiter, timeout=240.0)
+                    self.__result = "offset updated" if result is not None else f"offset update failed: {reason}"
                 elif cmd == "goto_sample" and self.__goto_sample_event is not None:
                     self.__set_event_state(True, "Goto sample in progress...")
-                    evt_handle = self.__goto_sample_event.call(int(payload), [uuids.UUID_SAMPLE_MOTION_CONTROLLER])
+                    evt_handle = self.__operator_session.call(self.__goto_sample_event, int(payload), target=[uuids.UUID_SAMPLE_MOTION_CONTROLLER])
                     if evt_handle is None:
                         self.__result = "goto_sample send failed"
                         self.__set_event_state(False, result_text=self.__result, success=False)
@@ -262,7 +266,7 @@ class SampleMotionDDSClient:
                     ok = evt_handle.get_state(uuids.UUID_SAMPLE_MOTION_CONTROLLER) == client.EVENT_OK
                     self.__set_event_state(False, result_text=self.__result, success=ok)
                 elif cmd == "home" and self.__home_event is not None:
-                    evt_handle = self.__home_event.call(bytes(), [uuids.UUID_SAMPLE_MOTION_CONTROLLER])
+                    evt_handle = self.__operator_session.call(self.__home_event, bytes(), target=[uuids.UUID_SAMPLE_MOTION_CONTROLLER])
                     if evt_handle is None:
                         self.__result = "home send failed"
                         continue
@@ -273,7 +277,7 @@ class SampleMotionDDSClient:
 
                     self.__result = self.__decode_event_result(evt_handle)
                 elif cmd == "home_rot" and self.__home_rot_event is not None:
-                    evt_handle = self.__home_rot_event.call(bytes(), [uuids.UUID_SAMPLE_MOTION_CONTROLLER])
+                    evt_handle = self.__operator_session.call(self.__home_rot_event, bytes(), target=[uuids.UUID_SAMPLE_MOTION_CONTROLLER])
                     if evt_handle is None:
                         self.__result = "home rot send failed"
                         continue
@@ -331,6 +335,8 @@ class SampleMotionDDSClient:
 
     def close(self):
         self.__run = False
+        if self.__operator_session is not None:
+            self.__operator_session.close()
 
         if self.__daemon is not None:
             self.__daemon.stop()

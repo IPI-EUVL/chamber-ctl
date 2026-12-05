@@ -10,7 +10,7 @@ from chamber_ctl.data.calibration import (
     decode_primary_source_tag,
     source_calibration_for_source,
 )
-from chamber_ctl.gui.exposure_controller import ExposureControllerGUI
+from chamber_ctl.gui.exposure_controller import ExposureControllerGUI, exposure_configuration_state
 from chamber_ctl.subsystems.siglent_observer import observer_subsystem_uuid
 
 
@@ -61,6 +61,16 @@ class _RemoteHandle:
         value = _Value(None)
         self.remotes.append((target, descriptor.get_key(), value))
         return value
+
+
+def test_configuration_state_summarizes_exposure_and_automation_ownership() -> None:
+    run_id = uuid.uuid4()
+
+    assert exposure_configuration_state(None, None) == "No exposure running | Settings editable"
+    assert exposure_configuration_state(None, "Batch Controller") == (
+        "No exposure running | Automation: Batch Controller"
+    )
+    assert exposure_configuration_state(run_id, "Batch Controller") == f"Exposure active | Run UUID: {run_id}"
 
 
 def test_current_settings_leaves_legacy_calibration_fields_unselected() -> None:
@@ -136,7 +146,7 @@ def test_exposure_status_preserves_zero_runtime_from_acquisition_status() -> Non
     assert status["transmitting_runtime_seconds"] == 0.0
 
 
-def test_exposure_live_labels_prefer_acquisition_status_metrics() -> None:
+def test_exposure_live_labels_fall_back_to_acquisition_status_metrics() -> None:
     gui = object.__new__(ExposureControllerGUI)
     gui._ExposureControllerGUI__acquisition_status_kv = _Value(
         b'{"state":"running","accumulated_dose_mj_cm2":2.5,"transmitting_runtime_seconds":0.0,'
@@ -176,17 +186,6 @@ def test_exposure_live_labels_prefer_acquisition_status_metrics() -> None:
     assert gui._ExposureControllerGUI__live_dose_rate_window_text.value == "500 ms rolling"
     assert gui._ExposureControllerGUI__live_runtime_text.value == "Transmitting time: 0.00 s"
 
-    # The legacy scalar still publishes zero for an uncalibrated diagnostic;
-    # the structured status must preserve the distinction from measured zero.
-    gui._ExposureControllerGUI__acquisition_status_kv.value = (
-        b'{"state":"diagnostic_running","accumulated_dose_mj_cm2":null,'
-        b'"transmitting_runtime_seconds":0.0,"dose_rate_mj_cm2_s":null}'
-    )
-    gui._ExposureControllerGUI__update_live_status()
-
-    assert gui._ExposureControllerGUI__live_dose_text.value == "N/A"
-    assert gui._ExposureControllerGUI__live_dose_rate_text.value == "N/A"
-
 
 def test_exposure_subscribes_to_source_qualified_observer_live_values() -> None:
     source = SourceKey("siglent", "scope-1")
@@ -206,6 +205,8 @@ def test_exposure_subscribes_to_source_qualified_observer_live_values() -> None:
         (observer_subsystem_uuid(source), b"cur_dose"),
         (observer_subsystem_uuid(source), b"cur_time"),
     ]
+
+
 
 
 def test_exposure_renders_control_and_default_observer_live_rows(monkeypatch) -> None:

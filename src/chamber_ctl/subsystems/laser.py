@@ -5,6 +5,7 @@ import pickle
 import os
 import struct
 import queue
+import threading
 import segment_bytes
 
 from ipi_ecs.core import daemon
@@ -12,6 +13,7 @@ from ipi_ecs.dds.magics import OP_OK
 import ipi_ecs.dds.client as client
 import ipi_ecs.dds.subsystem as dds_subsystem
 import ipi_ecs.dds.magics as magics
+from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, RESOURCE_ACTIVITY, RESOURCE_OPERATOR
 from ipi_ecs.dds.subsystem import StatusItem
 import ipi_ecs.dds.types as types
 import ipi_ecs.core.tcp as tcp
@@ -19,6 +21,13 @@ import ipi_ecs.db.db_library as db_library
 
 from ipi_ecs.logging.client import LogClient
 from ipi_ecs.subsystems.experiment_client import ExperimentClient
+from ipi_ecs.subsystems.run_events import (
+    STREAM_END_KIND,
+    STREAM_START_KIND,
+    RunEventEmitter,
+    RunEventStream,
+    run_event_stream_id,
+)
 
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.exposure_controller import ExposureSettings
@@ -67,6 +76,9 @@ class DummyLaserSyncProvider:
             measured_chopper_frequency_hz=self.__chopper_frequency_hz if chopper_on else 0.0,
             chopper_connected=True,
             waveform_connected=True,
+            chopper_enabled=chopper_on,
+            chopper_at_target=chopper_on,
+            frequency_tolerance_hz=2.0,
         )
 
     def set_skew_rate(self, skew_rate: float):
@@ -208,7 +220,7 @@ class DummyLaserSyncProvider:
 
 
 class LaserSyncStatus:
-    def __init__(self, laser_on: bool, laser_warming_up: bool, chopper_on: bool, chopper_starting_up: bool, current_phase: float, target_phase: float, preinit_phase=None, configured_target_phase=None, chopper_frequency_hz=None, desired_laser_on=None, desired_chopper_on=None, chopper_spinning=None, target_chopper_frequency_hz=None, chopper_connected=None, waveform_connected=None, chopper_recovery_exhausted=False, chopper_error=None, waveform_error=None):
+    def __init__(self, laser_on: bool, laser_warming_up: bool, chopper_on: bool, chopper_starting_up: bool, current_phase: float, target_phase: float, preinit_phase=None, configured_target_phase=None, chopper_frequency_hz=None, desired_laser_on=None, desired_chopper_on=None, chopper_spinning=None, target_chopper_frequency_hz=None, chopper_connected=None, waveform_connected=None, chopper_recovery_exhausted=False, chopper_error=None, waveform_error=None, chopper_enabled=None, chopper_at_target=None, frequency_tolerance_hz=None, requested_chopper_frequency_hz=None):
         self.laser_on = laser_on
         self.laser_warming_up = laser_warming_up
         self.chopper_on = chopper_on
@@ -227,6 +239,10 @@ class LaserSyncStatus:
         self.chopper_recovery_exhausted = chopper_recovery_exhausted
         self.chopper_error = chopper_error
         self.waveform_error = waveform_error
+        self.chopper_enabled = chopper_enabled
+        self.chopper_at_target = chopper_at_target
+        self.frequency_tolerance_hz = frequency_tolerance_hz
+        self.requested_chopper_frequency_hz = requested_chopper_frequency_hz
 
     def encode(self) -> bytes:
         return pickle.dumps(self)
@@ -244,6 +260,10 @@ class LaserSyncStatus:
             ("chopper_recovery_exhausted", False),
             ("chopper_error", None),
             ("waveform_error", None),
+            ("chopper_enabled", None),
+            ("chopper_at_target", None),
+            ("frequency_tolerance_hz", None),
+            ("requested_chopper_frequency_hz", None),
         ):
             if not hasattr(status, name):
                 setattr(status, name, default)
@@ -253,10 +273,14 @@ class LaserSyncStatus:
 class LaserSyncSubsystem(ExperimentClient):
     PHASE_EPSILON = 1e-2
     WATCHDOG_STOP_TIMEOUT_SECONDS = 5.0
+    DIAGNOSTIC_STREAM_NAME = "laser.diagnostics"
 
     def __init__(self):
         self.__run = True
         c_uuid = uuid.uuid4()
+        self.__control_lock = threading.RLock()
+        self.__control_claims = {}
+        self.__control_used = set()
 
         self.__logger_sock = tcp.TCPClientSocket()
         self.__logger_sock.connect(("127.0.0.1", 11751))
@@ -297,6 +321,14 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__requested_chopper_frequency_hz = None
         self.__status_publisher = None
         self.__timing_status_publisher = None
+        self.__run_event_provider = None
+        self.__run_event_emitter = RunEventEmitter(uuids.UUID_EXPOSURE_CONTROLLER)
+        self.__diagnostic_stream = None
+        self.__diagnostic_run_id = None
+        self.__diagnostic_phase = None
+        self.__last_diagnostic_fingerprint = None
+        self.__last_laser_status = None
+        self.__pending_run_id = None
         self.__status_item_cache = dict()
         self.__acquisition_health = None
         self.__acquisition_health_received_at = 0.0
@@ -318,6 +350,7 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__preinit_setup_pending = False
         self.__start_setup_pending = False
         self.__stop_setup_pending = False
+        self.__stop_without_output = False
 
         self.__test_preinit_setup_pending = False
         self.__test_init_setup_pending = False
@@ -535,7 +568,22 @@ class LaserSyncSubsystem(ExperimentClient):
             handle.feedback(magics.OP_IN_PROGRESS + f": {step_label}...".encode("utf-8"))
 
         try:
-            ok, status = setter(*args)
+            context = None
+            if handle is not None:
+                context = handle.get_context() if hasattr(handle, "get_context") else None
+                if context is not None:
+                    context.check_active()
+                    self.__mark_control_use(context)
+            if context is not None and args and args[0] is True and setter in (self.__sync.set_laser_on, self.__sync.set_chopper_on):
+                with self.__control_lock:
+                    context.check_active()
+                    if not any(claim.get_mode() == RESOURCE_ACTIVITY for claim in self.__control_claims.values()):
+                        return False, b"Enabling laser or chopper requires a live activity; the previous activity has ended."
+                    self.__control_used.update(claim.get_uuid() for claim in self.__control_claims.values()
+                                               if claim.get_mode() == RESOURCE_ACTIVITY)
+                    ok, status = setter(*args)
+            else:
+                ok, status = setter(*args)
         except Exception as exc:
             self.__log(
                 f"Provider operation {step_label} raised an exception: {exc}",
@@ -605,28 +653,47 @@ class LaserSyncSubsystem(ExperimentClient):
             )
             return None
 
+    @staticmethod
+    def __chopper_ready(status) -> bool:
+        """Keep sync readiness separate from the controller's enable readback."""
+        if getattr(status, "chopper_connected", None) is False:
+            return False
+        if getattr(status, "chopper_enabled", None) is False:
+            return False
+        at_target = getattr(status, "chopper_at_target", None)
+        if at_target is not None:
+            return bool(at_target)
+        if getattr(status, "chopper_enabled", None) is not None:
+            return False  # Modern readback exists, but its frequency is unknown.
+        return bool(status.chopper_on)  # Legacy providers reported readiness here.
+
     def __update_status_items(self):
         provider_status = self.__get_provider_status()
         laser_on = provider_status.laser_on if provider_status is not None else self.__sync.get_laser_on()
         chopper_on = provider_status.chopper_on if provider_status is not None else self.__sync.get_chopper_on()
+        chopper_ready = self.__chopper_ready(provider_status) if provider_status is not None else self.__sync.get_chopper_on()
         laser_warming = self.__sync.get_laser_warming_up()
         chopper_starting = provider_status.chopper_starting_up if provider_status is not None else self.__sync.get_chopper_starting_up()
 
         self.__update_watchdog_alarm_status()
         if self.__watchdog_alarm_context is not None:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Acquisition watchdog active")
+        elif provider_status is not None and not provider_status.chopper_connected:
+            self.__put_status_item_if_changed(0, StatusItem.STATE_WARN, "Chopper state unavailable")
+        elif provider_status is not None and provider_status.chopper_error:
+            self.__put_status_item_if_changed(0, StatusItem.STATE_WARN, provider_status.chopper_error)
         elif laser_warming:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Warming up")
         elif chopper_starting:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Starting")
-        elif laser_on and chopper_on and not self.__phase_at(self.__sync.get_target_phase()):
+        elif laser_on and chopper_ready and not self.__phase_at(self.__sync.get_target_phase()):
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Moving phase")
-        elif laser_on and chopper_on:
+        elif laser_on and chopper_ready:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Ready")
-        elif provider_status is not None and provider_status.desired_chopper_on and provider_status.chopper_spinning:
-            self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Chopper outside target tolerance")
-        elif provider_status is not None and provider_status.desired_chopper_on:
-            self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Chopper recovering")
+        elif chopper_on and not chopper_ready:
+            self.__put_status_item_if_changed(0, StatusItem.STATE_WARN, "Chopper not at target frequency")
+        elif provider_status is not None and not chopper_on and provider_status.chopper_spinning:
+            self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Chopper disabled; still spinning")
         elif laser_on:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Laser on")
         elif chopper_on:
@@ -634,7 +701,7 @@ class LaserSyncSubsystem(ExperimentClient):
         else:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Idle")
 
-        if laser_on and not chopper_on:
+        if laser_on and not chopper_ready:
             self.__put_status_item_if_changed(100, StatusItem.STATE_ALARM, "Laser enabled while chopper is not at target frequency.")
             self.__put_status_item_if_changed(101, StatusItem.STATE_ALARM, "Laser has no valid chopper sync source.")
         else:
@@ -689,18 +756,138 @@ class LaserSyncSubsystem(ExperimentClient):
 
         return True, f"Reset to initial phase {self.__initial_phase:.3f}.".encode("utf-8")
 
+    def __on_control_claim(self, _requester, claim, handle):
+        with self.__control_lock:
+            self.__control_claims[claim.get_uuid()] = claim
+        handle.ret()
+
+    def __mark_control_use(self, context):
+        if not hasattr(context, "get_wire"):
+            return
+        with self.__control_lock:
+            context.check_active()
+            self.__control_used.update(claim.get_uuid() for claim in context.get_wire().get_claims()
+                                       if claim.get_mode() == RESOURCE_ACTIVITY and claim.get_uuid() in self.__control_claims)
+
+    def __activity_was_used(self, handle):
+        context = handle.get_context() if hasattr(handle, "get_context") else None
+        if context is None or not hasattr(context, "get_wire"):
+            return True
+        with self.__control_lock:
+            claims = [claim for claim in context.get_wire().get_claims() if claim.get_mode() == RESOURCE_ACTIVITY]
+            return not claims or any(claim.get_uuid() in self.__control_used for claim in claims)
+
+    def __on_control_release(self, claim, _reason, handle):
+        with self.__control_lock:
+            self.__control_claims.pop(claim.get_uuid(), None)
+            used = claim.get_uuid() in self.__control_used
+            self.__control_used.discard(claim.get_uuid())
+            cleanup = ((claim.get_mode() == RESOURCE_ACTIVITY and used)
+                       or (claim.get_mode() == RESOURCE_OPERATOR and not self.__control_claims))
+        if cleanup:
+            self.__enqueue_setter_job("control_cleanup", (handle, claim.get_mode() == RESOURCE_ACTIVITY))
+        else:
+            # The SDK still drains this claim's outstanding command contexts.
+            handle.ret()
+
+    def __on_control_recover(self, _action, handle):
+        with self.__control_lock:
+            self.__control_claims.clear()
+            self.__control_used.clear()
+        self.__enqueue_setter_job("control_cleanup", (handle, True))
+
+    def __execute_control_cleanup(self, payload):
+        handle, activity_cleanup = payload
+        with self.__control_lock:
+            if not activity_cleanup and self.__control_claims:
+                handle.ret()
+                return
+        # Execute in the same queue as normal setters, after any physical call
+        # already in progress. SDK cleanup acknowledgement also waits for its
+        # cancelled command contexts to finish.
+        self.__discard_cancelled_handles()
+        ok, reason = self.__provider_set(None, "Releasing laser control", self.__sync.set_laser_on, False)
+        if not ok or self.__sync.get_laser_on():
+            handle.fail(reason or b"Laser output did not disable during ownership cleanup.")
+            return
+        self.__experiment_active = False
+        self.__test_active = False
+        handle.ret()
+
+    def __discard_cancelled_handles(self):
+        for name in ("preinit", "start", "stop", "test_preinit", "test_init", "test_stop",
+                     "test_laser_on", "test_laser_off", "test_chopper_on", "test_chopper_off",
+                     "test_set_phase", "do_timed_exposure", "do_continuous_exposure", "laser_shut"):
+            attribute = "_LaserSyncSubsystem__" + name + "_handle"
+            handle = getattr(self, attribute, None)
+            context = handle.get_context() if handle is not None and hasattr(handle, "get_context") else None
+            if context is None:
+                continue
+            try:
+                context.check_active()
+            except RuntimeError as exc:
+                handle.fail(str(exc).encode())
+                setattr(self, attribute, None)
+                pending = "_LaserSyncSubsystem__" + name + "_setup_pending"
+                if hasattr(self, pending):
+                    setattr(self, pending, False)
+
+    def __control_event(self, callback, pending_name):
+        def invoke(requester, value, handle):
+            with self.__control_lock:
+                if getattr(self, "_LaserSyncSubsystem__" + pending_name + "_handle", None) is not None:
+                    handle.fail(b"This laser command is already in progress.")
+                    return
+                context = handle.get_context()
+                if context is not None:
+                    context.begin()
+                callback(requester, value, handle)
+        return invoke
+
+    def __control_kv(self, setter):
+        def invoke(requester, value, handle):
+            self.__enqueue_setter_job("control_kv", (setter, requester, value, handle))
+        return invoke
+
+    def __execute_control_kv(self, payload):
+        setter, requester, value, handle = payload
+        try:
+            context = handle.get_context()
+            if context is not None:
+                context.begin()
+                self.__mark_control_use(context)
+            state, result = setter(None, requester, value)
+            if state == magics.TRANSOP_STATE_OK:
+                handle.ret(result)
+            else:
+                handle.fail(result)
+        except Exception as exc:
+            handle.fail(str(exc).encode())
+
     def __enqueue_setter_job(self, job_name: str, payload=None):
-        self.__setter_queue.put((job_name, payload))
+        owner = {
+            "exp_preinit": "preinit", "exp_preinit_laser": "preinit", "exp_start": "start", "exp_stop": "stop",
+            "test_preinit_laser": "test_preinit",
+        }.get(job_name, job_name)
+        attribute = "_LaserSyncSubsystem__" + owner + "_handle"
+        expected = getattr(self, attribute, None)
+        self.__setter_queue.put((job_name, payload, attribute, expected))
 
     def __setter_worker_thread(self, stop_flag: daemon.StopFlag):
         while stop_flag.run() and self.__run:
             try:
-                job_name, payload = self.__setter_queue.get(timeout=0.1)
+                job_name, payload, attribute, expected = self.__setter_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
             try:
-                if job_name == "exp_preinit":
+                if expected is not None and getattr(self, attribute, None) is not expected:
+                    continue
+                if job_name == "control_cleanup":
+                    self.__execute_control_cleanup(payload)
+                elif job_name == "control_kv":
+                    self.__execute_control_kv(payload)
+                elif job_name == "exp_preinit":
                     self.__execute_exp_preinit_setters()
                 elif job_name == "exp_preinit_laser":
                     self.__execute_exp_preinit_laser_setters()
@@ -824,6 +1011,11 @@ class LaserSyncSubsystem(ExperimentClient):
     def __execute_exp_stop_setters(self):
         handle = self.__stop_handle
         if handle is None:
+            self.__stop_setup_pending = False
+            return
+
+        if not self.__activity_was_used(handle):
+            self.__stop_without_output = True
             self.__stop_setup_pending = False
             return
 
@@ -1191,6 +1383,194 @@ class LaserSyncSubsystem(ExperimentClient):
     def __phase_at(self, phase: float) -> bool:
         return abs(self.__sync.get_current_phase() - phase) <= self.PHASE_EPSILON
 
+    def __emit_diagnostic_event(self, kind: str, payload: dict) -> bool:
+        if self.__diagnostic_stream is None:
+            return False
+        try:
+            timestamp_ns = time.time_ns()
+            event = self.__diagnostic_stream.event(
+                kind,
+                payload,
+                producer_unix_ns=timestamp_ns,
+                producer_monotonic_ns=time.monotonic_ns(),
+            )
+            self.__run_event_emitter.emit(event)
+            return True
+        except Exception as exc:
+            try:
+                self.__log(
+                    f"Laser diagnostic telemetry failed: {type(exc).__name__}: {exc}",
+                    level="ERROR",
+                    event="laser_diagnostic_telemetry_failed",
+                )
+            except Exception:
+                pass
+            return False
+
+    def __open_diagnostic_stream(self, run_id: uuid.UUID | None) -> None:
+        if run_id is None:
+            return
+        if self.__diagnostic_stream is not None and self.__diagnostic_run_id == run_id:
+            return
+        self.__diagnostic_run_id = run_id
+        self.__diagnostic_phase = "PREINIT"
+        self.__last_diagnostic_fingerprint = None
+        self.__diagnostic_stream = RunEventStream(
+            run_id,
+            run_event_stream_id(run_id, uuids.UUID_LASER_CONTROLLER, self.DIAGNOSTIC_STREAM_NAME),
+            self.DIAGNOSTIC_STREAM_NAME,
+            uuids.UUID_LASER_CONTROLLER,
+        )
+        self.__emit_diagnostic_event(
+            STREAM_START_KIND,
+            {
+                "source": "Laser Sync",
+                "preinit_phase": self.__preinit_phase,
+                "configured_target_phase": self.__target_phase,
+                "requested_chopper_frequency_hz": self.__requested_chopper_frequency_hz,
+            },
+        )
+        if self.__last_laser_status is not None:
+            self.__record_diagnostic_state(self.__last_laser_status)
+
+    def __set_diagnostic_phase(self, phase: str) -> None:
+        if self.__diagnostic_stream is None or self.__diagnostic_phase == phase:
+            return
+        self.__diagnostic_phase = phase
+        self.__last_diagnostic_fingerprint = None
+        if self.__last_laser_status is not None:
+            self.__record_diagnostic_state(self.__last_laser_status)
+
+    def __record_diagnostic_state(self, status: LaserSyncStatus) -> None:
+        self.__last_laser_status = status
+        if self.__diagnostic_stream is None or self.__diagnostic_phase is None:
+            return
+
+        phase_target = (
+            self.__preinit_phase
+            if self.__diagnostic_phase == "PREINIT"
+            else self.__target_phase
+        )
+        phase_ready = abs(status.current_phase - phase_target) <= self.PHASE_EPSILON
+        laser_ready = status.laser_on and not status.laser_warming_up
+        chopper_ready = self.__chopper_ready(status) and not status.chopper_starting_up
+        if self.__diagnostic_phase == "STOPPING":
+            gate_ready = not status.laser_on
+            blockers = [] if gate_ready else ["laser_on"]
+        else:
+            blockers = []
+            if not status.chopper_on:
+                blockers.append("chopper_off")
+            elif status.chopper_starting_up:
+                blockers.append("chopper_starting")
+            elif not chopper_ready:
+                blockers.append("chopper_not_at_target")
+            if not status.laser_on:
+                blockers.append("laser_off")
+            elif status.laser_warming_up:
+                blockers.append("laser_warming")
+            if not phase_ready:
+                blockers.append("phase_positioning")
+            gate_ready = laser_ready and chopper_ready and phase_ready
+
+        recovery_active = bool(
+            status.desired_chopper_on
+            and not status.chopper_on
+            and not status.chopper_recovery_exhausted
+            and getattr(status, "chopper_enabled", None) is None
+        )
+        diagnostics = []
+        if status.chopper_connected is False:
+            diagnostics.append("chopper_disconnected")
+        if status.waveform_connected is False:
+            diagnostics.append("waveform_disconnected")
+        if recovery_active:
+            diagnostics.append("chopper_recovery_active")
+        if status.chopper_recovery_exhausted:
+            diagnostics.append("chopper_recovery_exhausted")
+        if status.chopper_error:
+            diagnostics.append("chopper_error")
+        if status.waveform_error:
+            diagnostics.append("waveform_error")
+
+        fingerprint = (
+            self.__diagnostic_phase,
+            gate_ready,
+            tuple(blockers),
+            tuple(diagnostics),
+            status.desired_laser_on,
+            status.laser_on,
+            status.laser_warming_up,
+            status.desired_chopper_on,
+            status.chopper_on,
+            status.chopper_starting_up,
+            status.chopper_spinning,
+            status.chopper_enabled,
+            status.chopper_at_target,
+            status.target_chopper_frequency_hz,
+            status.chopper_connected,
+            status.waveform_connected,
+            status.chopper_recovery_exhausted,
+            status.chopper_error,
+            status.waveform_error,
+            phase_ready,
+            status.target_phase,
+        )
+        if fingerprint == self.__last_diagnostic_fingerprint:
+            return
+
+        payload = {
+            "phase": self.__diagnostic_phase,
+            "gate_ready": gate_ready,
+            "blockers": blockers,
+            "diagnostics": diagnostics,
+            "laser": {
+                "desired_on": status.desired_laser_on,
+                "on": status.laser_on,
+                "warming_up": status.laser_warming_up,
+                "ready": laser_ready,
+            },
+            "chopper": {
+                "desired_on": status.desired_chopper_on,
+                "on": status.chopper_on,
+                "starting_up": status.chopper_starting_up,
+                "spinning": status.chopper_spinning,
+                "enabled": status.chopper_enabled,
+                "at_target": status.chopper_at_target,
+                "ready": chopper_ready,
+                "target_frequency_hz": status.target_chopper_frequency_hz,
+                "measured_frequency_hz": status.chopper_frequency_hz,
+                "frequency_tolerance_hz": status.frequency_tolerance_hz,
+                "connected": status.chopper_connected,
+                "recovery_active": recovery_active,
+                "recovery_exhausted": status.chopper_recovery_exhausted,
+                "error": status.chopper_error,
+            },
+            "waveform": {
+                "connected": status.waveform_connected,
+                "error": status.waveform_error,
+            },
+            "phase_position": {
+                "current": status.current_phase,
+                "commanded_target": status.target_phase,
+                "required_target": phase_target,
+                "ready": phase_ready,
+            },
+        }
+        if self.__emit_diagnostic_event("laser.readiness", payload):
+            self.__last_diagnostic_fingerprint = fingerprint
+
+    def __close_diagnostic_stream(self, outcome: str) -> None:
+        if self.__diagnostic_stream is None:
+            return
+        if self.__last_laser_status is not None:
+            self.__record_diagnostic_state(self.__last_laser_status)
+        self.__emit_diagnostic_event(STREAM_END_KIND, {"outcome": outcome})
+        self.__diagnostic_stream = None
+        self.__diagnostic_run_id = None
+        self.__diagnostic_phase = None
+        self.__last_diagnostic_fingerprint = None
+
     def __preinit_ready(self) -> bool:
         return (
             self.__sync.get_laser_on()
@@ -1208,6 +1588,8 @@ class LaserSyncSubsystem(ExperimentClient):
         while stop_flag.run() and self.__run:
             time.sleep(0.01)
 
+            self.__discard_cancelled_handles()
+
             if (self.__preinit_handle is not None and not self.__preinit_setup_pending
                     and self.__watchdog_alarm_context is None):
                 if not self.__sync.get_laser_on() and self.__sync.get_chopper_on():
@@ -1219,12 +1601,14 @@ class LaserSyncSubsystem(ExperimentClient):
 
             if (self.__start_handle is not None and not self.__start_setup_pending
                     and self.__watchdog_alarm_context is None and self.__init_ready()):
+                self.__set_diagnostic_phase("RUNNING")
                 self._on_did_start(b"Target phase reached.")
                 self.__start_handle = None
 
             if self.__stop_handle is not None:
-                if not self.__stop_setup_pending and not self.__sync.get_laser_on():
-                    self._on_did_stop(b"Laser disabled.")
+                if not self.__stop_setup_pending and (getattr(self, "_LaserSyncSubsystem__stop_without_output", False) or not self.__sync.get_laser_on()):
+                    self.__close_diagnostic_stream("STOPPED")
+                    self._on_did_stop(b"Unused activity ended; laser output unchanged." if getattr(self, "_LaserSyncSubsystem__stop_without_output", False) else b"Laser disabled.")
                     self.__stop_handle = None
                     self.__experiment_active = False
                     # Keep the watchdog cause visible after stopping; a new run resets it.
@@ -1250,7 +1634,9 @@ class LaserSyncSubsystem(ExperimentClient):
             if self.__status_publisher is not None and (time.monotonic() - last_status_publish) > 0.1:
                 last_status_publish = time.monotonic()
                 self.__update_acquisition_watchdog()
-                self.__status_publisher.value = self.__get_status().encode()
+                status = self.__get_status()
+                self.__record_diagnostic_state(status)
+                self.__status_publisher.value = status.encode()
                 if self.__timing_status_publisher is not None:
                     self.__timing_status_publisher.value = self.__get_timing_status(
                         sampled_at_unix_ns=time.time_ns(),
@@ -1279,6 +1665,10 @@ class LaserSyncSubsystem(ExperimentClient):
             chopper_recovery_exhausted=provider_status.chopper_recovery_exhausted if provider_status is not None else False,
             chopper_error=provider_status.chopper_error if provider_status is not None else None,
             waveform_error=provider_status.waveform_error if provider_status is not None else None,
+            chopper_enabled=getattr(provider_status, "chopper_enabled", None),
+            chopper_at_target=getattr(provider_status, "chopper_at_target", None),
+            frequency_tolerance_hz=getattr(provider_status, "frequency_tolerance_hz", None),
+            requested_chopper_frequency_hz=getattr(provider_status, "requested_chopper_frequency_hz", None),
         )
 
     def __get_timing_status(
@@ -1291,7 +1681,8 @@ class LaserSyncSubsystem(ExperimentClient):
         return LaserTimingState(
             laser_on=provider_status.laser_on if provider_status is not None else self.__sync.get_laser_on(),
             laser_warming_up=self.__sync.get_laser_warming_up(),
-            chopper_on=provider_status.chopper_on if provider_status is not None else self.__sync.get_chopper_on(),
+            # The acquisition timing contract uses this field as sync readiness.
+            chopper_on=self.__chopper_ready(provider_status) if provider_status is not None else self.__sync.get_chopper_on(),
             chopper_starting_up=provider_status.chopper_starting_up if provider_status is not None else self.__sync.get_chopper_starting_up(),
             current_phase=self.__sync.get_current_phase(),
             preinit_phase=self.__preinit_phase,
@@ -1357,6 +1748,7 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__update_watchdog_alarm_status()
 
     def _on_preinit(self, handle):
+        self.__open_diagnostic_stream(self.__pending_run_id)
         self.__experiment_active = True
         # A prior exposure's latched health must not trip this new exposure.
         # A missing fresh update still trips the ordinary stale-health deadline.
@@ -1378,6 +1770,7 @@ class LaserSyncSubsystem(ExperimentClient):
         return True, b": preinit accepted, configuring laser/chopper."
 
     def _on_start(self, handle):
+        self.__set_diagnostic_phase("INIT")
         self.__start_handle = handle
         self.__start_setup_pending = True
         self.__enqueue_setter_job("exp_start")
@@ -1398,7 +1791,9 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__start_handle = None
         self.__preinit_setup_pending = False
         self.__start_setup_pending = False
+        self.__set_diagnostic_phase("STOPPING")
         self.__stop_handle = handle
+        self.__stop_without_output = False
         self.__stop_setup_pending = True
         self.__enqueue_setter_job("exp_stop")
 
@@ -1431,6 +1826,7 @@ class LaserSyncSubsystem(ExperimentClient):
             return False, b"Laser test control is active."
 
         self.__requested_chopper_frequency_hz = frequency
+        self.__pending_run_id = None if state is None else state.get_uuid()
         return super()._can_preinit(settings, state)
 
     def __test_in_progress(self) -> bool:
@@ -1688,27 +2084,34 @@ class LaserSyncSubsystem(ExperimentClient):
         return (magics.TRANSOP_STATE_OK, OP_OK)
 
     def __on_chopper_frequency_read(self, _requester):
-        target_hz = self.__sync.get_hardware_status().target_chopper_frequency_hz
+        refresh = getattr(self.__sync, "refresh_hardware_status", self.__sync.get_hardware_status)
+        target_hz = refresh().target_chopper_frequency_hz
         if target_hz is None:
             return (magics.TRANSOP_STATE_REJ, b"Chopper target frequency is unavailable.")
         return (magics.TRANSOP_STATE_OK, float(target_hz))
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        control = handle.add_resource(b"control", ActivityResourcePolicy())
+        control.on_claim(self.__on_control_claim).on_release(self.__on_control_release).on_recover(self.__on_control_recover)
+        ordinary = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY, RESOURCE_OPERATOR))]
+        activity = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY,))]
         self.__watchdog_stop_event = handle.add_event_provider(b"stop_exposure")
+        self.__run_event_provider = handle.add_event_provider(b"append_exposure_run_event")
+        self.__run_event_emitter.set_provider(self.__run_event_provider)
 
-        handle.add_event_handler(b"laser_test_preinit").on_called(self.__on_test_preinit)
-        handle.add_event_handler(b"laser_test_init").on_called(self.__on_test_init)
-        handle.add_event_handler(b"laser_test_stop").on_called(self.__on_test_stop)
-        handle.add_event_handler(b"laser_test_laser_on").on_called(self.__on_test_laser_on)
-        handle.add_event_handler(b"laser_test_laser_off").on_called(self.__on_test_laser_off)
-        handle.add_event_handler(b"laser_test_chopper_on").on_called(self.__on_test_chopper_on)
-        handle.add_event_handler(b"laser_test_chopper_off").on_called(self.__on_test_chopper_off)
-        handle.add_event_handler(b"laser_test_set_phase").on_called(self.__on_test_set_phase)
+        handle.add_event_handler(b"laser_test_preinit").set_resources(activity).on_called(self.__control_event(self.__on_test_preinit, "test_preinit"))
+        handle.add_event_handler(b"laser_test_init").set_resources(activity).on_called(self.__control_event(self.__on_test_init, "test_init"))
+        handle.add_event_handler(b"laser_test_stop").set_resources(ordinary).on_called(self.__control_event(self.__on_test_stop, "test_stop"))
+        handle.add_event_handler(b"laser_test_laser_on").set_resources(ordinary).on_called(self.__control_event(self.__on_test_laser_on, "test_laser_on"))
+        handle.add_event_handler(b"laser_test_laser_off").set_resources(ordinary).on_called(self.__control_event(self.__on_test_laser_off, "test_laser_off"))
+        handle.add_event_handler(b"laser_test_chopper_on").set_resources(ordinary).on_called(self.__control_event(self.__on_test_chopper_on, "test_chopper_on"))
+        handle.add_event_handler(b"laser_test_chopper_off").set_resources(ordinary).on_called(self.__control_event(self.__on_test_chopper_off, "test_chopper_off"))
+        handle.add_event_handler(b"laser_test_set_phase").set_resources(ordinary).on_called(self.__control_event(self.__on_test_set_phase, "test_set_phase"))
 
-        handle.add_event_handler(b"laser_do_timed_exposure").on_called(self.__on_do_timed_exposure)
-        handle.add_event_handler(b"laser_do_continuous_exposure").on_called(self.__on_do_continuous_exposure)
-        handle.add_event_handler(b"laser_shut").on_called(self.__on_laser_shut)
+        handle.add_event_handler(b"laser_do_timed_exposure").set_resources(activity).on_called(self.__control_event(self.__on_do_timed_exposure, "do_timed_exposure"))
+        handle.add_event_handler(b"laser_do_continuous_exposure").set_resources(activity).on_called(self.__control_event(self.__on_do_continuous_exposure, "do_continuous_exposure"))
+        handle.add_event_handler(b"laser_shut").set_resources(ordinary).on_called(self.__control_event(self.__on_laser_shut, "laser_shut"))
 
         self.__status_publisher = handle.get_kv_property(b"status", False, True, True)
         self.__status_publisher.set_type(types.ByteTypeSpecifier())
@@ -1733,39 +2136,47 @@ class LaserSyncSubsystem(ExperimentClient):
         preinit_phase_kv = handle.add_kv_handler(b"preinit_phase")
         preinit_phase_kv.set_type(types.FloatTypeSpecifier())
         preinit_phase_kv.on_set(self.__on_preinit_phase_write)
+        preinit_phase_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_preinit_phase_write))
         preinit_phase_kv.on_get(self.__on_preinit_phase_read)
 
         target_phase_kv = handle.add_kv_handler(b"target_phase")
         target_phase_kv.set_type(types.FloatTypeSpecifier())
         target_phase_kv.on_set(self.__on_target_phase_write)
+        target_phase_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_target_phase_write))
         target_phase_kv.on_get(self.__on_target_phase_read)
 
         initial_phase_kv = handle.add_kv_handler(b"initial_phase")
         initial_phase_kv.set_type(types.FloatTypeSpecifier())
         initial_phase_kv.on_set(self.__on_initial_phase_write)
+        initial_phase_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_initial_phase_write))
         initial_phase_kv.on_get(self.__on_initial_phase_read)
 
         skew_rate_kv = handle.add_kv_handler(b"skew_rate")
         skew_rate_kv.set_type(types.FloatTypeSpecifier())
         skew_rate_kv.on_set(self.__on_skew_rate_write)
+        skew_rate_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_skew_rate_write))
         skew_rate_kv.on_get(self.__on_skew_rate_read)
 
         laser_warmup_kv = handle.add_kv_handler(b"laser_warmup_time")
         laser_warmup_kv.set_type(types.FloatTypeSpecifier())
         laser_warmup_kv.on_set(self.__on_laser_warmup_time_write)
+        laser_warmup_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_laser_warmup_time_write))
         laser_warmup_kv.on_get(self.__on_laser_warmup_time_read)
 
         chopper_startup_kv = handle.add_kv_handler(b"chopper_startup_time")
         chopper_startup_kv.set_type(types.FloatTypeSpecifier())
         chopper_startup_kv.on_set(self.__on_chopper_startup_time_write)
+        chopper_startup_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_chopper_startup_time_write))
         chopper_startup_kv.on_get(self.__on_chopper_startup_time_read)
 
         chopper_frequency_kv = handle.add_kv_handler(b"chopper_frequency_hz")
         chopper_frequency_kv.set_type(types.FloatTypeSpecifier())
         chopper_frequency_kv.on_set(self.__on_chopper_frequency_write)
+        chopper_frequency_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_chopper_frequency_write))
         chopper_frequency_kv.on_get(self.__on_chopper_frequency_read)
 
-        self._setup_subsystem(handle)
+        self._setup_subsystem(handle, resource_name=b"control")
+        handle.register_resources().catch(lambda *args, **kwargs: self.__log(f"Laser control registration failed: {args} {kwargs}", level="ERROR"))
 
     def ok(self):
         return self.__run and self.__client.ok() and self.__daemon.is_ok()
@@ -1777,8 +2188,17 @@ class LaserSyncSubsystem(ExperimentClient):
         while (not self.__config_save_queue.empty() or self.__config_save_in_progress) and (time.monotonic() - begin) < 2.0:
             time.sleep(0.05)
 
+        self.__close_diagnostic_stream("SHUTDOWN")
         self.__daemon.stop()
         self.__sync.stop()
+
+        if not self.__run_event_emitter.flush(5.0):
+            self.__log(
+                "Laser diagnostic events did not flush before shutdown.",
+                level="ERROR",
+                event="laser_diagnostic_flush_timeout",
+            )
+        self.__run_event_emitter.close()
 
         self.__client.close()
         self.__logger_sock.close()

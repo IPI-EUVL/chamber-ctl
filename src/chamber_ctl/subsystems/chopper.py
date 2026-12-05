@@ -747,6 +747,12 @@ class TargetController(ExperimentClient):
         self.__run = False
 
 
+# This historical module also exported the target controller. Keep that import
+# and entry point using the current provider, including its ownership manifest.
+# The old definition above must not register a second, unprotected implementation.
+from chamber_ctl.subsystems.target_controller import TargetController
+
+
 def main(stop_event: "multiprocessing.Event"):
     m_target_controller = TargetController()
     print("Target Controller started.")

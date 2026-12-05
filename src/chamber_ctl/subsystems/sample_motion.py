@@ -13,6 +13,7 @@ import ipi_ecs.dds.client as client
 import ipi_ecs.dds.magics as magics
 import ipi_ecs.dds.types as types
 from ipi_ecs.subsystems.experiment_client import ExperimentClient, RunState
+from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, RESOURCE_ACTIVITY, RESOURCE_OPERATOR
 from ipi_ecs.dds.subsystem import StatusItem
 from ipi_ecs.dds.magics import OP_OK
 from ipi_ecs.logging.client import LogClient
@@ -452,10 +453,11 @@ class StageProvider:
             s_i += 1
 
 class PiStageController(StageProvider):
-    def __init__(self, client : StepperClient):
+    def __init__(self, client : StepperClient, logger: LogClient):
         super().__init__()
 
         self.__client = client
+        self.__logger = logger
         self.__opqueue = queue.Queue()
         self.__shutdown_flag = False
 
@@ -484,6 +486,7 @@ class PiStageController(StageProvider):
                 
 
             if not self.__opqueue.empty():
+                self.__busy = True
                 func, args = self.__opqueue.get()
                 try:
                     func(*args)
@@ -494,7 +497,10 @@ class PiStageController(StageProvider):
                         self.__last_homing_error = str(exc)
                     self.__state = STATE_IDLE
                     print(f"Sample motion operation failed: {exc}")
+                    self.__logger.log(f"Sample motion operation failed: {exc}", level="ERROR", subsystem="Stage Controller")
                     continue
+                finally:
+                    self.__busy = False
                 self.__state = STATE_IDLE
 
             time.sleep(0.1)
@@ -524,6 +530,7 @@ class PiStageController(StageProvider):
             time.sleep(0.1)
 
         if (time.time() - start_time) > timeout:
+            self.__logger.log("Timeout while waiting for motion", level="ERROR", subsystem="Stage Controller")
             raise TimeoutError("Timeout while waiting for motion")
         
     def __homing_routine(self):
@@ -544,8 +551,10 @@ class PiStageController(StageProvider):
                 break
             else:
                 print(f"Rot homing attempt {i+1} failed, retrying...")
+                self.__logger.log(f"Rot homing attempt {i+1} failed, retrying...", level="WARNING", subsystem="Stage Controller")
                 time.sleep(0.5)
         else:
+            self.__logger.log("Rot homing failed after multiple attempts!", level="ERROR", subsystem="Stage Controller")
             raise Exception("Rot homing failed after multiple attempts!")
 
         self.__state = STATE_IDLE
@@ -587,6 +596,7 @@ class PiStageController(StageProvider):
             raise Exception("Could not home rot!")
 
         print(f"Rot home position FAST: {h_pos / STEPS_PER_ROT * 360.0} deg")
+        self.__logger.log(f"Rot home position FAST: {h_pos / STEPS_PER_ROT * 360.0} deg", level="INFO", subsystem="Stage Controller")
         h_fast = h_pos
 
         self.__move_blocking(0, STEPS_PER_ROT * -0.2)
@@ -608,6 +618,7 @@ class PiStageController(StageProvider):
             raise Exception("Could not home rot!")
 
         print(f"Rot home position SLOW (A): {h_pos / STEPS_PER_ROT * 360.0} deg")
+        self.__logger.log(f"Rot home position SLOW (A): {h_pos / STEPS_PER_ROT * 360.0} deg", level="INFO", subsystem="Stage Controller")
         h_a = h_pos
 
         self.__client.queue_set(0, h_pos)
@@ -629,6 +640,7 @@ class PiStageController(StageProvider):
             raise Exception("Could not home rot!")
 
         print(f"Rot home position SLOW (B): {h_pos / STEPS_PER_ROT * 360.0} deg")
+        self.__logger.log(f"Rot home position SLOW (B): {h_pos / STEPS_PER_ROT * 360.0} deg", level="INFO", subsystem="Stage Controller")
         h_b = h_pos
 
         """
@@ -653,6 +665,7 @@ class PiStageController(StageProvider):
             raise Exception("Could not home rot!")
 
         print(f"Rot home position SLOW (C): {h_pos / STEPS_PER_ROT * 360.0} deg")
+        self.__logger.log(f"Rot home position SLOW (C): {h_pos / STEPS_PER_ROT * 360.0} deg", level="INFO", subsystem="Stage Controller")
         h_c = h_pos
         """
 
@@ -757,6 +770,8 @@ class PiStageController(StageProvider):
     def get_state(self):
         if not self.__client.is_online():
             return STATE_OFFLINE
+        if self.__state == STATE_IDLE and (self.__busy or not self.__opqueue.empty() or self.__client.is_moving()):
+            return STATE_MOVING
         return self.__state
 
     def get_connection_error(self):
@@ -878,6 +893,8 @@ class SampleMotionSubsystem(ExperimentClient):
         self.__connected = False
         self.__did_config = False
         self.__subsystem = None
+        self.__control_lock = threading.RLock()
+        self.__control_claims = {}
 
         self.__offset = [0.0, 0.0]
         self.__target_slot = -1
@@ -910,7 +927,7 @@ class SampleMotionSubsystem(ExperimentClient):
 
         #use_mock = os.environ.get("SAMPLE_MOTION_USE_MOCK", "0").strip().lower() in ("1", "true", "yes")
         #if use_mock:
-        self.__stage: StageProvider = PiStageController(StepperClient(PORT, PI_ADDR))
+        self.__stage: StageProvider = PiStageController(StepperClient(PORT, PI_ADDR), self.__logger)
         self.__log("Initialized sample motion with mock stage backend.")
         #else:
         #    self.__stage = PiStageController(StepperClient(PORT, PI_ADDR))
@@ -947,6 +964,9 @@ class SampleMotionSubsystem(ExperimentClient):
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        control = handle.add_resource(b"control", ActivityResourcePolicy())
+        control.on_claim(self.__on_control_claim).on_release(self.__on_control_release).on_recover(self.__on_control_recover)
+        ordinary = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY, RESOURCE_OPERATOR))]
 
         self.__sample_kv = handle.add_kv_handler(b"sample")
         self.__sample_kv.set_type(types.IntegerTypeSpecifier())
@@ -959,6 +979,7 @@ class SampleMotionSubsystem(ExperimentClient):
         self.__offset_kv.set_type(types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2))
         self.__offset_kv.on_get(self.__on_offset_read)
         self.__offset_kv.on_set(self.__on_offset_write)
+        self.__offset_kv.set_write_resources(ordinary).on_set_request(self.__on_offset_request)
 
         self.__enabled_publisher = handle.get_kv_property(b"enabled", False, True, True)
         self.__enabled_publisher.set_type(types.IntegerTypeSpecifier())
@@ -966,21 +987,48 @@ class SampleMotionSubsystem(ExperimentClient):
         self.__status_publisher = handle.get_kv_property(b"status", False, True, True)
         self.__status_publisher.set_type(types.IntegerTypeSpecifier())
 
-        handle.add_event_handler(b"goto_sample").on_called(self.__on_goto_sample_event).set_types(
+        handle.add_event_handler(b"goto_sample").set_resources(ordinary).on_called(self.__on_goto_sample_event).set_types(
             types.IntegerTypeSpecifier(),
             types.ByteTypeSpecifier(),
         )
-        handle.add_event_handler(b"goto").on_called(self.__on_goto_event).set_types(
+        handle.add_event_handler(b"goto").set_resources(ordinary).on_called(self.__on_goto_event).set_types(
             types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2),
             types.ByteTypeSpecifier(),
         )
-        handle.add_event_handler(b"home_sample").on_called(self.__on_home_event)
-        handle.add_event_handler(b"home_rot_sample").on_called(self.__on_home_rot_event)
+        handle.add_event_handler(b"home_sample").set_resources(ordinary).on_called(self.__on_home_event)
+        handle.add_event_handler(b"home_rot_sample").set_resources(ordinary).on_called(self.__on_home_rot_event)
 
-        self._setup_subsystem(handle)
+        self._setup_subsystem(handle, resource_name=b"control")
+        handle.register_resources().catch(lambda *args, **kwargs: self.__log(f"Sample control registration failed: {args} {kwargs}", level="ERROR"))
 
         self.__connected = True
         self.__log("Sample Motion DDS endpoints configured.")
+
+    @staticmethod
+    def __check_control(handle, *, begin=False):
+        context = handle.get_context() if handle is not None and hasattr(handle, "get_context") else None
+        if context is not None:
+            context.begin() if begin else context.check_active()
+
+    def __on_control_claim(self, _requester, claim, handle):
+        with self.__control_lock:
+            self.__control_claims[claim.get_uuid()] = claim
+        handle.ret()
+
+    def __on_control_release(self, claim, _reason, handle):
+        with self.__control_lock:
+            self.__control_claims.pop(claim.get_uuid(), None)
+        # This stage has no stop primitive. A queue barrier prevents admission
+        # cleanup from claiming completion while previously issued motion runs.
+        self.__op_queue.put(("control_cleanup", claim.get_mode() == RESOURCE_ACTIVITY, handle))
+
+    def __on_control_recover(self, _action, handle):
+        with self.__control_lock:
+            self.__control_claims.clear()
+        self.__op_queue.put(("control_cleanup", True, handle))
+
+    def __on_offset_request(self, requester, value, handle):
+        self.__op_queue.put(("offset", (requester, value), handle))
 
     def __parse_selected_slot(self, settings: ExposureSettings):
         raw_sample = settings.get_sample()
@@ -1239,6 +1287,23 @@ class SampleMotionSubsystem(ExperimentClient):
                 continue
 
             try:
+                if op == "control_cleanup":
+                    if payload:
+                        self.__exp_active = False
+                        self.__exp_selected_slot = None
+                        self.__pending_stop = False
+                        for name in ("preinit", "start", "stop"):
+                            attribute = "_SampleMotionSubsystem__" + name + "_handle"
+                            pending = getattr(self, attribute, None)
+                            if pending is not None:
+                                pending.fail(b"Sample activity ownership ended.")
+                                setattr(self, attribute, None)
+                    if not self.__wait_for_idle(timeout=25.0):
+                        handle.fail(b"Sample motion has not drained; control remains unavailable.")
+                    else:
+                        handle.ret()
+                    continue
+                self.__check_control(handle, begin=op != "exp_preinit")
                 if op == "goto_sample":
                     slot = int(payload)
                     sample_index = self.__stage.slot_to_sample_index(slot)
@@ -1249,6 +1314,7 @@ class SampleMotionSubsystem(ExperimentClient):
                         handle.fail(b"Timed out waiting for target sample.")
                         continue
 
+                    self.__check_control(handle)
                     handle.ret(OP_OK + f": reached sample slot {slot}.".encode("utf-8"))
 
                 elif op == "goto":
@@ -1260,7 +1326,20 @@ class SampleMotionSubsystem(ExperimentClient):
                         handle.fail(b"Timed out waiting for target position.")
                         continue
 
+                    self.__check_control(handle)
                     handle.ret(OP_OK + b": reached requested position.")
+
+                elif op == "offset":
+                    requester, value = payload
+                    state, result = self.__on_offset_write(None, requester, value)
+                    if state != magics.TRANSOP_STATE_OK:
+                        handle.fail(result)
+                        continue
+                    if not self.__wait_for_idle(handle=handle, feedback_msg="applying sample offset"):
+                        handle.fail(b"Timed out waiting for sample offset motion.")
+                        continue
+                    self.__check_control(handle)
+                    handle.ret(result)
 
                 elif op == "home":
                     self.__stage.home()
@@ -1272,6 +1351,7 @@ class SampleMotionSubsystem(ExperimentClient):
                         continue
                     self.__stage.clear_homing_error()
                     self.__target_slot = -1
+                    self.__check_control(handle)
                     handle.ret(OP_OK + b": home complete.")
 
                 elif op == "home_rot":
@@ -1284,6 +1364,7 @@ class SampleMotionSubsystem(ExperimentClient):
                         continue
                     self.__stage.clear_homing_error()
                     self.__target_slot = -1
+                    self.__check_control(handle)
                     handle.ret(OP_OK + b": rotational home complete.")
 
                 elif op == "exp_preinit":
@@ -1309,6 +1390,7 @@ class SampleMotionSubsystem(ExperimentClient):
                         continue
                     self.__stage.clear_homing_error()
 
+                    self.__check_control(handle)
                     self.__target_slot = slot
                     sample_index = self.__stage.slot_to_sample_index(slot)
                     handle.feedback(magics.OP_IN_PROGRESS + f": preinit moving to sample slot {slot}.".encode("utf-8"))
@@ -1317,6 +1399,7 @@ class SampleMotionSubsystem(ExperimentClient):
                         self.__fail_preinit(b"Timed out while moving to selected sample slot.")
                         continue
 
+                    self.__check_control(handle)
                     self._on_did_preinit(OP_OK + f": sample slot {slot} in position.".encode("utf-8"))
                     self.__preinit_handle = None
 

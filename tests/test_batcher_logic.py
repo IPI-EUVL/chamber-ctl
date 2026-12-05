@@ -13,9 +13,11 @@ from chamber_ctl.data.calibration import (
     decode_primary_source_tag,
 )
 from chamber_ctl.subsystems.batcher import (
+    BatchBlockingComponent,
     BatchCoordinator,
     BatchCoordinatorConfig,
     BatchDecisionKind,
+    BatchDecisionReasonCode,
     BatchHistoryStore,
     BatchPlan,
     BatchPlanEntry,
@@ -227,7 +229,11 @@ def test_finalization_and_metric_repair_precede_tallying() -> None:
     repair = assess_batch(_plan(), (recent,), ControllerSnapshot.stopped(), now=104.0)
 
     assert waiting.decision.kind is BatchDecisionKind.WAIT_FINALIZATION
+    assert waiting.decision.reason_code is BatchDecisionReasonCode.FINALIZATION_PENDING
+    assert waiting.decision.blocking_component is BatchBlockingComponent.RUN_FINALIZATION
     assert repair.decision.kind is BatchDecisionKind.REPAIR_METRICS
+    assert repair.decision.reason_code is BatchDecisionReasonCode.METRIC_REPAIR_REQUIRED
+    assert repair.decision.blocking_component is BatchBlockingComponent.METRIC_REPAIR
     assert repair.decision.run_uuid == recent.run_uuid
 
 
@@ -260,6 +266,8 @@ def test_cumulative_actuals_set_remainder_and_overshoot_status() -> None:
     )
 
     assert assessment.decision.kind is BatchDecisionKind.START_REMAINDER
+    assert assessment.decision.reason_code is BatchDecisionReasonCode.START_REMAINDER
+    assert assessment.decision.blocking_component is None
     assert assessment.decision.settings.get_target_dose() == pytest.approx(6.0)
     assert assessment.progress[0].cumulative_dose == pytest.approx(9.0)
     assert assessment.progress[1].state is SampleProgressState.OVERSHOT
@@ -275,6 +283,8 @@ def test_tolerance_boundaries_are_complete() -> None:
 
     assert at_lower.progress[0].state is SampleProgressState.WITHIN_TOLERANCE
     assert at_lower.decision.kind is BatchDecisionKind.COMPLETE
+    assert at_lower.decision.reason_code is BatchDecisionReasonCode.PLAN_COMPLETE
+    assert at_lower.decision.blocking_component is None
     assert at_upper.progress[0].state is SampleProgressState.WITHIN_TOLERANCE
     assert at_upper.decision.kind is BatchDecisionKind.COMPLETE
 
@@ -301,8 +311,12 @@ def test_abort_and_clean_shortfall_pause_until_that_run_is_acknowledged() -> Non
     )
 
     assert abort_pause.decision.kind is BatchDecisionKind.PAUSE_FAILURE
+    assert abort_pause.decision.reason_code is BatchDecisionReasonCode.RUN_ABORTED
+    assert abort_pause.decision.blocking_component is BatchBlockingComponent.OPERATOR
     assert abort_done.decision.kind is BatchDecisionKind.COMPLETE
     assert stopped_pause.decision.kind is BatchDecisionKind.PAUSE_FAILURE
+    assert stopped_pause.decision.reason_code is BatchDecisionReasonCode.TARGET_NOT_REACHED
+    assert stopped_pause.decision.blocking_component is BatchBlockingComponent.OPERATOR
     assert stopped_start.decision.kind is BatchDecisionKind.START_REMAINDER
     assert stopped_start.decision.settings.get_target_dose() == pytest.approx(5.0)
 
@@ -333,8 +347,14 @@ def test_active_run_must_match_controller_and_unknown_samples_error_pause() -> N
     bad_sample = assess_batch(_plan(), (unknown,), ControllerSnapshot.stopped(), now=100.0)
 
     assert matching.decision.kind is BatchDecisionKind.WAIT_ACTIVE
+    assert matching.decision.reason_code is BatchDecisionReasonCode.RUN_ACTIVE
+    assert matching.decision.blocking_component is BatchBlockingComponent.ACTIVE_RUN
     assert orphaned.decision.kind is BatchDecisionKind.PAUSE_ERROR
+    assert orphaned.decision.reason_code is BatchDecisionReasonCode.RUN_NOT_CURRENT
+    assert orphaned.decision.blocking_component is BatchBlockingComponent.ACTIVE_RUN
     assert bad_sample.decision.kind is BatchDecisionKind.PAUSE_ERROR
+    assert bad_sample.decision.reason_code is BatchDecisionReasonCode.ATTEMPT_INVALID
+    assert bad_sample.decision.blocking_component is BatchBlockingComponent.RUN_VALIDATION
 
 
 def test_active_run_preserves_finalized_history_progress() -> None:
@@ -366,7 +386,11 @@ def test_busy_controller_and_manual_pause_block_only_start_intents() -> None:
     )
 
     assert busy.decision.kind is BatchDecisionKind.WAIT_CONTROLLER
+    assert busy.decision.reason_code is BatchDecisionReasonCode.CONTROLLER_BUSY
+    assert busy.decision.blocking_component is BatchBlockingComponent.EXPOSURE_CONTROLLER
     assert paused.decision.kind is BatchDecisionKind.PAUSED
+    assert paused.decision.reason_code is BatchDecisionReasonCode.MANUALLY_PAUSED
+    assert paused.decision.blocking_component is BatchBlockingComponent.OPERATOR
     assert paused_repair.decision.kind is BatchDecisionKind.REPAIR_METRICS
 
 
@@ -383,7 +407,11 @@ def test_blocked_repair_and_unknown_status_error_pause() -> None:
     bad_status = assess_batch(_plan(), (unknown,), ControllerSnapshot.stopped(), now=100.0)
 
     assert blocked.decision.kind is BatchDecisionKind.PAUSE_ERROR
+    assert blocked.decision.reason_code is BatchDecisionReasonCode.METRIC_REPAIR_EXHAUSTED
+    assert blocked.decision.blocking_component is BatchBlockingComponent.METRIC_REPAIR
     assert bad_status.decision.kind is BatchDecisionKind.PAUSE_ERROR
+    assert bad_status.decision.reason_code is BatchDecisionReasonCode.TERMINAL_STATUS_UNKNOWN
+    assert bad_status.decision.blocking_component is BatchBlockingComponent.RUN_VALIDATION
 
 
 class _FakeHistory:
@@ -428,13 +456,16 @@ class _FakeHistory:
 
 
 class _FakeController:
-    def __init__(self, snapshot=None, *, start_error=None):
+    def __init__(self, snapshot=None, *, snapshot_error=None, start_error=None):
         self.value = snapshot or ControllerSnapshot.stopped()
+        self.snapshot_error = snapshot_error
         self.start_error = start_error
         self.starts = []
         self.closed = False
 
     def snapshot(self):
+        if self.snapshot_error is not None:
+            raise self.snapshot_error
         return self.value
 
     def acquire_automation(self, owner_name):
@@ -453,7 +484,7 @@ class _FakeController:
         self.closed = True
 
 
-def _coordinator(history, *, output=None, source_failure_limit=3, controller=None):
+def _coordinator(history, *, output=None, action_output=None, source_failure_limit=3, controller=None):
     return BatchCoordinator(
         _plan(),
         uuid.uuid4(),
@@ -465,6 +496,7 @@ def _coordinator(history, *, output=None, source_failure_limit=3, controller=Non
             source_failure_limit=source_failure_limit,
         ),
         output=(output or (lambda _message: None)),
+        action_output=action_output,
         wall_clock=lambda: 100.0,
     )
 
@@ -472,7 +504,11 @@ def _coordinator(history, *, output=None, source_failure_limit=3, controller=Non
 def test_coordinator_repairs_both_metrics_then_surfaces_failure_pause() -> None:
     missing = _attempt(dose=None, runtime=None)
     history = _FakeHistory((missing,))
-    coordinator = _coordinator(history)
+    actions = []
+    coordinator = _coordinator(
+        history,
+        action_output=lambda action, stage, details: actions.append((action, stage, details)),
+    )
 
     assessment = coordinator.poll_once()
 
@@ -480,12 +516,44 @@ def test_coordinator_repairs_both_metrics_then_surfaces_failure_pause() -> None:
     assert coordinator.repair_attempts == {}
     assert assessment.decision.kind is BatchDecisionKind.PAUSE_FAILURE
     assert assessment.progress[0].cumulative_dose == pytest.approx(5.0)
+    assert [(action, stage) for action, stage, _details in actions] == [
+        ("metric.repair", "start"),
+        ("metric.repair", "result"),
+    ]
+    assert actions[-1][2]["dose"] == pytest.approx(5.0)
+    assert actions[-1][2]["runtime"] == pytest.approx(2.0)
+    assert actions[-1][2]["ok"] is True
+
+
+def test_coordinator_action_telemetry_failure_does_not_interrupt_repair() -> None:
+    missing = _attempt(dose=None, runtime=None)
+    history = _FakeHistory((missing,))
+    coordinator = _coordinator(
+        history,
+        output=lambda message: (
+            (_ for _ in ()).throw(RuntimeError("logger failed"))
+            if "action telemetry failed" in message
+            else None
+        ),
+        action_output=lambda _action, _stage, _details: (_ for _ in ()).throw(
+            RuntimeError("telemetry failed")
+        ),
+    )
+
+    assessment = coordinator.poll_once()
+
+    assert history.repair_count == 1
+    assert assessment.progress[0].cumulative_dose == pytest.approx(5.0)
 
 
 def test_coordinator_blocks_after_three_repair_polls_and_resume_resets() -> None:
     missing = _attempt(dose=None, runtime=None)
     history = _FakeHistory((missing,), repair_error=OSError("snapshot read failed"))
-    coordinator = _coordinator(history)
+    actions = []
+    coordinator = _coordinator(
+        history,
+        action_output=lambda action, stage, details: actions.append((action, stage, details)),
+    )
 
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.REPAIR_METRICS
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.REPAIR_METRICS
@@ -496,20 +564,45 @@ def test_coordinator_blocks_after_three_repair_polls_and_resume_resets() -> None
     coordinator.resume()
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.REPAIR_METRICS
     assert history.repair_count == 4
+    results = [details for action, stage, details in actions if action == "metric.repair" and stage == "result"]
+    assert len(results) == 4
+    assert all(result["ok"] is False for result in results)
+    assert all("snapshot read failed" in result["error"] for result in results)
 
 
 def test_coordinator_source_failures_pause_on_third_poll_and_latch_until_resume() -> None:
     history = _FakeHistory(load_errors=3)
     coordinator = _coordinator(history)
 
-    assert coordinator.poll_once().decision.kind is BatchDecisionKind.WAIT_CONTROLLER
+    first = coordinator.poll_once().decision
+    assert first.kind is BatchDecisionKind.WAIT_CONTROLLER
+    assert first.reason_code is BatchDecisionReasonCode.HISTORY_LOAD_FAILED
+    assert first.blocking_component is BatchBlockingComponent.BATCH_HISTORY
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.WAIT_CONTROLLER
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.PAUSE_ERROR
     recovered_but_paused = coordinator.poll_once()
 
     assert recovered_but_paused.decision.kind is BatchDecisionKind.PAUSE_ERROR
+    assert recovered_but_paused.decision.reason_code is BatchDecisionReasonCode.SOURCE_ERROR_LATCHED
+    assert recovered_but_paused.decision.blocking_component is BatchBlockingComponent.BATCH_HISTORY
     coordinator.resume()
     assert coordinator.poll_once().decision.kind is BatchDecisionKind.START_REMAINDER
+
+
+def test_coordinator_distinguishes_controller_snapshot_and_availability_failures() -> None:
+    snapshot_failure = _coordinator(
+        _FakeHistory(),
+        controller=_FakeController(snapshot_error=OSError("DDS unavailable")),
+    ).poll_once().decision
+    unavailable = _coordinator(
+        _FakeHistory(),
+        controller=_FakeController(ControllerSnapshot(False, True, None, "controller offline")),
+    ).poll_once().decision
+
+    assert snapshot_failure.reason_code is BatchDecisionReasonCode.CONTROLLER_SNAPSHOT_FAILED
+    assert snapshot_failure.blocking_component is BatchBlockingComponent.EXPOSURE_CONTROLLER
+    assert unavailable.reason_code is BatchDecisionReasonCode.CONTROLLER_UNAVAILABLE
+    assert unavailable.blocking_component is BatchBlockingComponent.EXPOSURE_CONTROLLER
 
 
 def test_coordinator_logic_errors_remain_paused_after_data_is_fixed_until_resume() -> None:

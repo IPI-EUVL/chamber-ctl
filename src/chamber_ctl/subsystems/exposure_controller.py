@@ -102,9 +102,20 @@ def main(stop_event: "multiprocessing.Event"):
     m_run_controller.add_required_subsystem(uuids.UUID_EUV_ACQUISITION_CONTROLLER, "EUV Acquisition Controller")
     m_run_controller.add_required_subsystem(uuids.UUID_LASER_CONTROLLER, "Laser Controller")
     m_run_controller.add_required_subsystem(uuids.UUID_SAMPLE_MOTION_CONTROLLER, "Sample Motion Controller")
+    for provider in (uuids.UUID_TARGET_CONTROLLER, uuids.UUID_EUV_ACQUISITION_CONTROLLER,
+                     uuids.UUID_LASER_CONTROLLER, uuids.UUID_SAMPLE_MOTION_CONTROLLER):
+        m_run_controller.add_required_resource(provider, b"control")
     m_run_controller.add_expected_run_event_stream(
         uuids.UUID_EUV_ACQUISITION_CONTROLLER,
         "acquisition.timing",
+    )
+    m_run_controller.add_expected_run_event_stream(
+        uuids.UUID_EUV_ACQUISITION_CONTROLLER,
+        "acquisition.diagnostics",
+    )
+    m_run_controller.add_expected_run_event_stream(
+        uuids.UUID_LASER_CONTROLLER,
+        "laser.diagnostics",
     )
     m_run_controller.register_experiment_settings_type(ExposureSettings)
 

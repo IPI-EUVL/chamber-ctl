@@ -1,4 +1,5 @@
 import argparse
+import math
 import pickle
 import queue
 import struct
@@ -13,6 +14,7 @@ import segment_bytes
 from ipi_ecs.core import daemon
 import ipi_ecs.core.tcp as tcp
 import ipi_ecs.dds.client as client
+from ipi_ecs.dds.resource_session import ResourceSession
 import ipi_ecs.dds.magics as magics
 import ipi_ecs.dds.subsystem as subsystem
 import ipi_ecs.dds.types as types
@@ -22,6 +24,54 @@ from ipi_ecs.cli.captive_cli import wait_for
 from chamber_ctl import ECS_IP
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.laser import LaserSyncStatus
+
+
+def format_chopper_status(status: LaserSyncStatus) -> str:
+    """Keep controller enable state, wheel motion, and sync readiness distinct."""
+    connected = status.chopper_connected
+    enabled = getattr(status, "chopper_enabled", None)
+    if not hasattr(status, "chopper_enabled") and connected is not False:
+        enabled = bool(status.chopper_on or status.chopper_spinning)
+    at_target = getattr(status, "chopper_at_target", None)
+    measured = status.chopper_frequency_hz
+    target = status.target_chopper_frequency_hz
+
+    if connected is False or enabled is None:
+        text = "UNKNOWN"
+        if connected is False:
+            text += " (controller disconnected)"
+            measured = target = None
+    elif enabled:
+        text = "ON"
+        if at_target is True:
+            text += " (at target)"
+        elif at_target is None:
+            text += " (readiness unavailable)"
+        elif status.chopper_spinning is True and at_target is False:
+            text += " (outside target tolerance)"
+        elif status.chopper_starting_up:
+            text += " (starting up)"
+        elif status.chopper_spinning is False:
+            text += " (not spinning)"
+        else:
+            text += " (readiness unknown)"
+    else:
+        if measured is None:
+            text = "OFF (motion unknown)"
+        else:
+            text = "OFF (coasting)" if status.chopper_spinning is True else "OFF"
+
+    if enabled is not None and connected is not False:
+        desired = status.desired_chopper_on
+        if desired is not None and desired != enabled:
+            text += " (requested ON)" if desired else " (shutdown requested)"
+    measured_text = "N/A" if measured is None else f"{float(measured):.2f} Hz"
+    target_text = "N/A" if target is None else f"{float(target):g} Hz"
+    text += f" [measured {measured_text}, controller target {target_text}]"
+    requested = getattr(status, "requested_chopper_frequency_hz", None)
+    if requested is not None and requested != target:
+        text += f" (requested target {requested:g} Hz)"
+    return text
 
 
 class LaserSyncTestGUI:
@@ -34,6 +84,8 @@ class LaserSyncTestGUI:
 
         self.__client = None
         self.__subsystem = None
+        self.__operator_session = None
+        self.__activity_session = None
 
         self.__logger_sock = None
         self.__logger = None
@@ -71,7 +123,8 @@ class LaserSyncTestGUI:
         self.__skew_rate_value = 1.0
         self.__laser_warmup_time_value = 5.0
         self.__chopper_startup_time_value = 5.0
-        self.__chopper_frequency_value = 192.0
+        self.__chopper_frequency_value = None
+        self.__chopper_frequency_displayed_text = ""
 
         self.__progress_dialog = None
         self.__progress_text = None
@@ -164,7 +217,6 @@ class LaserSyncTestGUI:
 
         tk.Label(tuning_frame, text="Chopper Target (Hz)", font=("Arial", 11)).grid(row=3, column=0, padx=8, pady=8, sticky="w")
         self.__chopper_frequency_entry = tk.Entry(tuning_frame, width=16)
-        self.__chopper_frequency_entry.insert(0, "192")
         self.__chopper_frequency_entry.grid(row=3, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Target", command=self.__on_set_chopper_frequency).grid(row=3, column=2, padx=8, pady=8)
 
@@ -365,8 +417,11 @@ class LaserSyncTestGUI:
             self.__ui_queue.put(("result", "Not connected to laser subsystem."))
             return
 
-        awaiter = kv.try_set(float(value))
-        wait_for(awaiter, timeout=5.0)
+        awaiter = self.__get_control_session().set(kv, float(value))
+        result, state, reason = wait_for(awaiter, timeout=5.0)
+        if result is None or reason is not None or state not in (None, magics.TRANSOP_STATE_OK):
+            self.__ui_queue.put(("result", f"Phase update failed: {self.__decode_result_text(reason)}"))
+            return
 
         if label == "preinit":
             self.__preinit_phase_value = float(value)
@@ -383,8 +438,11 @@ class LaserSyncTestGUI:
             self.__ui_queue.put(("result", "Not connected to laser subsystem."))
             return
 
-        awaiter = kv.try_set(float(value))
-        wait_for(awaiter, timeout=5.0)
+        awaiter = self.__get_control_session().set(kv, float(value))
+        result, state, reason = wait_for(awaiter, timeout=5.0)
+        if result is None or reason is not None or state not in (None, magics.TRANSOP_STATE_OK):
+            self.__ui_queue.put(("result", f"Tuning update failed: {self.__decode_result_text(reason)}"))
+            return
 
         if label == "skew_rate":
             self.__skew_rate_value = float(value)
@@ -404,38 +462,66 @@ class LaserSyncTestGUI:
             self.__ui_queue.put(("result", "Not connected to laser subsystem."))
             return
 
-        awaiter = self.__chopper_frequency_kv.try_set(float(value))
-        wait_for(awaiter, timeout=5.0)
-        self.__chopper_frequency_value = float(value)
-        self.__ui_queue.put(("result", f"Set chopper controller target to {value:.0f} Hz"))
+        try:
+            awaiter = self.__get_control_session().set(self.__chopper_frequency_kv, float(value))
+            result, state, reason = wait_for(awaiter, timeout=5.0)
+        except TimeoutError:
+            self.__ui_queue.put(("result", "Chopper target update timed out; controller readback will show the actual target."))
+            return
+        if state not in (None, magics.TRANSOP_STATE_OK) or reason is not None or result is None:
+            detail = self.__decode_result_text(reason) or "request rejected"
+            self.__ui_queue.put(("result", f"Chopper target update failed: {detail}"))
+            return
+        self.__ui_queue.put(("chopper_target_applied", value))
+        self.__ui_queue.put(("result", f"Controller confirmed chopper target {value:.0f} Hz"))
 
     def __call_preinit(self):
         if self.__preinit_event is None:
             self.__ui_queue.put(("result", "Preinit event provider not available."))
             return
 
-        self.__run_event_with_feedback(self.__preinit_event, "Preinit", payload=bytes(), timeout=45.0)
+        self.__prepare_new_activity()
+        self.__run_event_with_feedback(self.__preinit_event, "Preinit", payload=bytes(), timeout=45.0, activity=True)
 
     def __call_init(self):
         if self.__init_event is None:
             self.__ui_queue.put(("result", "Init event provider not available."))
             return
 
-        self.__run_event_with_feedback(self.__init_event, "Init", payload=bytes(), timeout=45.0)
+        self.__run_event_with_feedback(self.__init_event, "Init", payload=bytes(), timeout=45.0, activity=True)
 
     def __call_stop(self):
         if self.__stop_event is None:
             self.__ui_queue.put(("result", "Stop event provider not available."))
             return
 
-        self.__run_event_with_feedback(self.__stop_event, "Stop", payload=bytes(), timeout=30.0)
+        try:
+            self.__run_event_with_feedback(self.__stop_event, "Stop", payload=bytes(), timeout=30.0,
+                                           activity=self.__activity_session is not None and self.__activity_session.is_active())
+        finally:
+            self.__release_activity()
 
     def __call_simple_test_event(self, event_provider, label: str):
         if event_provider is None:
             self.__ui_queue.put(("result", f"{label} event provider not available."))
             return
 
-        self.__run_event_with_feedback(event_provider, label, payload=bytes(), timeout=30.0)
+        activity = False
+        if event_provider in (self.__laser_on_event, self.__chopper_on_event):
+            if self.__activity_session is not None and self.__activity_session.is_active():
+                activity = True
+            else:
+                resource, _, reason = wait_for(self.__subsystem.get_resource(uuids.UUID_LASER_CONTROLLER, b"control"), timeout=5.0)
+                if resource is None:
+                    raise RuntimeError(f"Laser ownership is unavailable: {reason}")
+                status, _, reason = wait_for(resource.get_status(), timeout=5.0)
+                if status is None:
+                    raise RuntimeError(f"Laser ownership is unavailable: {reason}")
+                activity = not any(claim.get_mode() == b"activity" and claim.get_state() == b"active"
+                                   for claim in status.get_claims())
+            if activity:
+                self.__prepare_new_activity()
+        self.__run_event_with_feedback(event_provider, label, payload=bytes(), timeout=30.0, activity=activity)
 
     def __call_set_manual_target(self, phase: float):
         if self.__set_phase_event is None:
@@ -451,14 +537,16 @@ class LaserSyncTestGUI:
             return
 
         payload = struct.pack('d', float(expose_time))
-        self.__run_event_with_feedback(self.__do_timed_exposure_event, f"Timed exposure {expose_time:.3f}s", payload=payload, timeout=expose_time + 30.0)
+        self.__prepare_new_activity()
+        self.__run_event_with_feedback(self.__do_timed_exposure_event, f"Timed exposure {expose_time:.3f}s", payload=payload, timeout=expose_time + 30.0, activity=True)
 
     def __call_do_continuous_exposure(self):
         if self.__do_continuous_exposure_event is None:
             self.__ui_queue.put(("result", "Continuous exposure event provider not available."))
             return
 
-        self.__run_event_with_feedback(self.__do_continuous_exposure_event, "Continuous exposure", payload=bytes(), timeout=30.0)
+        self.__prepare_new_activity()
+        self.__run_event_with_feedback(self.__do_continuous_exposure_event, "Continuous exposure", payload=bytes(), timeout=30.0, activity=True)
 
     def __call_laser_shut(self):
         if self.__laser_shut_event is None:
@@ -479,8 +567,35 @@ class LaserSyncTestGUI:
             return value.decode("utf-8", errors="replace").strip()
         return str(value).strip()
 
-    def __run_event_with_feedback(self, event_provider, label: str, payload: bytes, timeout: float):
-        handle = event_provider.call(payload, [uuids.UUID_LASER_CONTROLLER])
+    def __prepare_new_activity(self):
+        # Only a new procedure requested by the operator creates a new activity.
+        # Reconnection and an Init command never revive an interrupted test.
+        session = self.__activity_session
+        if session is not None and session.get_state() in ("invalid", "released", "failed"):
+            session.close()
+            self.__activity_session = None
+
+    def __get_control_session(self, activity=False):
+        attribute = "_LaserSyncTestGUI__activity_session" if activity else "_LaserSyncTestGUI__operator_session"
+        session = getattr(self, attribute, None)
+        if session is None:
+            if self.__subsystem is None:
+                raise RuntimeError("Laser subsystem connection is not ready.")
+            session = ResourceSession(self.__subsystem, [(uuids.UUID_LASER_CONTROLLER, b"control")],
+                                      mode=b"activity" if activity else b"operator",
+                                      purpose="Laser test procedure" if activity else "Laser operator controls")
+            setattr(self, attribute, session)
+        return session
+
+    def __release_activity(self):
+        session = self.__activity_session
+        if session is not None:
+            self.__activity_session = None
+            session.release(reason=b"Laser test procedure ended").catch(
+                lambda *args, **kwargs: self.__ui_queue.put(("result", f"Laser cleanup failed: {args} {kwargs}")))
+
+    def __run_event_with_feedback(self, event_provider, label: str, payload: bytes, timeout: float, activity=False):
+        handle = self.__get_control_session(activity).call(event_provider, payload, target=[uuids.UUID_LASER_CONTROLLER])
         if handle is None:
             self.__ui_queue.put(("result", f"{label} failed: request could not be sent."))
             return
@@ -504,6 +619,9 @@ class LaserSyncTestGUI:
             self.__ui_queue.put(("progress_close", None))
 
         if handle.is_in_progress():
+            handle.cancel(b"Laser GUI command timed out")
+            if activity:
+                self.__release_activity()
             self.__ui_queue.put(("result", f"{label} failed: timed out after {timeout:.0f}s."))
             return
 
@@ -548,11 +666,6 @@ class LaserSyncTestGUI:
             if startup is not None:
                 self.__chopper_startup_time_value = startup
 
-        if self.__chopper_frequency_kv is not None:
-            frequency, _, _ = wait_for(self.__chopper_frequency_kv.try_get(), timeout=5.0)
-            if frequency is not None:
-                self.__chopper_frequency_value = frequency
-
         self.__ui_queue.put(("configured", (self.__preinit_phase_value, self.__target_phase_value, self.__initial_phase_value)))
         self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value)))
 
@@ -586,6 +699,15 @@ class LaserSyncTestGUI:
                 self.__timing_label.config(text=f"Timing: skew={skew:.3f} warmup={warmup:.3f} startup={startup:.3f}")
             elif msg == "result":
                 self.__result_label.config(text=f"Last action: {payload}")
+            elif msg == "chopper_target_applied":
+                # Resume following readback only if the user has not started a
+                # different edit while this request was in flight.
+                text = self.__chopper_frequency_entry.get().strip()
+                try:
+                    if float(text) == payload:
+                        self.__chopper_frequency_displayed_text = text
+                except ValueError:
+                    pass
             elif msg == "exp_state":
                 ok, reason = payload
                 status = "IN-PROGRESS" if ok else "IDLE"
@@ -609,24 +731,28 @@ class LaserSyncTestGUI:
         if status.waveform_connected is False:
             laser_text += " (generator disconnected)"
 
-        chopper_text = "ON" if status.chopper_on else "OFF"
-        if status.chopper_starting_up:
-            chopper_text += " (starting up)"
-        if status.chopper_spinning is True and not status.chopper_on:
-            chopper_text += " (outside target tolerance)"
-        if status.desired_chopper_on is not None and status.desired_chopper_on != status.chopper_on:
-            chopper_text += " (requested ON)" if status.desired_chopper_on else " (shutdown requested)"
-        if status.target_chopper_frequency_hz is not None:
-            measured = "N/A" if status.chopper_frequency_hz is None else f"{float(status.chopper_frequency_hz):.2f} Hz"
-            chopper_text += f" [measured {measured}, target {status.target_chopper_frequency_hz} Hz]"
-        if status.chopper_connected is False:
-            chopper_text += " (controller disconnected)"
+        chopper_text = format_chopper_status(status)
+        target = status.target_chopper_frequency_hz if status.chopper_connected is not False else None
+        self.__update_chopper_frequency_entry(target)
 
         self.__laser_label.config(text=f"Laser: {laser_text}")
         self.__chopper_label.config(text=f"Chopper: {chopper_text}")
         self.__phase_label.config(text=f"Phase: current={status.current_phase:.3f} target={status.target_phase:.3f}")
         if status.chopper_error or status.waveform_error:
             self.__result_label.config(text=f"Hardware fault: {status.chopper_error or status.waveform_error}")
+
+    def __update_chopper_frequency_entry(self, frequency):
+        self.__chopper_frequency_value = frequency
+        entry = self.__chopper_frequency_entry
+        # Polling must not erase a focused or unsent edit, even after focus moves
+        # to the Set button. The status line always shows the latest readback.
+        if entry.focus_get() is entry or entry.get().strip() != self.__chopper_frequency_displayed_text:
+            return
+        text = "" if frequency is None else f"{float(frequency):g}"
+        if entry.get() != text:
+            entry.delete(0, tk.END)
+            entry.insert(0, text)
+        self.__chopper_frequency_displayed_text = text
 
     def __periodic_refresh(self):
         if self.__run and self.__connected:
@@ -697,6 +823,10 @@ class LaserSyncTestGUI:
             self.__result_label.config(text="Last action: invalid chopper target value")
             return
 
+        if not math.isfinite(value) or value <= 0 or not value.is_integer():
+            self.__result_label.config(text="Last action: chopper target must be a positive integer number of Hz")
+            return
+
         self.__cmd_queue.put(("set_chopper_frequency", value))
 
     def __on_preinit(self):
@@ -749,6 +879,10 @@ class LaserSyncTestGUI:
 
     def close(self):
         self.__run = False
+
+        for session in (self.__activity_session, self.__operator_session):
+            if session is not None:
+                session.close()
 
         self.__close_progress_dialog()
 

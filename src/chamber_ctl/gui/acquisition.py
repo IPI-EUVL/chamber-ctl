@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
 from ipi_ecs.dds import client, magics, subsystem as dds_subsystem, types
+from ipi_ecs.dds.resource_session import ResourceSession
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 
 from chamber_ctl import ECS_IP
@@ -362,6 +363,7 @@ class _PendingEvent:
     handle: object
     deadline: float
     last_feedback: str | None = None
+    resource_session: object = None
 
 
 class AcquisitionGUI:
@@ -393,6 +395,8 @@ class AcquisitionGUI:
         self.__events: dict[bytes, object] = {}
         self.__client = None
         self.__subsystem = None
+        self.__operator_session = None
+        self.__diagnostic_session = None
         self.__status_kv = None
         self.__preview_kv = None
         self.__cadence_kv = None
@@ -650,6 +654,10 @@ class AcquisitionGUI:
                     temporary=True,
                 )
                 self.__subsystem = handle
+                self.__operator_session = ResourceSession(
+                    handle, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                    mode=b"operator", purpose="Acquisition diagnostic workspace operator",
+                )
                 self.__status_kv = handle.add_remote_kv(
                     uuids.UUID_EUV_ACQUISITION_CONTROLLER,
                     dds_subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"acquisition_status", True, True, False),
@@ -759,7 +767,8 @@ class AcquisitionGUI:
                         self.__ui_queue.put(("result", (action, f"{label} failed: DDS event is unavailable.")))
                     else:
                         try:
-                            handle = provider.call(event_payload, [uuids.UUID_EUV_ACQUISITION_CONTROLLER])
+                            session = self.__session_for_event(event_name)
+                            handle = session.call(provider, event_payload, target=[uuids.UUID_EUV_ACQUISITION_CONTROLLER])
                         except Exception as exc:
                             self.__ui_queue.put(("result", (action, f"{label} failed: {exc}")))
                         else:
@@ -767,7 +776,7 @@ class AcquisitionGUI:
                                 self.__ui_queue.put(("result", (action, f"{label} failed: request could not be sent.")))
                             else:
                                 pending.append(
-                                    _PendingEvent(action, label, handle, time.monotonic() + timeout_seconds)
+                                    _PendingEvent(action, label, handle, time.monotonic() + timeout_seconds, resource_session=session)
                                 )
             self.__poll_pending_events(pending)
 
@@ -783,16 +792,49 @@ class AcquisitionGUI:
                         self.__ui_queue.put(("feedback", (operation.action, feedback)))
                 continue
             pending.remove(operation)
+            succeeded = False
             if operation.handle.is_in_progress():
+                operation.handle.cancel(b"Acquisition workspace command timed out.")
                 message = f"{operation.label} failed: timed out."
             else:
                 state = operation.handle.get_state(uuids.UUID_EUV_ACQUISITION_CONTROLLER)
                 result = self.__decode_result(operation.handle.get_result(uuids.UUID_EUV_ACQUISITION_CONTROLLER))
                 if state == client.EVENT_OK:
+                    succeeded = True
                     message = result or f"{operation.label} complete."
                 else:
                     message = f"{operation.label} failed: {result or 'unknown error.'}"
+            if operation.resource_session is self.__diagnostic_session and (
+                operation.action in {"one_shot", "stop"} or (operation.action == "start" and not succeeded)
+            ):
+                self.__diagnostic_session.close()
+                self.__diagnostic_session = None
             self.__ui_queue.put(("result", (operation.action, message)))
+
+    def __session_for_event(self, event_name: bytes):
+        if self.__diagnostic_session is not None and self.__diagnostic_session.get_state() not in {"new", "acquiring", "active"}:
+            self.__diagnostic_session.close()
+            self.__diagnostic_session = None
+        if event_name in {DIAGNOSTIC_EVENTS["start"], DIAGNOSTIC_EVENTS["one_shot"]}:
+            previous = self.__diagnostic_session
+            if previous is not None:
+                previous.close()
+            self.__diagnostic_session = ResourceSession(
+                self.__subsystem, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                mode=b"activity", purpose="Acquisition diagnostic capture",
+            )
+            return self.__diagnostic_session
+        if event_name in {DIAGNOSTIC_EVENTS["flush"], DIAGNOSTIC_EVENTS["stop"]}:
+            if self.__diagnostic_session is not None:
+                return self.__diagnostic_session
+        if self.__operator_session is None or self.__operator_session.get_state() not in {"new", "acquiring", "active"}:
+            if self.__operator_session is not None:
+                self.__operator_session.close()
+            self.__operator_session = ResourceSession(
+                self.__subsystem, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                mode=b"operator", purpose="Acquisition diagnostic workspace operator",
+            )
+        return self.__operator_session
 
     @staticmethod
     def __decode_result(value) -> str:
@@ -1158,6 +1200,9 @@ class AcquisitionGUI:
         self.__cadence_chart.close()
         self.__stop_event.set()
         self.__worker.join(timeout=2.0)
+        for session in (self.__diagnostic_session, self.__operator_session):
+            if session is not None:
+                session.close()
         if self.__client is not None:
             self.__client.close()
 

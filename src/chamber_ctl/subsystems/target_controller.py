@@ -6,6 +6,7 @@ import queue
 import struct
 import time
 import traceback
+import threading
 import uuid
 import sys
 import mt_events
@@ -24,6 +25,7 @@ import ipi_ecs.db.db_library as db_library
 
 from ipi_ecs.logging.client import LogClient
 from ipi_ecs.subsystems.experiment_client import ExperimentClient, RunState
+from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, RESOURCE_ACTIVITY, RESOURCE_OPERATOR
 
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.laser import LaserSyncStatus
@@ -415,6 +417,7 @@ class TargetMotionController:
         return True
 
     def stop(self):
+        self.__jog_speed = (0.0, 0.0)
         self.__motion.stop()
         self.__is_running = False
         self.__should_start = False
@@ -517,6 +520,11 @@ class TargetMotionControllerState:
 class TargetController(ExperimentClient):
     def __init__(self):
         self.__run = True
+        self.__control_lock = threading.RLock()
+        self.__control_claims = {}
+        self.__control_used = set()
+        self.__control_cleanup_queue = queue.Queue()
+        self.__control_cleanups = []
 
         c_uuid = uuid.uuid4()
 
@@ -822,6 +830,7 @@ class TargetController(ExperimentClient):
 
     def __thread(self, stop_flag: daemon.StopFlag):
         while stop_flag.run() and self.__run:
+            self.__service_control_cleanup()
             e = self.__event_queue.get(timeout=0.5)
 
             if (time.monotonic() - self.__last_periodic_save) >= self.__config_save_interval_s:
@@ -851,9 +860,11 @@ class TargetController(ExperimentClient):
                 self._on_did_start(OP_OK + b": motion is running.")
                 self.__start_handle = None
 
-            if self.__stop_handle is not None and not self.__motion_controller.is_moving():
-                self.__logger.log("Stopped motion.", level="INFO", l_type="CTRL", subsystem="Target Controller", event="motion_stop")
-                self._on_did_stop(OP_OK + b": motion stopped successfully.")
+            if self.__stop_handle is not None and (getattr(self, "_TargetController__stop_without_motion", False) or not self.__motion_controller.is_moving()):
+                message = ("Unused activity ended; target motion unchanged." if getattr(self, "_TargetController__stop_without_motion", False)
+                           else "Target motion stopped.")
+                self.__logger.log(message, level="INFO", l_type="CTRL", subsystem="Target Controller", event="motion_stop")
+                self._on_did_stop(OP_OK + b": " + message.encode())
                 self.__stop_handle = None
 
             self.__update_acquisition_interlock()
@@ -983,10 +994,12 @@ class TargetController(ExperimentClient):
         return state, reason
 
     def _on_preinit(self, handle) -> bytes:
-        self.__interlock_paused = False
-        self.__interlock_resume_pending = False
-        self.__motion_controller.continue_move()
-        self.__preinit_handle = handle
+        with self.__control_lock:
+            self.__mark_control_use(handle)
+            self.__interlock_paused = False
+            self.__interlock_resume_pending = False
+            self.__motion_controller.continue_move()
+            self.__preinit_handle = handle
 
         return b"Continuing motion."
     
@@ -995,10 +1008,14 @@ class TargetController(ExperimentClient):
         return super()._on_start(handle)
     
     def _on_stop(self, handle) -> bytes:
-        self.__interlock_paused = False
-        self.__interlock_resume_pending = False
-        self.__motion_controller.stop()
-        self.__stop_handle = handle
+        with self.__control_lock:
+            self.__stop_without_motion = not self.__activity_was_used(handle)
+            if not self.__stop_without_motion:
+                self.__mark_control_use(handle)
+                self.__interlock_paused = False
+                self.__interlock_resume_pending = False
+                self.__motion_controller.stop()
+            self.__stop_handle = handle
 
         return b"Motion stopping."
 
@@ -1010,6 +1027,7 @@ class TargetController(ExperimentClient):
             return
 
         l_pos, r_pos = self.__motion_controller.get_current_position()
+        self.__mark_control_use(handle)
         self.__motion_controller.set_start_position(l_pos, 0)
         self.__request_profile_save()
 
@@ -1024,6 +1042,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot set offset while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.set_offset_position_to_current()
         if not ok:
             handle.fail(b"Failed to set offset position.")
@@ -1043,6 +1062,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot clear offset while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.clear_offset_position()
         if not ok:
             handle.fail(b"Failed to clear offset position.")
@@ -1064,6 +1084,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot start motion; controller is not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.continue_move()
         if not ok:
             handle.fail(b"Failed to begin move - motion controller is not ready.")
@@ -1080,6 +1101,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot stop motion while motion is not running or is moving to start position.")
             return
 
+        self.__mark_control_use(handle)
         self.__motion_controller.stop()
 
         self.__logger.log("Stopped motion.", level="INFO", l_type="CTRL", subsystem="Target Controller", event="stop_move")
@@ -1093,6 +1115,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot reset motion while motion is running or is moving to start position.")
             return
 
+        self.__mark_control_use(handle)
         self.__motion_controller.set_time_position(param)
         self.__request_profile_save()
 
@@ -1107,6 +1130,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot reset motion while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.reset_motion()
         if not ok:
             handle.fail(b"Failed to reset motion state.")
@@ -1125,6 +1149,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot clear motion error while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.clear_motion_error()
         if not ok:
             handle.fail(b"Failed to clear motion error.")
@@ -1137,6 +1162,11 @@ class TargetController(ExperimentClient):
     def __on_home_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Home event called by:", s_uuid, param)
 
+        if self.__home_handle is not None:
+            handle.fail(b"Target homing is already in progress.")
+            return
+
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.home()
         if not ok:
             handle.fail(b"Failed to begin homing - motion controller is not ready.")
@@ -1149,20 +1179,24 @@ class TargetController(ExperimentClient):
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        control = handle.add_resource(b"control", ActivityResourcePolicy())
+        control.on_claim(self.__on_control_claim).on_release(self.__on_control_release).on_recover(self.__on_control_recover)
+        ordinary = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY, RESOURCE_OPERATOR))]
+        activity = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY,))]
 
-        handle.add_event_handler(b"start_target_motion").on_called(self.__on_start_move_event)
-        handle.add_event_handler(b"stop_target_motion").on_called(self.__on_stop_move_event)
-        handle.add_event_handler(b"set_target_start").on_called(self.__on_set_start_position)
-        handle.add_event_handler(b"set_target_offset_here").on_called(self.__on_set_offset_here_event)
-        handle.add_event_handler(b"clear_target_offset").on_called(self.__on_clear_offset_event)
-        handle.add_event_handler(b"home_target").on_called(self.__on_home_event)
-        handle.add_event_handler(b"reset_target_motion").on_called(self.__on_reset_motion_event)
-        handle.add_event_handler(b"clear_target_error").on_called(self.__on_clear_error_event)
-        handle.add_event_handler(b"set_target_position").on_called(self.__on_reset_move_event).set_types(types.FloatTypeSpecifier(), types.ByteTypeSpecifier())
+        handle.add_event_handler(b"start_target_motion").set_resources(activity).on_called(self.__control_event(self.__on_start_move_event))
+        handle.add_event_handler(b"stop_target_motion").set_resources(ordinary).on_called(self.__control_event(self.__on_stop_move_event))
+        handle.add_event_handler(b"set_target_start").set_resources(ordinary).on_called(self.__control_event(self.__on_set_start_position))
+        handle.add_event_handler(b"set_target_offset_here").set_resources(ordinary).on_called(self.__control_event(self.__on_set_offset_here_event))
+        handle.add_event_handler(b"clear_target_offset").set_resources(ordinary).on_called(self.__control_event(self.__on_clear_offset_event))
+        handle.add_event_handler(b"home_target").set_resources(ordinary).on_called(self.__control_event(self.__on_home_event))
+        handle.add_event_handler(b"reset_target_motion").set_resources(ordinary).on_called(self.__control_event(self.__on_reset_motion_event))
+        handle.add_event_handler(b"clear_target_error").set_resources(ordinary).on_called(self.__control_event(self.__on_clear_error_event))
+        handle.add_event_handler(b"set_target_position").set_resources(ordinary).on_called(self.__control_event(self.__on_reset_move_event)).set_types(types.FloatTypeSpecifier(), types.ByteTypeSpecifier())
 
-        self.__jog_value= handle.get_kv_property(b"jog", True, False, False)
+        self.__jog_value = handle.add_kv_handler(b"jog")
         self.__jog_value.set_type(types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2))
-        self.__jog_value.on_new_data_received(self.__on_jog_write)
+        self.__jog_value.set_write_resources(ordinary).on_set_request(self.__on_jog_request)
 
         self.__status_publisher= handle.get_kv_property(b"status", False, True, True)
         self.__status_publisher.set_type(types.VectorTypeSpecifier(types.ByteTypeSpecifier(), 2))
@@ -1180,10 +1214,119 @@ class TargetController(ExperimentClient):
 
         self.__profile_publisher= handle.add_kv_handler(b"profile")
         self.__profile_publisher.on_set(self.__on_profile_write)
+        self.__profile_publisher.set_write_resources(ordinary).on_set_request(self.__on_profile_request)
         self.__profile_publisher.on_get(self.__on_profile_read)
         self.__profile_publisher.set_type(types.ByteTypeSpecifier())
 
-        self._setup_subsystem(handle)
+        self._setup_subsystem(handle, resource_name=b"control")
+        handle.register_resources().catch(lambda *args, **kwargs: self.__logger.log(f"Target control registration failed: {args} {kwargs}", level="ERROR"))
+
+    def __control_event(self, callback):
+        def invoke(requester, value, handle):
+            with self.__control_lock:
+                context = handle.get_context()
+                if context is not None:
+                    context.begin()
+                callback(requester, value, handle)
+        return invoke
+
+    def __on_profile_request(self, requester, value, handle):
+        with self.__control_lock:
+            context = handle.get_context()
+            if context is not None:
+                context.begin()
+            if self.__motion_controller.can_modify():
+                self.__mark_control_use(handle)
+            state, result = self.__on_profile_write(None, requester, value)
+            handle.ret(result) if state == magics.TRANSOP_STATE_OK else handle.fail(result)
+
+    def __on_jog_request(self, _requester, value, handle):
+        with self.__control_lock:
+            context = handle.get_context()
+            if context is not None:
+                context.begin()
+            if not self.__motion_controller.can_jog():
+                handle.fail(b"Target motion controller cannot jog in its current state.")
+                return
+            self.__mark_control_use(handle)
+            self.__on_jog_write(value)
+            handle.ret(OP_OK)
+
+    def __on_control_claim(self, _requester, claim, handle):
+        with self.__control_lock:
+            self.__control_claims[claim.get_uuid()] = claim
+        handle.ret()
+
+    def __mark_control_use(self, handle):
+        context = handle.get_context() if hasattr(handle, "get_context") else None
+        if context is None:
+            return
+        with self.__control_lock:
+            context.check_active()
+            if hasattr(context, "get_wire"):
+                self.__control_used.update(claim.get_uuid() for claim in context.get_wire().get_claims()
+                                           if claim.get_mode() == RESOURCE_ACTIVITY and claim.get_uuid() in self.__control_claims)
+
+    def __activity_was_used(self, handle):
+        context = handle.get_context() if hasattr(handle, "get_context") else None
+        if context is None or not hasattr(context, "get_wire"):
+            return True
+        claims = [claim for claim in context.get_wire().get_claims() if claim.get_mode() == RESOURCE_ACTIVITY]
+        return not claims or any(claim.get_uuid() in self.__control_used for claim in claims)
+
+    def __on_control_release(self, claim, _reason, handle):
+        with self.__control_lock:
+            self.__control_claims.pop(claim.get_uuid(), None)
+            used = claim.get_uuid() in self.__control_used
+            self.__control_used.discard(claim.get_uuid())
+            cleanup = ((claim.get_mode() == RESOURCE_ACTIVITY and used)
+                       or (claim.get_mode() == RESOURCE_OPERATOR and not self.__control_claims))
+        if cleanup:
+            self.__control_cleanup_queue.put((handle, claim.get_mode() == RESOURCE_ACTIVITY))
+        else:
+            handle.ret()
+
+    def __on_control_recover(self, _action, handle):
+        with self.__control_lock:
+            self.__control_claims.clear()
+            self.__control_used.clear()
+        self.__control_cleanup_queue.put((handle, True))
+
+    def __service_control_cleanup(self):
+        with self.__control_lock:
+            # Cancel waiting acknowledgements as well as future motion intents.
+            for name in ("preinit", "start", "stop", "home"):
+                attribute = "_TargetController__" + name + "_handle"
+                pending = getattr(self, attribute, None)
+                context = pending.get_context() if pending is not None and hasattr(pending, "get_context") else None
+                if context is not None:
+                    try:
+                        context.check_active()
+                    except RuntimeError as exc:
+                        pending.fail(str(exc).encode())
+                        setattr(self, attribute, None)
+            while not self.__control_cleanup_queue.empty():
+                handle, activity_cleanup = self.__control_cleanup_queue.get_nowait()
+                if not activity_cleanup and self.__control_claims:
+                    handle.ret()
+                    continue
+                self.__interlock_paused = False
+                self.__interlock_resume_pending = False
+                self.__motion_controller.stop()
+                self.__motion_controller.jog(0.0, 0.0)
+                self.__control_cleanups.append((time.monotonic() + 25.0, handle))
+            remaining = []
+            for deadline, handle in self.__control_cleanups:
+                ok, reason = self.__motion_controller.get_motion().get_status()
+                if not ok:
+                    handle.fail(f"Target cleanup cannot confirm hardware state: {reason}".encode())
+                elif self.__motion_controller.can_modify() and not self.__motion_controller.is_jogging():
+                    handle.ret()
+                elif time.monotonic() >= deadline:
+                    handle.fail(b"Target motion did not stop before ownership cleanup timed out.")
+                else:
+                    remaining.append((deadline, handle))
+            self.__control_cleanups = remaining
 
     def __on_acquisition_health(self, payload: bytes) -> None:
         try:

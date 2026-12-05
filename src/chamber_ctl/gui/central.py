@@ -27,7 +27,7 @@ from ipi_ecs.dds import client, subsystem as dds_subsystem
 DEFAULT_DATA_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
 DEFAULT_EXPERIMENT_NAME = "exposure"
 DEFAULT_LIFECYCLE_UUID = uuid.uuid3(uuid.NAMESPACE_OID, "Lifecycle Manager")
-ACQUISITION_WORKSPACE_TABS = ("Exposure", "Capture Diagnostics")
+ACQUISITION_WORKSPACE_TABS = ("Exposure", "Configure & Queue", "Capture Diagnostics")
 CONFIGURED_SOURCE_STATUS_PREFIX = "Configured source: "
 
 
@@ -723,18 +723,22 @@ class CentralGUI:
 
 		exposure_tab = ttk.Frame(workspace)
 		workspace.add(exposure_tab, text=ACQUISITION_WORKSPACE_TABS[0])
+		configuration_tab = ttk.Frame(workspace)
+		workspace.add(configuration_tab, text=ACQUISITION_WORKSPACE_TABS[1])
 		try:
 			comp = ExposureControllerGUI(
 				exposure_tab,
 				own_window=False,
 				source_options_provider=self.__configured_sources,
+				configuration_root=configuration_tab,
 			)
 			self.__register_component("Acquisition / Exposure", comp, "close")
 		except Exception as exc:
 			self.__add_error_content(exposure_tab, "Exposure", exc)
+			self.__add_error_content(configuration_tab, "Configure & Queue", exc)
 
 		diagnostics_tab = ttk.Frame(workspace)
-		workspace.add(diagnostics_tab, text=ACQUISITION_WORKSPACE_TABS[1])
+		workspace.add(diagnostics_tab, text=ACQUISITION_WORKSPACE_TABS[2])
 		try:
 			comp = AcquisitionGUI(
 				diagnostics_tab,

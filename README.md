@@ -3,6 +3,40 @@
 Process-computer control software for the IPI EUV chamber. The package provides
 the chamber subsystems, command-line tools, and the central Tk GUI.
 
+## Chopper controller readback
+
+Laser Sync polls the MC2000B controller once per second by default. Its enable
+state, internal target, and reference output frequency come from controller
+queries, including changes made at the front panel. Enabling the motor and being
+ready for laser synchronization are separate states. Readiness requires fresh
+readback, an enabled motor, and a positive measured frequency within the
+configured tolerance (inclusive, 2 Hz by default). Unknown or stale observations
+cannot enable laser synchronization. A front-panel stop is never automatically
+undone by restarting the motor.
+
+**Set Chopper Target** writes the controller's internal setpoint and verifies it
+by reading it back. Rejections, timeouts, and disconnected writes are reported
+as failures; they are not queued for a later connection. The target editor follows
+controller readback unless an edit is in progress. Changing a target while laser
+output is active first disables that output; manual changes remain prohibited
+during an active exposure.
+
+The MC2000B's `refoutfreq?` reports its selected reference output. In TARGET output
+mode this is a synthesized signal, so the application reports measured wheel
+frequency and readiness as unavailable. External-reference mode cannot accept an
+internal speed target. Input/output combinations using different blade slots also
+report unavailable readiness rather than compare incompatible frequencies. The
+application does not silently change reference or output modes.
+
+After updating the code, restart the Laser Sync subsystem and GUI together to use
+the new readback fields. With laser output disabled, the hardware acceptance check
+is to start the chopper at 190 Hz from its front panel, verify ON/at-target and a
+190 Hz controller target, change the target through the GUI and verify the front
+panel follows, then change it at the front panel and verify the GUI follows. A
+front-panel stop should show disabled/coasting before stopping; unplugging the
+controller should show UNKNOWN rather than retain an old running state. Automated
+tests use simulated serial/VISA devices and do not perform this hardware check.
+
 ## Acquisition Diagnostics
 
 The central GUI's **Acquisition** tab displays bounded pulse-window previews
@@ -199,3 +233,64 @@ This addresses the 2026-11-17 incident in which 31 consecutive snapshot imports
 occupied the worker for 131 seconds and overflowed its 1,024-entry timing queue.
 All 174,452 accepted pulse records were persisted in that incident, but the run
 required explicit recovery rather than being treated as successfully finalized.
+
+## Device ownership migration
+
+On the `source-control` branch, Laser Sync (including its chopper controls), target
+motion, sample motion, and EUV Acquisition each declare a DDS `control` resource.
+The `ipi-ecs` activity policy permits one managed activity and concurrent operator
+claims. An exposure, laser diagnostic, continuous target-motion session, or capture
+diagnostic holds activity ownership for its lifetime. A second conflicting
+procedure is rejected with the ownership reason, including when both originate
+from the same GUI subsystem.
+
+Manual corrections use the same device events and KV setters as automation.
+Operator claims permit phase, motion, configuration, and stop commands according
+to each endpoint's existing validation. Existing device interlocks and exposure
+continuation checks still apply. Releasing GUI control leaves another holder's
+activity running and does not reset accepted configuration. Starting Laser ON or
+Chopper ON while idle creates a GUI activity; making that correction during an
+existing activity uses operator authority. The provider checks again at execution
+so an operator ON queued behind activity cleanup cannot restart an idle source.
+
+The current `ExperimentClient` lifecycle is a temporary compatibility bridge.
+Exposure acquires all four resources before `can_begin`, targets those four
+participants explicitly, and retains ownership through cleanup. The source
+controller and the replacement exposure sequencing are subsequent migrations;
+their device-level experiment subscriptions will be removed as those controllers
+take over. Chopper phase remains Laser Sync configuration, not an exposure setting.
+
+Commands queued before cancellation or disconnection must validate their original
+authority before touching hardware. Activity release invokes provider cleanup and
+does not complete until that work is confirmed. A sample move cannot be forcibly
+interrupted by the current stage driver: cleanup waits for queued work and physical
+motion to finish, and unavailable or non-draining hardware prevents reuse. Failed
+cleanup requires provider recovery. Restarting the affected provider re-registers
+its manifest and performs that reconciliation; it does not restart the old run.
+Then the exposure controller's `reconcile_exposure_ownership` event verifies that
+the old claims are gone before clearing its retained ownership barrier. Acquisition
+artifact recovery remains explicit and may still be required separately.
+
+`chamber-ctl acquisition test-start` now stays in the foreground while it holds the
+diagnostic activity. Ctrl+C requests Stop and releases ownership. An observed
+external stop or terminal diagnostic status also ends that session. One-shot
+captures retain ownership until their capture and cleanup complete. GUI windows
+release their sessions on close; disconnection revokes their old claims, and a
+new explicit start is required for an interrupted activity.
+
+Update the DDS server, `ipi-ecs`, providers, and chamber clients together. Old
+clients cannot write protected endpoints without claims. The historical
+`chopper.TargetController` entry point forwards to the current protected provider.
+The old `OscilloscopeSubsystem` exposure participant explicitly rejects lifecycle
+entry because its independent step-dose laser commands cannot share the exposure
+controller's activity; its data readers and analysis helpers remain available.
+Use EUV Acquisition Controller for primary capture and the Siglent recorder for
+observer capture. The standalone Siglent observer's separate acquisition TCP
+connection is outside these four DDS resources and still needs its own ownership
+integration. Raw instrument connections are likewise outside DDS enforcement.
+
+The migration preserves the existing scheduler automation lease and experiment
+submission/stop interfaces. It does not yet introduce a source controller,
+Langmuir orchestration, or a new acquisition file format. Focused ownership tests
+and local loopback integration tests precede a full simulator rehearsal; neither
+substitutes for hardware validation.

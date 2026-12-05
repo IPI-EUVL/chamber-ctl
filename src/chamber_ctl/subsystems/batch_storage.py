@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from dataclasses import dataclass
 
 from ipi_ecs.db.db_library import Library
 
+from chamber_ctl.data.batch_events import (
+    BATCH_EVENT_RESOURCE,
+    BATCH_EVENT_RESOURCE_TYPE,
+    BatchEvent,
+    BatchEventTimeline,
+    decode_batch_event_journal,
+)
 from chamber_ctl.subsystems.batcher import (
     BatchManifest,
     batch_manifest_from_dict,
@@ -65,6 +73,16 @@ class BatchManifestRepository:
             raise ValueError(f"Multiple manifest records exist for batch {batch_uuid}.")
         return entries[0] if entries else None
 
+    @staticmethod
+    def _load_event_timeline(entry) -> BatchEventTimeline:
+        resources = dict(entry.list_resources())
+        if BATCH_EVENT_RESOURCE not in resources:
+            return BatchEventTimeline((), True, (), resource_present=False)
+        if resources[BATCH_EVENT_RESOURCE] != BATCH_EVENT_RESOURCE_TYPE:
+            raise ValueError("Batch event journal resource has an unexpected type.")
+        with entry.resource(BATCH_EVENT_RESOURCE, BATCH_EVENT_RESOURCE_TYPE, "rb") as resource:
+            return decode_batch_event_journal(resource.read())
+
     def _update_tags(self, entry, manifest: BatchManifest) -> None:
         entry.set_tag("batch_manifest", "1")
         entry.set_tag("batch_uuid", str(manifest.batch_uuid))
@@ -98,6 +116,50 @@ class BatchManifestRepository:
         if entry is None:
             return None
         return batch_manifest_from_dict(self._read_json(entry, MANIFEST_RESOURCE, MANIFEST_RESOURCE_TYPE))
+
+    def load_event_timeline(self, batch_uuid: uuid.UUID) -> BatchEventTimeline:
+        self._require_owner()
+        entry = self._find_entry(batch_uuid)
+        if entry is None:
+            raise ValueError(f"Batch manifest {batch_uuid} was not found.")
+        return self._load_event_timeline(entry)
+
+    def append_event(self, event: BatchEvent) -> bool:
+        self._require_owner()
+        if not isinstance(event, BatchEvent):
+            raise ValueError("Batch event append requires a BatchEvent.")
+        entry = self._find_entry(event.batch_uuid)
+        if entry is None:
+            raise ValueError(f"Batch manifest {event.batch_uuid} was not found.")
+        timeline = self._load_event_timeline(entry)
+        if any(issue.code == "truncated_tail" for issue in timeline.issues):
+            raise ValueError("Cannot append after an incomplete batch event journal record.")
+        if any(existing.batch_uuid != event.batch_uuid for existing in timeline.events):
+            raise ValueError("Batch event journal contains another batch UUID.")
+        for existing in timeline.events:
+            if existing.event_id == event.event_id:
+                retried = BatchEvent.from_dict(event.to_dict() | {"ingest_unix_ns": existing.ingest_unix_ns})
+                if existing != event and existing != retried:
+                    raise ValueError("Batch event ID conflicts with its persisted record.")
+                return False
+            if existing.stream_id == event.stream_id and existing.sequence == event.sequence:
+                raise ValueError("Batch event stream sequence conflicts with its persisted record.")
+        stream_sequences = [
+            existing.sequence
+            for existing in timeline.events
+            if existing.stream_id == event.stream_id
+        ]
+        expected_sequence = 0 if not stream_sequences else max(stream_sequences) + 1
+        if event.sequence != expected_sequence:
+            raise ValueError(
+                f"Batch event stream {event.stream_id} expected sequence "
+                f"{expected_sequence}, received {event.sequence}."
+            )
+        with entry.resource(BATCH_EVENT_RESOURCE, BATCH_EVENT_RESOURCE_TYPE, "ab") as resource:
+            resource.write(event.encode() + b"\n")
+            resource.flush()
+            os.fsync(resource.fileno())
+        return True
 
     def list(self) -> tuple[BatchManifest, ...]:
         self._require_owner()

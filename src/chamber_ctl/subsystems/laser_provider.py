@@ -17,6 +17,12 @@ class LaserSyncProviderStatus:
     chopper_recovery_exhausted: bool = False
     chopper_error: str | None = None
     waveform_error: str | None = None
+    # Controller readback and synchronization readiness are distinct. None means
+    # no fresh, valid controller observation is available.
+    chopper_enabled: bool | None = None
+    chopper_at_target: bool | None = None
+    frequency_tolerance_hz: float | None = None
+    requested_chopper_frequency_hz: int | None = None
 
 
 class LaserSyncProvider(abc.ABC):

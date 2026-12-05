@@ -39,6 +39,14 @@ from euv_acquisition.source_identity import RED_PITAYA_SOURCE_ID, RED_PITAYA_SOU
 import chamber_ctl.subsystems.sample_motion as stage_client
 
 
+def exposure_configuration_state(experiment_uuid, automation_owner: str | None) -> str:
+    if experiment_uuid is not None:
+        return f"Exposure active | Run UUID: {experiment_uuid}"
+    if automation_owner is not None:
+        return f"No exposure running | Automation: {automation_owner}"
+    return "No exposure running | Settings editable"
+
+
 class ExposureControllerGUI():
     LIVE_STATUS_UPDATE_MS = 100
 
@@ -47,11 +55,22 @@ class ExposureControllerGUI():
         root,
         own_window: bool = True,
         source_options_provider: Callable[[], Iterable[SourceKey]] | None = None,
+        configuration_root=None,
     ):
         self.__own_window = own_window
         self.__exp_itf = ExperimentInterface("exposure", UUID_EXPOSURE_CONTROLLER, exp_settings_type=ExposureSettings)
-        self.__exp_ctl = ExperimentControllerGUI(root, self.__exp_itf, own_window=own_window)
         self.__root = root
+        if configuration_root is None:
+            workspace = ttk.Notebook(root)
+            workspace.pack(fill=tk.BOTH, expand=True)
+            self.__live_root = ttk.Frame(workspace)
+            self.__configuration_root = ttk.Frame(workspace)
+            workspace.add(self.__live_root, text="Exposure")
+            workspace.add(self.__configuration_root, text="Configure & Queue")
+        else:
+            self.__live_root = root
+            self.__configuration_root = configuration_root
+        self.__exp_ctl = ExperimentControllerGUI(self.__live_root, self.__exp_itf, own_window=own_window)
         self.__source_options_provider = source_options_provider
 
         self.__samples = build_sample_data()
@@ -97,6 +116,7 @@ class ExposureControllerGUI():
         self.__settings_locked = False
         self.__settings_lock_reason = ""
         self.__automation_lock_text = tk.StringVar(value="Settings are editable.")
+        self.__configuration_state_text = tk.StringVar(value="No exposure running | Settings editable")
 
         c_uuid = uuid.uuid4()
         s_uuid = uuid.uuid4()
@@ -333,6 +353,7 @@ class ExposureControllerGUI():
         except ValueError:
             return SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)
 
+
     def __refresh_observer_live_sources(self) -> None:
         handle = getattr(self, "_ExposureControllerGUI__subsystem", None)
         if handle is None:
@@ -416,6 +437,28 @@ class ExposureControllerGUI():
         return "Active"
 
     @staticmethod
+    def __format_chopper_status(status) -> str:
+        if getattr(status, "chopper_connected", None) is False:
+            return "Unknown (disconnected)"
+        enabled = getattr(status, "chopper_enabled", None)
+        if enabled is None:
+            enabled = status.chopper_on
+        if not enabled:
+            return "Stopping" if getattr(status, "chopper_spinning", None) else "Inactive"
+        if status.chopper_starting_up:
+            return "Starting Up"
+        at_target = getattr(status, "chopper_at_target", None)
+        if at_target is None and getattr(status, "chopper_enabled", None) is True:
+            return "Enabled (readiness unknown)"
+        if getattr(status, "chopper_spinning", None) is False:
+            return "Enabled (not spinning)"
+        if at_target is False:
+            return "Running (outside target tolerance)"
+        if at_target is True:
+            return "Running (at target)"
+        return "Active"
+
+    @staticmethod
     def __format_target_status(state) -> str:
         if state is None:
             return "Unknown"
@@ -484,7 +527,7 @@ class ExposureControllerGUI():
                 except Exception:
                     laser_status = None
             if laser_status is not None:
-                chopper_text = self.__format_active_status(laser_status.chopper_on, laser_status.chopper_starting_up, "Starting Up")
+                chopper_text = self.__format_chopper_status(laser_status)
             self.__status_chopper_value.config(text=chopper_text)
 
         if self.__status_chopper_phase_value is not None:
@@ -1019,6 +1062,9 @@ class ExposureControllerGUI():
             self.__sync_settings_from_experiment()
 
         automation_owner = self.__exp_itf.get_automation_owner()
+        self.__configuration_state_text.set(
+            exposure_configuration_state(self.__exp_itf.get_experiment_uuid(), automation_owner)
+        )
         should_lock = has_experiment or automation_owner is not None
         if has_experiment:
             reason = "Settings locked while an exposure is active."
@@ -1033,7 +1079,7 @@ class ExposureControllerGUI():
             self.__set_settings_controls_enabled(not should_lock)
 
     def initialize_component(self):
-        live_metrics = ttk.Frame(self.__root, padding=(18, 8))
+        live_metrics = ttk.Frame(self.__live_root, padding=(18, 8))
         live_metrics.pack(fill=tk.X, padx=10, pady=(0, 2))
         live_metrics.columnconfigure(0, weight=1, uniform="exposure-live-dose")
         live_metrics.columnconfigure(2, weight=1, uniform="exposure-live-dose")
@@ -1052,11 +1098,9 @@ class ExposureControllerGUI():
         ttk.Label(rate_metric, textvariable=self.__live_dose_rate_text, font=("TkDefaultFont", 30, "bold")).pack(anchor=tk.W)
         ttk.Label(rate_metric, textvariable=self.__live_dose_rate_window_text).pack(anchor=tk.W, pady=(2, 0))
 
-        # Main container with two sections: canvas and settings
-        main_container = ttk.Frame(self.__root)
+        main_container = ttk.Frame(self.__live_root)
         main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        # Left side: Sample visualization canvas
         stage_container = ttk.LabelFrame(main_container, text="Sample selection")
         stage_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         stage_container.columnconfigure(0, weight=1)
@@ -1065,9 +1109,24 @@ class ExposureControllerGUI():
         self.__canvas = tk.Canvas(stage_container, width=500, height=300, bg="white")
         self.__canvas.grid(row=0, column=0, sticky=tk.NSEW, padx=4, pady=4)
 
-        queue_section = ttk.LabelFrame(stage_container, text="Experiment Queue")
-        queue_section.grid(row=1, column=0, sticky=tk.EW, padx=4, pady=(0, 4))
+        configuration_header = ttk.Frame(self.__configuration_root, padding=(14, 8))
+        configuration_header.pack(fill=tk.X)
+        ttk.Label(configuration_header, text="EXPOSURE STATE", font=("TkDefaultFont", 9, "bold")).pack(
+            side=tk.LEFT,
+            padx=(0, 12),
+        )
+        ttk.Label(configuration_header, textvariable=self.__configuration_state_text).pack(side=tk.LEFT)
+
+        configuration_container = ttk.Frame(self.__configuration_root)
+        configuration_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        configuration_container.columnconfigure(0, weight=3)
+        configuration_container.columnconfigure(1, weight=2)
+        configuration_container.rowconfigure(0, weight=1)
+
+        queue_section = ttk.LabelFrame(configuration_container, text="Experiment Queue")
+        queue_section.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 5))
         queue_section.columnconfigure(0, weight=1)
+        queue_section.rowconfigure(1, weight=1)
 
         queue_info = ttk.Frame(queue_section)
         queue_info.grid(row=0, column=0, sticky=tk.EW, padx=6, pady=(6, 2))
@@ -1080,11 +1139,12 @@ class ExposureControllerGUI():
         self.__queue_status_label.grid(row=1, column=0, sticky=tk.W)
 
         queue_body = ttk.Frame(queue_section)
-        queue_body.grid(row=1, column=0, sticky=tk.EW, padx=6, pady=(0, 6))
+        queue_body.grid(row=1, column=0, sticky=tk.NSEW, padx=6, pady=(0, 6))
         queue_body.columnconfigure(0, weight=1)
+        queue_body.rowconfigure(0, weight=1)
 
-        self.__queue_listbox = tk.Listbox(queue_body, height=8)
-        self.__queue_listbox.grid(row=0, column=0, sticky=tk.EW)
+        self.__queue_listbox = tk.Listbox(queue_body, height=16)
+        self.__queue_listbox.grid(row=0, column=0, sticky=tk.NSEW)
 
         queue_buttons = ttk.Frame(queue_body)
         queue_buttons.grid(row=0, column=1, sticky=tk.NS, padx=(8, 0))
@@ -1102,8 +1162,8 @@ class ExposureControllerGUI():
         right_container = ttk.Frame(main_container)
         right_container.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
 
-        settings_container = ttk.LabelFrame(right_container, text="Experiment Settings")
-        settings_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+        settings_container = ttk.LabelFrame(configuration_container, text="Experiment Settings")
+        settings_container.grid(row=0, column=1, sticky=tk.NSEW, padx=(5, 0))
 
         status_container = ttk.LabelFrame(right_container, text="Current Status")
         status_container.pack(side=tk.RIGHT, fill=tk.Y, expand=False)
