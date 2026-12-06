@@ -1129,7 +1129,12 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             run = self._run
             if run is None:
                 print("[EUV Acquisition] Stop received with no active acquisition state.", flush=True)
-                return b"EUV acquisition had no active capture to stop."
+                message = b"EUV acquisition had no active capture to stop."
+                # Returning a message only acknowledges that stopping began.
+                # Complete the lifecycle event too, so its protected command
+                # does not hold claim cleanup open after a rejected start.
+                self._on_did_stop(message)
+                return message
             run.finalizing = True
             run.stop_requested_monotonic = time.monotonic()
             self._last_stop_feedback_monotonic = 0.0

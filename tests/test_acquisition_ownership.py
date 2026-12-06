@@ -5,8 +5,10 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import segment_bytes
 
 from ipi_ecs.core.completion import Completion
+from ipi_ecs.subsystems.experiment_client import ExperimentClient
 from chamber_ctl.cli import acquisition as acquisition_cli
 from chamber_ctl.gui import acquisition as acquisition_gui
 from chamber_ctl.subsystems.euv_acquisition_controller import (
@@ -154,6 +156,30 @@ def test_rejected_preflight_reservation_does_not_create_orphan_recovery_debt():
     assert completed == [run]
     assert subsystem._deferred_finalization_detail is None
     assert handle.result is not None
+
+
+def test_stop_before_preinit_completes_lifecycle_once_and_allows_another_stop():
+    subsystem = controller()
+    ExperimentClient.__init__(subsystem, "exposure", "EUV Acquisition", SimpleNamespace(log=lambda *_a, **_k: None))
+    subsystem._capture_command = lambda *_a: pytest.fail("no capture was opened")
+
+    for _attempt in range(2):
+        begun, completed, feedback = [], [], []
+        handle = SimpleNamespace(
+            get_context=lambda: SimpleNamespace(begin=lambda: begun.append(True)),
+            ret=lambda value: completed.append(value),
+            fail=lambda reason: pytest.fail(reason.decode()),
+            feedback=lambda value: feedback.append(value),
+        )
+        payload = segment_bytes.encode([b"\x01", uuid.uuid4().bytes, b"Calibration check failed."])
+
+        subsystem._ExperimentClient__on_stop_event(uuid.uuid4(), payload, handle)
+
+        assert begun == [True]
+        assert completed == [b"EUV acquisition had no active capture to stop."]
+        assert feedback == []
+        assert subsystem._ExperimentClient__stop_handle is None
+        assert subsystem._run is None
 
 
 def test_simulator_change_rechecks_authority_after_status_response():

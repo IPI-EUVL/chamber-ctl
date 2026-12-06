@@ -8,6 +8,7 @@ import pytest
 
 from ipi_ecs.dds.magics import OP_OK, TRANSOP_STATE_OK
 from ipi_ecs.dds.resources import RESOURCE_ACTIVITY, RESOURCE_OPERATOR
+from ipi_ecs.subsystems.experiment_client import ExperimentClient, _LifecycleHandle
 from chamber_ctl.subsystems.laser import LaserSyncSubsystem
 from chamber_ctl.subsystems.sample_motion import SampleMotionSubsystem, PiStageController, STATE_IDLE, STATE_MOVING
 from chamber_ctl.subsystems.target_controller import TargetController, TargetMotionController
@@ -309,6 +310,94 @@ def test_unused_laser_activity_stop_does_not_disable_existing_output():
     assert provider._LaserSyncSubsystem__stop_without_output
     assert not provider._LaserSyncSubsystem__stop_setup_pending
     assert done.error is None  # No sync provider exists: a physical stop would fail.
+
+
+def laser_with_pending_startup(stage):
+    provider = laser()
+    ExperimentClient.__init__(provider, "exposure", "Laser Sync", provider._LaserSyncSubsystem__logger)
+    activity = claim(RESOURCE_ACTIVITY)
+    provider._LaserSyncSubsystem__control_claims[activity.get_uuid()] = activity
+    original = Handle(Context(claims=(activity,)))
+    attribute = "_ExperimentClient__" + stage + "_handle"
+    pending = _LifecycleHandle(provider, attribute, original)
+    setattr(provider, attribute, pending)
+    setattr(provider, "_LaserSyncSubsystem__" + stage + "_handle", pending)
+    provider._LaserSyncSubsystem__set_diagnostic_phase = lambda _phase: None
+    provider._LaserSyncSubsystem__watchdog_alarm_context = None
+    provider._LaserSyncSubsystem__target_phase = 10.0
+    provider._LaserSyncSubsystem__initial_phase = 0.0
+    return provider, activity, original
+
+
+@pytest.mark.parametrize("stage,job", [("preinit", "exp_preinit"), ("start", "exp_start")])
+def test_stopping_queued_laser_startup_retires_lifecycle_without_starting_hardware(stage, job):
+    provider, activity, original = laser_with_pending_startup(stage)
+    provider._LaserSyncSubsystem__enqueue_setter_job(job)
+    stop = Handle(Context(claims=(activity,)))
+
+    provider._on_stop(stop)
+
+    assert original.error is None  # Retirement belongs to the setter queue.
+    provider._LaserSyncSubsystem__setter_worker_thread(Steps(3))
+    assert original.error == b"Laser startup was interrupted by stop."
+    assert getattr(provider, "_ExperimentClient__" + stage + "_handle") is None
+    assert provider._LaserSyncSubsystem__stop_without_output
+    assert not provider._LaserSyncSubsystem__stop_setup_pending
+    # No hardware provider exists: detaching queued startup must skip its work.
+
+
+def test_cancelled_stop_still_retires_detached_laser_startup():
+    provider, activity, original = laser_with_pending_startup("preinit")
+    stop = Handle(Context(claims=(activity,)))
+    provider._on_stop(stop)
+    stop.context.cancelled = True
+    provider._LaserSyncSubsystem__discard_cancelled_handles()
+
+    provider._LaserSyncSubsystem__setter_worker_thread(Steps(2))
+
+    assert original.error == b"Laser startup was interrupted by stop."
+    assert provider._ExperimentClient__preinit_handle is None
+    assert stop.error is not None
+
+
+def test_laser_stop_waits_for_inflight_startup_setter_before_retiring_context():
+    provider, activity, original = laser_with_pending_startup("start")
+    entered, leave = threading.Event(), threading.Event()
+    effects = []
+
+    def phase_setter(value):
+        if value == 10.0:
+            entered.set()
+            assert leave.wait(3.0)
+            # Stop was accepted, but the physical call has not drained yet.
+            assert original.error is None
+        effects.append(("phase", value))
+        return True, b"applied"
+
+    provider._LaserSyncSubsystem__sync = SimpleNamespace(
+        set_target_phase=phase_setter,
+        set_current_phase=lambda value: (effects.append(("current", value)) or True, b"applied"),
+        set_laser_on=lambda value: (effects.append(("laser", value)) or True, b"applied"),
+    )
+    provider._LaserSyncSubsystem__enqueue_setter_job("exp_start")
+    worker = threading.Thread(target=provider._LaserSyncSubsystem__setter_worker_thread, args=(Steps(3),), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(2.0)
+        provider._on_stop(Handle(Context(claims=(activity,))))
+        assert original.error is None
+        assert provider._ExperimentClient__start_handle is not None
+        leave.set()
+        worker.join(2.0)
+        assert not worker.is_alive()
+    finally:
+        leave.set()
+        worker.join(2.0)
+
+    assert original.error == b"Laser startup was interrupted by stop."
+    assert provider._ExperimentClient__start_handle is None
+    assert effects == [("phase", 10.0), ("laser", False), ("phase", 0.0), ("current", 0.0)]
+    assert not provider._LaserSyncSubsystem__stop_setup_pending
 
 
 def test_laser_activity_that_touched_hardware_still_cleans_up_with_operator_present():

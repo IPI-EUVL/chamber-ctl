@@ -152,6 +152,44 @@ def test_live_readback_preserves_focused_and_unsent_edits():
     assert gui._LaserSyncTestGUI__chopper_frequency_value == 192
 
 
+@pytest.mark.parametrize("error", [KeyError("popdown"), laser_sync_gui.tk.TclError("focus window disappeared")])
+def test_unresolvable_dropdown_focus_keeps_status_refresh_running(error):
+    gui = _gui()
+    entry = gui._LaserSyncTestGUI__chopper_frequency_entry
+    gui._LaserSyncTestGUI__update_chopper_frequency_entry(190)
+    scheduled = []
+    gui._LaserSyncTestGUI__root = SimpleNamespace(after=lambda *args: scheduled.append(args))
+    gui._LaserSyncTestGUI__run = True
+    for name in ("laser", "chopper", "phase"):
+        setattr(gui, "_LaserSyncTestGUI__" + name + "_label", _Label())
+
+    def dropdown_focus():
+        raise error
+
+    entry.focus_get = dropdown_focus
+    status = _status(
+        laser_on=True, laser_warming_up=False, desired_laser_on=True,
+        waveform_connected=True, current_phase=10.0, target_phase=10.0,
+        chopper_error=None, waveform_error=None,
+        chopper_frequency_hz=192.0, target_chopper_frequency_hz=192,
+    )
+    gui._LaserSyncTestGUI__ui_queue.put(("status", status))
+
+    gui._LaserSyncTestGUI__ui_tick()
+
+    assert entry.get() == "190"
+    assert gui._LaserSyncTestGUI__chopper_frequency_value == 192
+    assert gui._LaserSyncTestGUI__laser_label.text == "Laser: ON"
+    assert "measured 192.00 Hz" in gui._LaserSyncTestGUI__chopper_label.text
+    assert scheduled == [(100, gui._LaserSyncTestGUI__ui_tick)]
+
+    entry.focus_get = lambda: None
+    gui._LaserSyncTestGUI__ui_queue.put(("status", status))
+    gui._LaserSyncTestGUI__ui_tick()
+    assert entry.get() == "192"
+    assert len(scheduled) == 2
+
+
 @pytest.mark.parametrize("result", [(None, magics.TRANSOP_STATE_REJ, "controller rejected frequency"), (None, None, None)])
 def test_rejected_target_write_reports_failure_without_changing_readback(monkeypatch, result):
     gui = _gui()

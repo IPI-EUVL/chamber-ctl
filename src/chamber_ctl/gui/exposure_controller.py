@@ -8,6 +8,7 @@ import pickle
 import uuid
 import segment_bytes
 from collections.abc import Callable, Iterable
+from queue import Empty, SimpleQueue
 
 from ipi_ecs.core.tcp import TCPClientSocket
 from ipi_ecs.dds import client, subsystem, types
@@ -19,6 +20,7 @@ from chamber_ctl import ECS_IP
 from chamber_ctl.data.calibration import (
     CalibrationRepository,
     SourceCalibrationBinding,
+    SourceConfiguration,
     SourceKey,
     source_configuration_run_tags,
 )
@@ -85,7 +87,14 @@ class ExposureControllerGUI():
         self.__source_calibration_options = {}
         self.__source_calibrations: tuple[SourceCalibrationBinding, ...] = ()
         self.__primary_source: SourceKey | None = None
+        self.__applied_source_configuration: SourceConfiguration | None = None
+        self.__pending_legacy_calibration = None
+        self.__source_settings_kv = None
+        self.__initial_settings_queue = SimpleQueue()
+        self.__initial_settings_requested = False
+        self.__initial_settings_loaded = False
         self.__source_calibration_text = tk.StringVar(value="None")
+        self.__exp_itf.set_start_validator(self.__validate_start)
 
         self.__reload_presets()
 
@@ -244,9 +253,6 @@ class ExposureControllerGUI():
             source_calibration_summary(selected.calibrations, selected.primary_source)
         )
         self.__refresh_observer_live_sources()
-        self.__exp_itf.set_run_tags(
-            source_configuration_run_tags(selected.calibrations, selected.primary_source)
-        )
 
     def __available_sources(self) -> tuple[SourceKey, ...]:
         sources = {SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)}
@@ -277,6 +283,10 @@ class ExposureControllerGUI():
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        self.__source_settings_kv = handle.add_remote_kv(
+            uuids.UUID_EXPOSURE_CONTROLLER,
+            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"settings", False, True, False),
+        )
         self.__position_kv = handle.add_remote_kv(
             uuids.UUID_SAMPLE_MOTION_CONTROLLER,
             subsystem.KVDescriptor(types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2), b"position", True, True, False)
@@ -579,7 +589,8 @@ class ExposureControllerGUI():
             self.__root.after(self.LIVE_STATUS_UPDATE_MS, self.__update_live_status)
 
     def __get_acquisition_status(self) -> dict | None:
-        status_value = self.__acquisition_status_kv.value if self.__acquisition_status_kv is not None else None
+        status_kv = getattr(self, "_ExposureControllerGUI__acquisition_status_kv", None)
+        status_value = status_kv.value if status_kv is not None else None
         try:
             status_payload = bytes(status_value) if isinstance(status_value, list) else status_value
             status = json.loads(bytes(status_payload).decode("utf-8")) if status_payload is not None else None
@@ -668,11 +679,11 @@ class ExposureControllerGUI():
         target_value = self.__target_input.get()
         target_type = self.__target_type_var.get()
         if target_type == "time":
-            settings["target_time"] = target_value
             settings["target_dose"] = "0"  # Default value
+            settings["target_time"] = target_value
         else:
-            settings["target_dose"] = target_value
             settings["target_time"] = "0"  # Default value
+            settings["target_dose"] = target_value
 
         # Operator
         settings["operator"] = self.__operator_combo.get()
@@ -697,6 +708,16 @@ class ExposureControllerGUI():
 
         settings["calibration_profile_id"] = ""
         settings["calibration_revision"] = "0"
+        control_source = self.__configured_source()
+        bindings = getattr(self, "_ExposureControllerGUI__source_calibrations", ())
+        control_binding = next((item for item in bindings if item.source_key == control_source), None)
+        if control_binding is not None:
+            settings["calibration_profile_id"] = str(control_binding.profile_id)
+            settings["calibration_revision"] = str(control_binding.revision)
+        elif not bindings and getattr(self, "_ExposureControllerGUI__pending_legacy_calibration", None):
+            profile_id, revision = self.__pending_legacy_calibration
+            settings["calibration_profile_id"] = str(profile_id)
+            settings["calibration_revision"] = str(revision)
 
         return settings
 
@@ -706,8 +727,21 @@ class ExposureControllerGUI():
         if self.__settings_locked:
             self.__automation_lock_text.set(self.__settings_lock_reason)
             return
+        self.__sync_initial_calibration()
+        try:
+            selected = self.__selected_source_configuration()
+            self.__validate_source_configuration(selected)
+        except ValueError as exc:
+            messagebox.showerror("Exposure Controller", str(exc), parent=self.__root)
+            return
         settings = self.__get_current_settings()
-        self.__exp_ctl.do_update_settings(settings)
+
+        def applied():
+            self.__applied_source_configuration = selected
+            self.__pending_legacy_calibration = None
+            self.__exp_itf.set_run_tags(source_configuration_run_tags(selected.calibrations, selected.primary_source))
+
+        self.__exp_ctl.do_update_settings(settings, on_applied=applied)
 
     @staticmethod
     def __settings_to_bytes(settings: dict[str, str]) -> bytes:
@@ -736,7 +770,7 @@ class ExposureControllerGUI():
         combobox.set(value)
 
     def __migrate_legacy_calibration(self, profile_id, revision) -> None:
-        if self.__source_calibrations:
+        if self.__applied_source_configuration is not None:
             return
         try:
             normalized_profile_id = uuid.UUID(str(profile_id))
@@ -745,25 +779,97 @@ class ExposureControllerGUI():
             return
         if revision < 1:
             return
-        status = self.__get_acquisition_status() or {}
-        source_key = SourceKey(
-            str(status.get("configured_source_kind") or RED_PITAYA_SOURCE_KIND),
-            str(status.get("configured_source_id") or RED_PITAYA_SOURCE_ID),
-        )
+        self.__pending_legacy_calibration = (normalized_profile_id, revision)
+        source_key = self.__configured_source()
+        if source_key is None:
+            if not self.__source_calibrations:
+                self.__source_calibration_text.set("Waiting for the configured acquisition source.")
+            return
         binding = SourceCalibrationBinding(
             source_key.source_kind,
             source_key.source_id,
             normalized_profile_id,
             revision,
         )
-        self.__source_calibrations = (binding,)
-        self.__primary_source = source_key
-        self.__source_calibration_text.set(
-            source_calibration_summary(self.__source_calibrations, self.__primary_source)
-        )
+        self.__applied_source_configuration = SourceConfiguration((binding,), source_key)
+        if not self.__source_calibrations:
+            self.__source_calibrations = (binding,)
+            self.__primary_source = source_key
+            self.__source_calibration_text.set(source_calibration_summary((binding,), source_key))
         self.__exp_itf.set_run_tags(
-            source_configuration_run_tags(self.__source_calibrations, self.__primary_source)
+            source_configuration_run_tags((binding,), source_key)
         )
+        self.__pending_legacy_calibration = None
+
+    def __configured_source(self) -> SourceKey | None:
+        status = self.__get_acquisition_status() or {}
+        try:
+            return SourceKey(status.get("configured_source_kind"), status.get("configured_source_id"))
+        except ValueError:
+            return None
+
+    def __sync_initial_calibration(self) -> None:
+        """Apply asynchronous settings/source discovery only on the Tk thread."""
+        while True:
+            try:
+                payload = self.__initial_settings_queue.get_nowait()
+            except Empty:
+                break
+            self.__initial_settings_requested = False
+            if payload is None:
+                continue
+            try:
+                settings = ExposureSettings.decode(bytes(payload).decode("utf-8"))
+            except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
+                continue
+            self.__initial_settings_loaded = True
+            self.__migrate_legacy_calibration(settings.get_calibration_profile_id(), settings.get_calibration_revision())
+        if self.__pending_legacy_calibration is not None:
+            self.__migrate_legacy_calibration(*self.__pending_legacy_calibration)
+        if (not self.__initial_settings_loaded and not self.__initial_settings_requested
+                and self.__source_settings_kv is not None):
+            self.__initial_settings_requested = True
+            try:
+                request = self.__source_settings_kv.try_get(client.KVP_RET_AWAIT)
+            except OSError:
+                # The client may disconnect between discovery and this send.
+                # Leave the Tk polling loop able to retry after reconnect.
+                request = None
+            if request is None:
+                self.__initial_settings_requested = False
+            else:
+                request.then(self.__initial_settings_queue.put).catch(
+                    lambda *_args, **_kwargs: self.__initial_settings_queue.put(None))
+
+    def __selected_source_configuration(self) -> SourceConfiguration:
+        if not self.__source_calibrations or self.__primary_source is None:
+            raise ValueError("Select acquisition sources and their calibrations in Configure & Queue, then Apply Settings.")
+        return SourceConfiguration(self.__source_calibrations, self.__primary_source)
+
+    def __validate_source_configuration(self, configuration: SourceConfiguration) -> None:
+        source = self.__configured_source()
+        if source is None:
+            raise ValueError("Waiting for the configured acquisition source. Retry when acquisition status is available.")
+        if configuration.calibration_for(source) is None:
+            raise ValueError(
+                f"No calibration is selected for configured acquisition source {source.source_kind}/{source.source_id}. "
+                "Add its calibration in Configure & Queue, then Apply Settings."
+            )
+        repository = CalibrationRepository(self.__data_path)
+        try:
+            for binding in configuration.calibrations:
+                if repository.get(binding.profile_id, binding.revision) is None:
+                    raise ValueError(f"Calibration {binding.profile_id} revision {binding.revision} is not available. "
+                                     "Select an available calibration in Configure & Queue, then Apply Settings.")
+        finally:
+            repository.close()
+
+    def __validate_start(self) -> None:
+        self.__sync_initial_calibration()
+        selected = self.__selected_source_configuration()
+        self.__validate_source_configuration(selected)
+        if selected != self.__applied_source_configuration:
+            raise ValueError("Acquisition source or calibration changes have not been applied. Click Apply Settings before starting.")
 
     def __sync_settings_from_experiment(self):
         exp = self.__exp_itf.get_experiment()
@@ -1439,6 +1545,7 @@ class ExposureControllerGUI():
         self.__root.after(50, self.redraw_gui)
 
     def sync_settings(self):
+        self.__sync_initial_calibration()
         self.__sync_settings_from_run_state()
 
         self.__root.after(500, self.sync_settings)

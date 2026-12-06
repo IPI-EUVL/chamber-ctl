@@ -885,6 +885,11 @@ class LaserSyncSubsystem(ExperimentClient):
                     continue
                 if job_name == "control_cleanup":
                     self.__execute_control_cleanup(payload)
+                elif job_name == "retire_startup":
+                    # This queue boundary drains any physical setter that was
+                    # already executing when stop detached its lifecycle handle.
+                    for handle in payload:
+                        handle.fail(b"Laser startup was interrupted by stop.")
                 elif job_name == "control_kv":
                     self.__execute_control_kv(payload)
                 elif job_name == "exp_preinit":
@@ -1787,6 +1792,8 @@ class LaserSyncSubsystem(ExperimentClient):
 
     def _on_stop(self, handle):
         # Cancel queued startup actions before disabling the trigger output.
+        interrupted = tuple(pending for pending in (self.__preinit_handle, self.__start_handle)
+                            if pending is not None)
         self.__preinit_handle = None
         self.__start_handle = None
         self.__preinit_setup_pending = False
@@ -1795,6 +1802,11 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__stop_handle = handle
         self.__stop_without_output = False
         self.__stop_setup_pending = True
+        if interrupted:
+            # Detached handles must finish, but never while an earlier hardware
+            # call still runs. Keep retirement independent of the stop handle,
+            # so revoking the stop cannot strand those command contexts.
+            self.__enqueue_setter_job("retire_startup", interrupted)
         self.__enqueue_setter_job("exp_stop")
 
         self.__logger.log(

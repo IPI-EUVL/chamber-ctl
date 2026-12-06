@@ -746,7 +746,14 @@ class LaserSyncTestGUI:
         entry = self.__chopper_frequency_entry
         # Polling must not erase a focused or unsent edit, even after focus moves
         # to the Set button. The status line always shows the latest readback.
-        if entry.focus_get() is entry or entry.get().strip() != self.__chopper_frequency_displayed_text:
+        try:
+            focused = entry.focus_get() is entry
+        except (KeyError, tk.TclError):
+            # A ttk dropdown has Tcl-only widgets (such as "popdown") that
+            # tkinter cannot resolve to Python widgets. Preserve the edit for
+            # this tick while allowing the status display and timer to update.
+            return
+        if focused or entry.get().strip() != self.__chopper_frequency_displayed_text:
             return
         text = "" if frequency is None else f"{float(frequency):g}"
         if entry.get() != text:
