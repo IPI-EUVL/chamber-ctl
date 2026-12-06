@@ -5,10 +5,10 @@ from tkinter import ttk
 from tkinter import messagebox
 import math
 import pickle
+import time
 import uuid
 import segment_bytes
 from collections.abc import Callable, Iterable
-from queue import Empty, SimpleQueue
 
 from ipi_ecs.core.tcp import TCPClientSocket
 from ipi_ecs.dds import client, subsystem, types
@@ -89,10 +89,9 @@ class ExposureControllerGUI():
         self.__primary_source: SourceKey | None = None
         self.__applied_source_configuration: SourceConfiguration | None = None
         self.__pending_legacy_calibration = None
-        self.__source_settings_kv = None
-        self.__initial_settings_queue = SimpleQueue()
-        self.__initial_settings_requested = False
+        self.__initial_read_handles = {}
         self.__initial_settings_loaded = False
+        self.__initial_queue_loaded = False
         self.__source_calibration_text = tk.StringVar(value="None")
         self.__exp_itf.set_start_validator(self.__validate_start)
 
@@ -283,10 +282,6 @@ class ExposureControllerGUI():
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
-        self.__source_settings_kv = handle.add_remote_kv(
-            uuids.UUID_EXPOSURE_CONTROLLER,
-            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"settings", False, True, False),
-        )
         self.__position_kv = handle.add_remote_kv(
             uuids.UUID_SAMPLE_MOTION_CONTROLLER,
             subsystem.KVDescriptor(types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2), b"position", True, True, False)
@@ -331,8 +326,8 @@ class ExposureControllerGUI():
             subsystem.KVDescriptor(types.VectorTypeSpecifier(types.ByteTypeSpecifier(), 2), b"status", True, True, False),
         )
 
-        self.__refresh_observer_live_sources()
-        self.__refresh_queue_from_remote(update_status=False)
+        # This callback runs on DDS's receive thread. Startup reads and widget
+        # updates are polled by Tk so their replies can be received immediately.
 
     def __live_source_keys(self) -> tuple[SourceKey, ...]:
         sources = {binding.source_key for binding in self.__source_calibrations}
@@ -808,38 +803,57 @@ class ExposureControllerGUI():
         except ValueError:
             return None
 
+    def __read_initial_value(self, target, key):
+        """Poll retained transaction handles without blocking DDS or Tk."""
+        if self.__subsystem is None:
+            return None
+        identity = target, key
+        pending = self.__initial_read_handles.get(identity)
+        if pending is None:
+            try:
+                handle = self.__subsystem.get_kv(target, key, client.KVP_RET_HANDLE)
+            except OSError:
+                return None
+            if handle is None:
+                return None
+            pending = handle, time.monotonic()
+            self.__initial_read_handles[identity] = pending
+        handle, started = pending
+        if handle.get_state() == client.TRANSOP_STATE_PENDING:
+            if time.monotonic() - started >= 5.0:
+                self.__initial_read_handles.pop(identity)
+            return None
+        self.__initial_read_handles.pop(identity)
+        return handle.get_value() if handle.get_state() == client.TRANSOP_STATE_OK else None
+
     def __sync_initial_calibration(self) -> None:
         """Apply asynchronous settings/source discovery only on the Tk thread."""
-        while True:
-            try:
-                payload = self.__initial_settings_queue.get_nowait()
-            except Empty:
-                break
-            self.__initial_settings_requested = False
-            if payload is None:
-                continue
-            try:
-                settings = ExposureSettings.decode(bytes(payload).decode("utf-8"))
-            except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
-                continue
-            self.__initial_settings_loaded = True
-            self.__migrate_legacy_calibration(settings.get_calibration_profile_id(), settings.get_calibration_revision())
+        if not self.__initial_settings_loaded:
+            payload = self.__read_initial_value(uuids.UUID_EXPOSURE_CONTROLLER, b"settings")
+            if payload is not None:
+                try:
+                    settings = ExposureSettings.decode(bytes(payload).decode("utf-8"))
+                except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
+                    pass
+                else:
+                    self.__initial_settings_loaded = True
+                    self.__migrate_legacy_calibration(settings.get_calibration_profile_id(), settings.get_calibration_revision())
         if self.__pending_legacy_calibration is not None:
             self.__migrate_legacy_calibration(*self.__pending_legacy_calibration)
-        if (not self.__initial_settings_loaded and not self.__initial_settings_requested
-                and self.__source_settings_kv is not None):
-            self.__initial_settings_requested = True
-            try:
-                request = self.__source_settings_kv.try_get(client.KVP_RET_AWAIT)
-            except OSError:
-                # The client may disconnect between discovery and this send.
-                # Leave the Tk polling loop able to retry after reconnect.
-                request = None
-            if request is None:
-                self.__initial_settings_requested = False
-            else:
-                request.then(self.__initial_settings_queue.put).catch(
-                    lambda *_args, **_kwargs: self.__initial_settings_queue.put(None))
+
+    def __sync_initial_queue(self) -> None:
+        if self.__initial_queue_loaded:
+            return
+        payload = self.__read_initial_value(uuids.UUID_EXPERIMENT_QUEUE_CONTROLLER, b"queue")
+        if payload is None:
+            return
+        try:
+            items = self.__decode_queue_blob(payload)
+        except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
+            return
+        self.__queue_list = items
+        self.__initial_queue_loaded = True
+        self.__refresh_queue_listbox()
 
     def __selected_source_configuration(self) -> SourceConfiguration:
         if not self.__source_calibrations or self.__primary_source is None:
@@ -1545,10 +1559,12 @@ class ExposureControllerGUI():
         self.__root.after(50, self.redraw_gui)
 
     def sync_settings(self):
-        self.__sync_initial_calibration()
-        self.__sync_settings_from_run_state()
-
-        self.__root.after(500, self.sync_settings)
+        try:
+            self.__sync_initial_calibration()
+            self.__sync_initial_queue()
+            self.__sync_settings_from_run_state()
+        finally:
+            self.__root.after(500, self.sync_settings)
     
 
 

@@ -1,5 +1,4 @@
 import json
-from queue import SimpleQueue
 from types import SimpleNamespace
 import uuid
 
@@ -22,7 +21,7 @@ from chamber_ctl.gui.exposure_controller import ExposureControllerGUI, exposure_
 from chamber_ctl.subsystems.siglent_observer import observer_subsystem_uuid
 from chamber_ctl.subsystems.exposure_controller import ExposureSettings
 from chamber_ctl.subsystems.euv_acquisition_controller import resolve_acquisition_source_configuration
-from ipi_ecs.core.completion import Completion
+from ipi_ecs.dds import client
 
 
 class _Value:
@@ -72,6 +71,22 @@ class _RemoteHandle:
         value = _Value(None)
         self.remotes.append((target, descriptor.get_key(), value))
         return value
+
+
+class _ReadResult:
+    def __init__(self, value=None, state=client.TRANSOP_STATE_PENDING):
+        self.value = value
+        self.state = state
+
+    def get_state(self):
+        return self.state
+
+    def get_value(self):
+        return self.value
+
+    def resolve(self, value):
+        self.value = value
+        self.state = client.TRANSOP_STATE_OK
 
 
 def test_configuration_state_summarizes_exposure_and_automation_ownership() -> None:
@@ -170,10 +185,10 @@ def _calibration_gui(tmp_path, *, with_source=True):
     gui._ExposureControllerGUI__primary_source = None
     gui._ExposureControllerGUI__applied_source_configuration = None
     gui._ExposureControllerGUI__pending_legacy_calibration = None
-    gui._ExposureControllerGUI__initial_settings_queue = SimpleQueue()
-    gui._ExposureControllerGUI__initial_settings_requested = False
+    gui._ExposureControllerGUI__initial_read_handles = {}
     gui._ExposureControllerGUI__initial_settings_loaded = False
-    gui._ExposureControllerGUI__source_settings_kv = None
+    gui._ExposureControllerGUI__initial_queue_loaded = False
+    gui._ExposureControllerGUI__subsystem = None
     gui._ExposureControllerGUI__source_calibration_text = _Value("None")
     gui._ExposureControllerGUI__data_path = setup.data_path
     gui._ExposureControllerGUI__acquisition_status_kv = _Value(
@@ -205,17 +220,25 @@ def test_legacy_calibration_waits_for_source_then_binds_to_simulator(tmp_path):
     gui._ExposureControllerGUI__validate_start()
 
 
-def test_initial_settings_callback_defers_binding_until_ui_tick(tmp_path):
+def test_initial_settings_reply_defers_binding_until_ui_tick(tmp_path):
     gui, setup = _calibration_gui(tmp_path)
-    received = Completion()
-    gui._ExposureControllerGUI__source_settings_kv = SimpleNamespace(try_get=lambda *_args: received.get_handle())
+    received = _ReadResult()
+    calls = []
+
+    def get(*args):
+        calls.append(args)
+        return received
+
+    gui._ExposureControllerGUI__subsystem = SimpleNamespace(get_kv=get)
     gui._ExposureControllerGUI__sync_initial_calibration()
-    received.call(setup.settings.encode().encode())
+    gui._ExposureControllerGUI__sync_initial_calibration()
+    received.resolve(setup.settings.encode().encode())
 
     assert gui._ExposureControllerGUI__source_calibrations == ()
     gui._ExposureControllerGUI__sync_initial_calibration()
     assert gui._ExposureControllerGUI__primary_source == setup.source_key
     assert gui._ExposureControllerGUI__initial_settings_loaded
+    assert calls == [(exposure_controller_gui.uuids.UUID_EXPOSURE_CONTROLLER, b"settings", client.KVP_RET_HANDLE)]
 
 
 def test_initial_settings_read_retries_after_synchronous_disconnect(tmp_path):
@@ -226,17 +249,76 @@ def test_initial_settings_read_retries_after_synchronous_disconnect(tmp_path):
         calls.append(True)
         if len(calls) == 1:
             raise IOError("DDS disconnected")
-        received = Completion()
-        received.call(setup.settings.encode().encode())
-        return received.get_handle()
+        return _ReadResult(setup.settings.encode().encode(), client.TRANSOP_STATE_OK)
 
-    gui._ExposureControllerGUI__source_settings_kv = SimpleNamespace(try_get=get)
+    gui._ExposureControllerGUI__subsystem = SimpleNamespace(get_kv=get)
     gui._ExposureControllerGUI__sync_initial_calibration()
-    assert not gui._ExposureControllerGUI__initial_settings_requested
+    assert not gui._ExposureControllerGUI__initial_read_handles
     gui._ExposureControllerGUI__sync_initial_calibration()
     gui._ExposureControllerGUI__sync_initial_calibration()
     assert len(calls) == 2
     assert gui._ExposureControllerGUI__primary_source == setup.source_key
+    gui._ExposureControllerGUI__validate_start()
+
+
+def test_subsystem_ready_callback_does_not_read_queue_or_touch_widgets(monkeypatch):
+    gui = object.__new__(ExposureControllerGUI)
+    handle = _RemoteHandle()
+    handle.add_event_provider = lambda _name: object()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("DDS readiness callback must not wait for responses or update widgets")
+
+    monkeypatch.setattr(gui, "_ExposureControllerGUI__refresh_queue_from_remote", forbidden)
+    monkeypatch.setattr(gui, "_ExposureControllerGUI__refresh_observer_live_sources", forbidden)
+    gui._ExposureControllerGUI__on_got_subsystem(handle)
+    assert gui._ExposureControllerGUI__subsystem is handle
+    assert any(key == b"acquisition_status" for _, key, _ in handle.remotes)
+
+
+def test_initial_queue_reply_is_polled_independently_of_settings(tmp_path, monkeypatch):
+    gui, setup = _calibration_gui(tmp_path)
+    settings_reply = _ReadResult()
+    queue_reply = _ReadResult()
+    gui._ExposureControllerGUI__queue_list = [b"old"]
+    gui._ExposureControllerGUI__subsystem = SimpleNamespace(
+        get_kv=lambda _target, key, _ret: settings_reply if key == b"settings" else queue_reply)
+    refreshed = []
+    monkeypatch.setattr(gui, "_ExposureControllerGUI__refresh_queue_listbox", lambda: refreshed.append(True))
+
+    gui._ExposureControllerGUI__sync_initial_calibration()
+    gui._ExposureControllerGUI__sync_initial_queue()
+    assert not refreshed
+    queue_reply.resolve(b"")
+    assert gui._ExposureControllerGUI__queue_list == [b"old"]
+    gui._ExposureControllerGUI__sync_initial_queue()
+    assert gui._ExposureControllerGUI__queue_list == []
+    assert gui._ExposureControllerGUI__initial_queue_loaded
+    assert not gui._ExposureControllerGUI__initial_settings_loaded
+    assert refreshed == [True]
+
+    settings_reply.resolve(setup.settings.encode().encode())
+    gui._ExposureControllerGUI__sync_initial_calibration()
+    gui._ExposureControllerGUI__sync_initial_queue()
+    assert refreshed == [True]
+    gui._ExposureControllerGUI__validate_start()
+
+
+def test_stalled_initial_settings_read_retries_without_accepting_late_reply(tmp_path, monkeypatch):
+    gui, setup = _calibration_gui(tmp_path)
+    old_reply = _ReadResult()
+    new_reply = _ReadResult(setup.settings.encode().encode(), client.TRANSOP_STATE_OK)
+    replies = iter((old_reply, new_reply))
+    gui._ExposureControllerGUI__subsystem = SimpleNamespace(get_kv=lambda *_args: next(replies))
+    now = [0.0]
+    monkeypatch.setattr(exposure_controller_gui.time, "monotonic", lambda: now[0])
+
+    gui._ExposureControllerGUI__sync_initial_calibration()
+    now[0] = 5.0
+    gui._ExposureControllerGUI__sync_initial_calibration()
+    assert not gui._ExposureControllerGUI__initial_read_handles
+    old_reply.resolve(b"outdated response")
+    gui._ExposureControllerGUI__sync_initial_calibration()
     gui._ExposureControllerGUI__validate_start()
 
 
