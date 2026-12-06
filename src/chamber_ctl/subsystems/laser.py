@@ -6,6 +6,8 @@ import os
 import struct
 import queue
 import threading
+from dataclasses import dataclass
+from typing import Callable
 import segment_bytes
 
 from ipi_ecs.core import daemon
@@ -270,12 +272,33 @@ class LaserSyncStatus:
         return status
 
 
+def create_hardware_provider() -> LaserSyncProvider:
+    return WFLaserSyncProvider()
+
+
+def create_simulated_provider() -> LaserSyncProvider:
+    return DummyLaserSyncProvider()
+
+
+@dataclass(frozen=True)
+class LaserDefaults:
+    """Initial settings for a new dataset; saved settings take precedence."""
+    preinit_phase: float = 0.0
+    target_phase: float = 0.0
+    initial_phase: float = 0.0
+    skew_rate: float = 1.0
+    laser_warmup_time: float = 5.0
+    chopper_startup_time: float = 5.0
+
+
 class LaserSyncSubsystem(ExperimentClient):
     PHASE_EPSILON = 1e-2
     WATCHDOG_STOP_TIMEOUT_SECONDS = 5.0
     DIAGNOSTIC_STREAM_NAME = "laser.diagnostics"
 
-    def __init__(self):
+    def __init__(self, sync_factory: Callable[[], LaserSyncProvider] | None = None,
+                 defaults: LaserDefaults | None = None):
+        defaults = LaserDefaults() if defaults is None else defaults
         self.__run = True
         c_uuid = uuid.uuid4()
         self.__control_lock = threading.RLock()
@@ -312,12 +335,12 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__experiment_active = False
         self.__test_active = False
 
-        self.__preinit_phase = 0.0
-        self.__target_phase = 0.0
-        self.__initial_phase = 0.0
-        self.__skew_rate = 1.0
-        self.__laser_warmup_time = 5.0
-        self.__chopper_startup_time = 5.0
+        self.__preinit_phase = defaults.preinit_phase
+        self.__target_phase = defaults.target_phase
+        self.__initial_phase = defaults.initial_phase
+        self.__skew_rate = defaults.skew_rate
+        self.__laser_warmup_time = defaults.laser_warmup_time
+        self.__chopper_startup_time = defaults.chopper_startup_time
         self.__requested_chopper_frequency_hz = None
         self.__status_publisher = None
         self.__timing_status_publisher = None
@@ -362,8 +385,7 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__SAVE_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
         self.__load_config()
 
-        self.__sync: LaserSyncProvider = WFLaserSyncProvider()
-        print(self.__sync)
+        self.__sync: LaserSyncProvider = (create_hardware_provider if sync_factory is None else sync_factory)()
         ok, status = self.__sync.set_initial_phase(self.__initial_phase)
         if not ok:
             raise RuntimeError(f"Failed to set initial phase during startup: {status}")
@@ -2218,8 +2240,8 @@ class LaserSyncSubsystem(ExperimentClient):
         self.__run = False
 
 
-def main(stop_event):
-    subsystem = LaserSyncSubsystem()
+def main(stop_event, *, sync_factory=None, defaults=None):
+    subsystem = LaserSyncSubsystem(sync_factory=sync_factory, defaults=defaults)
     print("Laser sync subsystem started.")
 
     try:

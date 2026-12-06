@@ -800,78 +800,83 @@ class PiStageController(StageProvider):
 class MockStageController(StageProvider):
     def __init__(self):
         super().__init__()
-
-        self.position = [0, 0]
-
-        self.__target_position = [0, 0]
+        self.__lock = threading.RLock()
+        self.__idle = threading.Event()
+        self.__idle.set()
+        self.__closed = False
+        self.position = [0.0, 0.0]
+        self.__target_position = [0.0, 0.0]
         self.__state = STATE_IDLE
-        
 
         self.__daemon = daemon.Daemon()
         self.__daemon.add(self.__motion_thread)
         self.__daemon.start()
 
     def __motion_thread(self, stop_flag: daemon.StopFlag):
-        max_th = 0.5 # rad/s
-        max_l = 10  # mm/s
-
         last_t = time.monotonic()
         while stop_flag.run():
             t = time.monotonic()
-            dt = t - last_t
+            self.__advance(max(0.0, t - last_t))
             last_t = t
-
-            if abs(self.position[0] - self.__target_position[0]) > 0.01 or abs(self.position[1] - self.__target_position[1]) > 0.01:
-                self.__state = STATE_MOVING
-
-                if self.position[0] < self.__target_position[0]:
-                    self.position[0] += max_th * dt
-                    if self.position[0] > self.__target_position[0]:
-                        self.position = [self.__target_position[0], self.position[1]]
-                else:
-                    self.position[0] -= max_th * dt
-                    if self.position[0] < self.__target_position[0]:
-                        self.position = [self.__target_position[0], self.position[1]]
-                
-                if self.position[1] < self.__target_position[1]:
-                    self.position[1] += max_l * dt
-                    if self.position[1] > self.__target_position[1]:
-                        self.position = [self.position[0], self.__target_position[1]]
-                else:
-                    self.position[1] -= max_l * dt
-                    if self.position[1] < self.__target_position[1]:
-                        self.position = [self.position[0], self.__target_position[1]]
-                
-            else:
-                self.position = self.__target_position
-                self.__state = STATE_IDLE
-            
             time.sleep(0.01)
+
+    def __advance(self, dt):
+        with self.__lock:
+            if self.__closed:
+                return
+            for axis, speed in enumerate((0.5, 10.0)):  # rad/s and mm/s
+                delta = self.__target_position[axis] - self.position[axis]
+                distance = speed * dt
+                if abs(delta) <= distance:
+                    self.position[axis] = self.__target_position[axis]
+                else:
+                    self.position[axis] += distance if delta > 0 else -distance
+            if self.position == self.__target_position:
+                self.__state = STATE_IDLE
+                self.__idle.set()
+
+    def __move_target(self, th, z, state):
+        with self.__lock:
+            if self.__closed:
+                raise ConnectionError("Simulated sample stage is closed.")
+            self.__target_position = [float(th), float(z)]
+            self.__state = STATE_IDLE if self.position == self.__target_position else state
+            if self.__state == STATE_IDLE:
+                self.__idle.set()
+            else:
+                self.__idle.clear()
 
     def goto_sample(self, sample, offset = [0, 0]):
         th, z = self.calc_target_pose_for_sample_index(sample, offset)
-        self.__target_position = [th, z]
+        self.move_to(th, z)
 
     def home(self):
-        self.position = [0, 0]
+        self.__move_target(0.0, 0.0, STATE_HOMING)
 
     def home_rot(self):
-        self.position[1] = 0
+        with self.__lock:
+            self.__move_target(0.0, self.position[1], STATE_HOMING)
 
     def move_to(self, th, z):
-        self.__target_position = [th, z]
+        self.__move_target(th, z, STATE_MOVING)
 
     def get_position(self):
-        return self.position
+        with self.__lock:
+            return list(self.position)
     
     def wait_idle(self):
-        return
+        self.__idle.wait()
+        with self.__lock:
+            if self.__closed:
+                raise ConnectionError("Simulated sample stage closed before motion completed.")
 
     def get_state(self):
-        return STATE_IDLE
+        with self.__lock:
+            return self.__state
     
     def is_enabled(self):
-        return self.__state != STATE_IDLE
+        with self.__lock:
+            return not self.__closed
 
     def is_linear_homed(self):
         return True
@@ -883,11 +888,24 @@ class MockStageController(StageProvider):
         pass
     
     def close(self):
+        with self.__lock:
+            self.__closed = True
+            self.__target_position = list(self.position)
+            self.__state = STATE_OFFLINE
+            self.__idle.set()
         self.__daemon.stop()
 
 
+def create_hardware_provider(logger: LogClient) -> StageProvider:
+    return PiStageController(StepperClient(PORT, PI_ADDR), logger)
+
+
+def create_simulated_provider(logger: LogClient) -> StageProvider:
+    return MockStageController()
+
+
 class SampleMotionSubsystem(ExperimentClient):
-    def __init__(self):
+    def __init__(self, stage_factory=None):
         print("Initializing sample motion subsystem...")
         self.__run = True
         self.__connected = False
@@ -925,13 +943,9 @@ class SampleMotionSubsystem(ExperimentClient):
         super().__init__("exposure", "Sample Motion", self.__logger)
         self.register_experiment_settings_type(ExposureSettings)
 
-        #use_mock = os.environ.get("SAMPLE_MOTION_USE_MOCK", "0").strip().lower() in ("1", "true", "yes")
-        #if use_mock:
-        self.__stage: StageProvider = PiStageController(StepperClient(PORT, PI_ADDR), self.__logger)
-        self.__log("Initialized sample motion with mock stage backend.")
-        #else:
-        #    self.__stage = PiStageController(StepperClient(PORT, PI_ADDR))
-        #    self.__log("Initialized sample motion with PI stage backend.")
+        factory = create_hardware_provider if stage_factory is None else stage_factory
+        self.__stage: StageProvider = factory(self.__logger)
+        self.__log(f"Initialized sample motion with {type(self.__stage).__name__} backend.")
 
         self.__client = client.DDSClient(c_uuid, logger=self.__logger)
         self.__client.when_ready().then(self.__on_ready)
@@ -1456,8 +1470,8 @@ class SampleMotionSubsystem(ExperimentClient):
             self.__logger_sock.close()
 
 
-def main(stop_event):
-    subsystem = SampleMotionSubsystem()
+def main(stop_event, *, stage_factory=None):
+    subsystem = SampleMotionSubsystem(stage_factory=stage_factory)
     print("Sample motion subsystem started.")
 
     try:

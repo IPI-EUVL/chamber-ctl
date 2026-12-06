@@ -37,6 +37,7 @@ from euv_acquisition.health import AcquisitionHealth
 
 class MockTargetMotion(TargetMotion):
     def __init__(self, config: TargetMotionConfig = None):
+        self.__lock = threading.RLock()
         self.__current_l = 0.0
         self.__current_r = 0.0
 
@@ -51,7 +52,7 @@ class MockTargetMotion(TargetMotion):
 
         self.__homing = False
 
-        self.__config = config
+        self.__config = config or TargetMotionConfig(max_l_size=300.0)
 
         self.__daemon = daemon.Daemon()
         self.__daemon.add(target=self.__motion_thread)
@@ -63,122 +64,114 @@ class MockTargetMotion(TargetMotion):
         self.__daemon.stop()
 
     def set_raw_position(self, l_pos, r_pos):
-        self.__current_l = l_pos
-        self.__current_r = r_pos
-
+        with self.__lock:
+            self.__current_l = float(l_pos)
+            self.__current_r = float(r_pos)
+            self.stop()
         return True
 
     def __motion_thread(self, stop_flag: daemon.StopFlag):
         last_t = time.monotonic()
-        last_print_t = last_t
         while stop_flag.run():
             time.sleep(0.1)
-
             cur_t = time.monotonic()
-            dt = cur_t - last_t
+            self.__advance(max(0.0, cur_t - last_t))
             last_t = cur_t
 
-            if self.__jog_l != 0.0:
-                self.__target_l += self.__jog_l * dt
+    def __advance(self, dt):
+        with self.__lock:
+            if self.__jog_l or self.__jog_r:
+                self.__current_l += self.__jog_l * dt
+                self.__current_r += self.__jog_r * dt
+                self.__target_l, self.__target_r = self.__current_l, self.__current_r
+            else:
+                self.__current_l = self.__step(self.__current_l, self.__target_l, self.__l_speed * dt)
+                self.__current_r = self.__step(self.__current_r, self.__target_r, self.__r_speed * dt)
+            if self.__homing and self.__current_l == 0.0 and self.__current_r == 0.0:
+                self.__homing = False
 
-            if self.__jog_r != 0.0:
-                self.__target_r += self.__jog_r * dt
-
-            if self.__homing:
-                self.__target_l = 0.0
-                self.__target_r = 0.0
-
-                self.__l_speed = self.__config.traverse_speed_l
-                self.__r_speed = self.__config.traverse_speed_r
-
-                if self.__current_l == 0.0 and self.__current_r == 0.0:
-                    self.__homing = False
-
-            if self.__current_l < self.__target_l:
-                self.__current_l += self.__l_speed * dt
-                if self.__current_l > self.__target_l:
-                    self.__current_l = self.__target_l
-            elif self.__current_l > self.__target_l:
-                self.__current_l -= self.__l_speed * dt
-                if self.__current_l < self.__target_l:
-                    self.__current_l = self.__target_l
-
-            if self.__current_r < self.__target_r:
-                self.__current_r += self.__r_speed * dt
-                if self.__current_r > self.__target_r:
-                    self.__current_r = self.__target_r
-            elif self.__current_r > self.__target_r:
-                self.__current_r -= self.__r_speed * dt
-                if self.__current_r < self.__target_r:
-                    self.__current_r = self.__target_r
-
-            if cur_t - last_print_t > 0.025:
-                last_print_t = cur_t
-                #print(f"MockTargetMotion @ L={self.__current_l:.3f}/{self.__target_l:.3f} R={self.__current_r:.3f}/{self.__target_r:.3f}")
+    @staticmethod
+    def __step(current, target, distance):
+        delta = target - current
+        if abs(delta) <= distance:
+            return target
+        return current + (distance if delta > 0 else -distance)
 
     def move_to_position(self, l_pos: float, r_pos: float, speed_l: float, speed_r: float):
-        self.__target_l = l_pos
-        self.__target_r = r_pos
-
-        self.__l_speed = speed_l
-        self.__r_speed = speed_r
-
-        self.__jog_l = 0.0
-        self.__jog_r = 0.0
+        with self.__lock:
+            self.__target_l = float(l_pos)
+            self.__target_r = float(r_pos)
+            self.__l_speed = abs(speed_l)
+            self.__r_speed = abs(speed_r)
+            self.__jog_l = self.__jog_r = 0.0
+            self.__homing = False
 
     def get_position(self):
-        return self.__current_l, self.__current_r
+        with self.__lock:
+            return self.__current_l, self.__current_r
     
     def get_target_position(self):
-        return self.__target_l, self.__target_r
+        with self.__lock:
+            return self.__target_l, self.__target_r
     
     def is_moving(self):
-        return not (self.__current_l == self.__target_l and self.__current_r == self.__target_r)
+        with self.__lock:
+            return self.is_jogging() or self.__homing or self.get_position() != self.get_target_position()
     
     def jog(self, delta_l: float, delta_r: float):
-        self.__jog_l = delta_l
-        self.__jog_r = delta_r
-
-        self.__l_speed = abs(self.__jog_l)
-        self.__r_speed = abs(self.__jog_r)
+        with self.__lock:
+            self.stop()
+            self.__jog_l = float(delta_l)
+            self.__jog_r = float(delta_r)
 
     def is_jogging(self):
-        return not (self.__jog_l == 0.0 and self.__jog_r == 0.0)
+        with self.__lock:
+            return self.__jog_l != 0.0 or self.__jog_r != 0.0
     
     def ready_for_move(self):
         return not self.is_homing()
     
     def home(self):
-        self.__homing = True
+        with self.__lock:
+            self.stop()
+            self.__target_l = self.__target_r = 0.0
+            self.__l_speed = self.__config.traverse_speed_l
+            self.__r_speed = self.__config.traverse_speed_r
+            self.__homing = self.__current_l != 0.0 or self.__current_r != 0.0
 
     def is_homing(self):
-        return self.__homing
+        with self.__lock:
+            return self.__homing
     
     def stop(self):
-        self.__target_l = self.__current_l
-        self.__target_r = self.__current_r
+        with self.__lock:
+            self.__target_l = self.__current_l
+            self.__target_r = self.__current_r
+            self.__jog_l = self.__jog_r = 0.0
+            self.__l_speed = self.__r_speed = 0.0
+            self.__homing = False
 
     def get_status(self) -> tuple[bool, str]:
         return True, "OK"
     
     def reset(self):
-        self.__current_l = 0.0
-        self.__current_r = 0.0
-        self.__target_l = 0.0
-        self.__target_r = 0.0
-        self.__l_speed = 0.0
-        self.__r_speed = 0.0
-        self.__jog_l = 0.0
-        self.__jog_r = 0.0
-        self.__homing = False
+        self.set_raw_position(0.0, 0.0)
     
+def create_hardware_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:
+    return LJSerialTargetMotion(config, logger, port="COM3")
+
+
+def create_simulated_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:
+    return MockTargetMotion(config)
+
+
 class TargetMotionController:
-    def __init__(self, logger: LogClient = None):
+    def __init__(self, logger: LogClient = None, motion_factory=None):
         self.__config = TargetMotionConfig(max_l_size=300.0)
 
         self.__state = MotionState()
-        self.__motion = LJSerialTargetMotion(self.__config, logger, port="COM3")
-        #self.__motion = MockTargetMotion(self.__config)
+        factory = create_hardware_provider if motion_factory is None else motion_factory
+        self.__motion = factory(self.__config, logger)
         self.__start_l = 0.0
         self.__start_r = 0.0
         self.__offset_l = 0.0
@@ -518,7 +511,7 @@ class TargetMotionControllerState:
 
 
 class TargetController(ExperimentClient):
-    def __init__(self):
+    def __init__(self, motion_factory=None):
         self.__run = True
         self.__control_lock = threading.RLock()
         self.__control_claims = {}
@@ -587,7 +580,7 @@ class TargetController(ExperimentClient):
         self.__config_save_queue = queue.Queue()
         self.__config_save_in_progress = False
 
-        self.__motion_controller = TargetMotionController(self.__logger)
+        self.__motion_controller = TargetMotionController(self.__logger, motion_factory=motion_factory)
 
         self.__config_daemon = daemon.Daemon()
         self.__config_daemon.add(target=self.__config_saver_thread)
@@ -1455,8 +1448,8 @@ class TargetController(ExperimentClient):
         self.__logger.log(msg, level=level, l_type="SW", subsystem="Target Controller", **data)
 
 
-def main(stop_event=None):
-    m_target_controller = TargetController()
+def main(stop_event=None, *, motion_factory=None):
+    m_target_controller = TargetController(motion_factory=motion_factory)
     print("Target Controller started.")
 
     try:

@@ -2998,8 +2998,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         return self._daemon.is_ok() and self._dds_client.ok()
 
 
-def main(stop_event) -> None:
-    subsystem = EuvAcquisitionSubsystem()
+def main(stop_event, *, source_key: SourceKey = DEFAULT_CAPTURE_SOURCE) -> None:
+    subsystem = EuvAcquisitionSubsystem(source_key=source_key)
     try:
         while subsystem.ok() and not stop_event.is_set():
             time.sleep(0.1)

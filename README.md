@@ -3,6 +3,77 @@
 Process-computer control software for the IPI EUV chamber. The package provides
 the chamber subsystems, command-line tools, and the central Tk GUI.
 
+## Local simulation
+
+Hardware and simulation use this same checkout. Normal subsystem entry points
+and the Windows lifecycle service select physical drivers. The simulation
+launcher explicitly selects `Backend.SIMULATION` and supplies simulated
+laser/chopper, target-motion, and sample-stage factories to the same controllers.
+It starts an analytic acquisition service with the source identity
+`simulated/dds-timing-analytic-seed-1`. A failed hardware connection never falls
+back to simulation, and no environment variable implicitly changes the backend.
+
+The lifecycle entry point accepts `backend=Backend.HARDWARE` (the default) or
+`backend=Backend.SIMULATION`. `get_subsystem_targets()` builds the corresponding
+Windows-spawn-compatible entry points without constructing devices. Individual
+device subsystems also accept provider factories for tests and other explicit
+compositions. Keep the simulation launcher as the normal way to run simulations:
+it sets up the separate library and local services as well as selecting devices.
+
+Use the existing Windows DDS and logger services. The launcher checks that the
+logger is reachable, DDS supports resources, and no chamber subsystems are
+already running. The registered chamber lifecycle Windows service should remain
+stopped while the local simulation runs.
+
+```powershell
+# Validate backend wiring, existing services, and free capture ports.
+& C:\euvl\chamber-ctl\scripts\run_simulation.ps1 -Check
+
+# Start the simulated digitizer, all chamber subsystems, and the central GUI.
+& C:\euvl\chamber-ctl\scripts\run_simulation.ps1
+
+# Check ownership and two consecutive synthetic exposures, then shut down.
+& C:\euvl\chamber-ctl\scripts\run_simulation.ps1 -SmokeTest
+```
+
+Close the GUI or press Ctrl+C in the launcher to stop its simulation processes.
+The existing DDS and logger services stay running. `-Headless` omits the GUI.
+`-DataRoot C:\path\to\new-simulation` selects another isolated library; an
+existing nonempty directory is accepted only if it has this workflow's simulation
+marker. Production `EUVL_PATH` and capture-host settings are overridden only in
+the simulation processes.
+
+The default root remains `C:\euvl\simulation-data`, preserving the library used
+by the former `sim` worktree:
+
+- `datasets` contains saved presets, device settings, calibration profiles, run
+  records, and raw waveform artifacts.
+- `exposure-settings.json` supplies the initial exposure settings. The initial
+  three-second exposure uses a calibration labeled **SIMULATION ONLY**, an
+  arbitrary software fixture with no measurement traceability.
+- `spool` holds acquisition artifacts until capture persistence releases them.
+- `logs` holds component output. Structured logs use the existing logger
+  service's configured journal directory.
+- `smoke-result.json` records the ownership checks, both run IDs, waveform counts,
+  and HDF5 artifact names from the last successful smoke test.
+
+The smoke test verifies that competing activities are rejected, an operator can
+coexist with an activity, and releasing that operator leaves the activity intact.
+It then runs two exposures, confirms ownership cleanup before the second start,
+and reads back both runs' raw waveform HDF5 files. The simulated digitizer follows
+the laser controller's DDS timing. The Acquisition GUI's simulator fault controls
+can exercise missing triggers and PLL-lock failures through the usual commands.
+
+The local ports are DDS `11750`, logger `11751`, and capture control/artifacts
+`11760`/`11761`. For machines without registered services, `-IsolatedServices`
+starts its own DDS and logger processes and stops them on exit; all four ports
+must be free. Existing Windows services are never stopped to make room.
+
+The Python entry point is `python -m chamber_ctl.simulation`. The PowerShell
+wrapper selects this checkout's source paths explicitly. The separate physical
+sample-stage service pins Python 3.13; simulation imports its shared client
+definitions from source and runs the mock stage in process.
+
 ## Chopper controller readback
 
 Laser Sync polls the MC2000B controller once per second by default. Its enable
@@ -43,6 +114,11 @@ The central GUI's **Acquisition** tab displays bounded pulse-window previews
 published by the EUV Acquisition Controller. It supports idle-only continuous
 and one-shot diagnostic captures, manual flush and stop, and remote simulator
 fault controls when the connected acquisition source advertises them.
+
+Each preview includes up to 16 of the latest complete waveforms, with fewer
+traces selected when needed to fit the DDS message limit. Selected traces keep
+their full sample resolution. This preview limit does not reduce the raw
+waveforms saved with an exposure.
 
 For calibrated live dose and dose rate, open **Acquisition → Capture Diagnostics**
 and choose the correct stored profile revision from its **Calibration** dropdown.
