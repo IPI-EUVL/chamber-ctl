@@ -42,7 +42,9 @@ class LangmuirController(ExperimentController):
         self._last_publish = float("-inf")
         super().__init__("Langmuir Controller", uuids.UUID_LANGMUIR_CONTROLLER, "langmuir", data_path)
         simulated = self.backend == Backend.SIMULATION
-        self.source = SourceSession(self.get_subsystem)
+        # Instrument checks do not need a source connection or source workers.
+        self.source = None
+        self._source_cleanup_required = False
         self.sweep = LangmuirSweep(data_path,
             SimulatedBiasProvider if simulated else Keithley2450BiasProvider,
             (lambda settings: SimulatedWaveformSource(settings.capture_config())) if simulated else
@@ -148,16 +150,27 @@ class LangmuirController(ExperimentController):
             handle.fail(b"Langmuir instruments still require cleanup; use recovery.")
 
     def _prepare(self, run):
+        if run.get_settings().data["acquisition_mode"] == "single_point":
+            return self.sweep.prepare(run)
+        if self.source is None:
+            self.source = SourceSession(self.get_subsystem)
+        # Retain this obligation if source acquisition or preparation fails;
+        # recovery must not infer it from settings edited after the run.
+        self._source_cleanup_required = True
         # Reserve source before acquisition, matching exposure's ownership
         # order; warm it only after the instruments have passed preparation.
         return LifecycleSequence([lambda: self.source.acquire(run),
                                   lambda: self.sweep.prepare(run), lambda: self.source.prepare(run)])
 
     def _start(self, run):
+        if not self._source_cleanup_required:
+            return self.sweep.start(run)
         return LifecycleSequence([lambda: self.source.start(run), lambda: self.sweep.start(run)])
 
     def _stop(self, run):
         self.sweep.request_stop()
+        if not self._source_cleanup_required:
+            return self.sweep.stop(run)
         return LifecycleSequence([lambda: self.source.before_stop(run), lambda: self.sweep.stop(run)])
 
     @staticmethod
@@ -176,16 +189,21 @@ class LangmuirController(ExperimentController):
         task = _Task("Langmuir procedure cleanup", None)
         def work():
             errors = []
-            # Attempt both even if one instrument or the source has failed.
+            # Attempt every owned participant even if another has failed.
+            factories = [(False, self.sweep.cleanup)]
+            if self._source_cleanup_required:
+                factories.append((True, self.source.cleanup))
             operations = []
-            for factory in (self.sweep.cleanup, self.source.cleanup):
+            for source_cleanup, factory in factories:
                 try:
-                    operations.append(factory(run))
+                    operations.append((source_cleanup, factory(run)))
                 except Exception as exc:
                     errors.append(str(exc))
-            for operation in operations:
+            for source_cleanup, operation in operations:
                 try:
                     self._wait(operation)
+                    if source_cleanup:
+                        self._source_cleanup_required = False
                 except Exception as exc:
                     errors.append(str(exc))
             if errors:
@@ -196,7 +214,7 @@ class LangmuirController(ExperimentController):
 
     def _continue(self, run):
         healthy, reason = self.sweep.continue_run(run)
-        return self.source.continue_run(run) if healthy else (healthy, reason)
+        return self.source.continue_run(run) if healthy and self._source_cleanup_required else (healthy, reason)
 
     def _recover(self, request):
         with self._recovery_lock:
@@ -260,7 +278,12 @@ class LangmuirController(ExperimentController):
         def close():
             errors = []
             self.sweep.close_preview()
-            for factory in (lambda: self._cleanup(None), self.source.close):
+            factories = [lambda: self._cleanup(None)]
+            if self.source is not None:
+                # Close a helper used by an earlier sweep. A released helper
+                # has no source activity and sends no device/source commands.
+                factories.append(self.source.close)
+            for factory in factories:
                 try:
                     self._wait(factory(), timeout=40.0)
                 except Exception as exc:

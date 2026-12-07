@@ -219,6 +219,7 @@ def test_single_point_uses_normal_saved_run_without_changing_sweep_form(gui):
     original = {key: value.get() for key, value in app._values.items()}
     app._start("single_point")
     assert app._notebook.select() == str(app._live)
+    assert "EUV source operation is unchanged" in app._feedback_text
     for _ in range(len(LangmuirSettings().data) + 1):
         app._poll_requests()
     applied = settings_from_fields(dict(interface.writes))

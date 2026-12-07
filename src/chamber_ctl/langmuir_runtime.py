@@ -141,7 +141,9 @@ class LangmuirSweep:
             resource = "SIMULATED::2450" if self.simulated else self.settings.data["smu_resource"]
             self.bias.configure(BiasSettings(resource, self.settings.current_limit_a))
             task.check_active()
-            self._update(state="prepared", output_off_confirmed=True, reason="Instruments ready; waiting for source transmission.")
+            self._update(state="prepared", output_off_confirmed=True,
+                reason="Instruments ready for single-point test." if self.settings.data["acquisition_mode"] == "single_point"
+                else "Instruments ready; waiting for source transmission.")
         return self._submit("Prepare Langmuir sweep", prepare)
 
     def start(self, run):

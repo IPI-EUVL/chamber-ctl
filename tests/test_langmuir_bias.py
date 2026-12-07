@@ -58,7 +58,7 @@ class Keithley:
             "*LANG?": self.language,
             "SOUR:VOLT?": str(self.voltage),
             "SOUR:FUNC?": "VOLT",
-            "SENS:FUNC?": '"CURR"',
+            "SENS:FUNC?": '"CURR:DC"',
             "SENS:CURR:UNIT?": "AMP",
             "SOUR:VOLT:RANG?": str(self.range),
             "SOUR:VOLT:ILIM?": str(self.limit),
@@ -120,6 +120,7 @@ def test_configure_confirms_off_before_setting_bias_and_preserves_terminal_and_o
     assert device.timeout == 3000
     assert device.read_termination == device.write_termination == "\n"
     assert device.commands.index("OUTP OFF") < device.commands.index("SOUR:FUNC VOLT")
+    assert device.commands.index('SENS:FUNC "CURR"') < device.commands.index("SOUR:FUNC VOLT")
     assert "OUTP ON" not in device.commands
     assert not device.output
     assert device.limit == 0.005
@@ -129,6 +130,56 @@ def test_configure_confirms_off_before_setting_bias_and_preserves_terminal_and_o
     assert result["terminals"] == "FRON"
     assert not any(command.startswith(("ROUT:TERM ", "OUTP:VOLT:SMOD ", "*LANG "))
                    for command in device.commands)
+
+
+@pytest.mark.parametrize("reply", ['"CURR:DC"', '"CURRENT:DC"', "CURR:DC", '"curr:dc"', '"CURR"', "CURRENT"])
+def test_documented_dc_current_function_is_accepted_and_recorded(reply):
+    bias, device, _ = provider()
+    device.override["SENS:FUNC?"] = reply
+    bias.configure(settings())
+    assert "SENS:FUNC?" in device.commands and "OUTP ON" not in device.commands
+    bias.set_voltage(50)
+    result = bias.readback()
+    assert result["measurement_function"] == reply
+    assert result["measurement_unit"] == "AMP"
+    assert result["source_function"] == "VOLT"
+    assert result["source_readback_enabled"]
+    assert result["programmed_voltage_v"] == 50
+
+
+@pytest.mark.parametrize("command,reply,expected", [
+    ("SOUR:FUNC?", "CURR", "VOLT"),
+    ("SENS:FUNC?", '"VOLT:DC"', "CURR"),
+    ("SENS:FUNC?", '"CURR:AC"', "CURR"),
+    ("SENS:FUNC?", '"CURR:DC", "VOLT:DC"', "CURR"),
+    ("SENS:FUNC?", '"CURR:DC', "CURR"),
+    ("SENS:CURR:UNIT?", "OHM", "AMP"),
+    ("SENS:CURR:UNIT?", "A", "AMP"),
+    ("SOUR:VOLT:READ:BACK?", "0", "1"),
+])
+def test_configuration_mismatch_is_detailed_and_detected_while_output_is_off(command, reply, expected):
+    bias, device, _ = provider()
+    device.override[command] = reply
+    with pytest.raises(BiasError) as error:
+        bias.configure(settings())
+    reason = str(error.value)
+    assert command in reason and reply in reason and f"expected {expected}" in reason
+    assert not device.output and "OUTP ON" not in device.commands
+    bias.output_off()
+
+
+def test_changed_measurement_configuration_reports_the_actual_reply():
+    bias, device, _ = provider()
+    bias.configure(settings())
+    bias.set_voltage(50)
+    device.override["SENS:FUNC?"] = '"VOLT:DC"'
+    with pytest.raises(BiasError) as error:
+        bias.readback()
+    assert 'SENS:FUNC? expected CURR or CURR:DC; received' in str(error.value)
+    assert '"VOLT:DC"' in str(error.value)
+    assert 'READ? "defbuffer1", SOUR, READ' not in device.commands
+    bias.output_off()
+    assert not device.output
 
 
 def test_bias_and_measurements_preserve_sign_and_return_instrument_metadata():

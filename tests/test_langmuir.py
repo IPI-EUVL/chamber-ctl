@@ -110,6 +110,15 @@ def test_existing_settings_decode_as_sweep_without_single_point_fields():
     assert restored.captures_per_point == value.captures_per_point
 
 
+@pytest.mark.parametrize("frequency", ["unused", "0", "nan"])
+def test_instrument_only_test_does_not_validate_unused_chopper_setting(frequency):
+    value = settings(acquisition_mode="single_point", chopper_frequency_hz=frequency)
+    value.validate(simulated=True)
+    value.set_attr("acquisition_mode", "sweep")
+    with pytest.raises(ValueError):
+        value.validate(simulated=True)
+
+
 @pytest.mark.parametrize("changes", [dict(bias_step_v=0), dict(bias_step_v=-1),
     dict(bias_start_v=-201), dict(current_channel=1, voltage_channel=1),
     dict(sense_resistance_ohm=0), dict(current_sign=0), dict(captures_per_bias=0),

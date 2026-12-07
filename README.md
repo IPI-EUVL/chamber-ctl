@@ -877,7 +877,7 @@ that panel's previous session before requesting another **Source ON**.
 ## Time-resolved Langmuir measurements
 
 The **Langmuir** tab starts an ordinary ECS experiment of type `langmuir`.
-Its controller claims its procedure, the source session, and (for hardware)
+For a full sweep, its controller claims its procedure, the source session, and (for hardware)
 the acquisition controller. It prepares the instruments with bias OFF, warms
 the source, permits EUV transmission, then steps the bias and records every
 triggered waveform. Photodiode pulse health is not required for this capture.
@@ -891,11 +891,19 @@ cleanup remains visible and blocks a new run until **Recover cleanup** succeeds.
 This does not resume or repeat an interrupted bias point.
 
 Use **Single point test** to acquire at the entered **Test bias (V)** for the
-selected number of waveforms. It uses the same settling time, instrument
-settings, ownership, source sequence, saving, and shutdown as a sweep, and
-creates its own `langmuir` experiment record. The sweep start/stop/step and
-waveforms-per-bias fields remain unchanged. **Apply settings / start sweep**
-returns to the configured full sweep.
+selected number of waveforms. This is an instrument check: it claims the LP
+and acquisition controls, configures the Keithley, waits for settling, and
+captures at that voltage. It neither claims nor starts, monitors, blocks, or
+stops the EUV source, including on cancellation, failure, and recovery. It works
+with the source controller offline and leaves a separately operated source
+unchanged. The configured acquisition trigger still needs an input signal;
+the test does not produce laser triggers by starting the source.
+
+The test turns bias output OFF when it ends, saves its waveforms in a distinct
+`langmuir` experiment record, and updates the completed-point preview. The sweep
+start/stop/step and waveforms-per-bias fields remain unchanged.
+**Apply settings / start sweep** returns to the configured full sweep and its
+normal source startup/shutdown sequence.
 
 The **Live waveforms** tab reuses the virtual phosphor display. It replaces
 the display only after a complete bias point has been saved and acknowledged;
@@ -918,6 +926,10 @@ readback is saved with the data. An entered value explicitly changes it, in
 amperes. The driver preserves terminal selection and output-off mode, verifies
 native 2450 SCPI mode, and does not reconnect and replay a voltage after an
 uncertain command. Confirm the Keithley is using its native SCPI command set.
+Preparation verifies source/measurement functions, current units, and measured
+source readback while output is OFF, before a sweep warms the EUV source. The
+native `"CURR:DC"` measurement-function reply is accepted. A configuration
+mismatch reports the query, expected value, and actual instrument reply.
 
 Current and optional probe-voltage channels are independently selectable.
 Defaults use current CH2, voltage CH1, and a positive CH4 trigger. Set voltage

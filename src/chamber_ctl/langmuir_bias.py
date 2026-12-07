@@ -96,6 +96,27 @@ class Keithley2450BiasProvider:
             raise BiasError(f"Invalid Keithley boolean reply to {command!r}: {result!r}")
         return bool(result)
 
+    def _confirm_configuration(self, operation: str) -> dict:
+        result = {}
+        for command, key, accepted, expected in (
+            ("SOUR:FUNC?", "source_function", ("VOLT", "VOLTAGE"), "VOLT"),
+            # Native 2450 SCPI returns the measure function as a quoted string;
+            # CURRent[:DC] is documented in 2450-901-01E, section 12-68.
+            ("SENS:FUNC?", "measurement_function", ("CURR", "CURRENT", "CURR:DC", "CURRENT:DC"), "CURR or CURR:DC"),
+            ("SENS:CURR:UNIT?", "measurement_unit", ("AMP",), "AMP"),
+        ):
+            reply = self._query(command)
+            token = reply.upper()
+            if len(token) >= 2 and token[0] == token[-1] == '"':
+                token = token[1:-1].strip()
+            if token not in accepted:
+                raise BiasError(f"Keithley {operation}: {command} expected {expected}; received {reply!r}.")
+            result[key] = reply
+        result["source_readback_enabled"] = self._boolean("SOUR:VOLT:READ:BACK?")
+        if not result["source_readback_enabled"]:
+            raise BiasError(f"Keithley {operation}: SOUR:VOLT:READ:BACK? expected 1 (enabled); received 0.")
+        return result
+
     def _check_error(self, operation: str):
         reply = self._query("SYST:ERR?")
         try:
@@ -145,11 +166,14 @@ class Keithley2450BiasProvider:
                                        if settings.current_limit_a is None else settings.current_limit_a)
                 if not 1e-9 <= self._current_limit <= 1.05:
                     raise BiasError("Keithley existing current limit is outside the supported range.")
+                # Select measurement first: it can also change the source
+                # function (2450-901-01E, section 4-20).
+                self._write('SENS:FUNC "CURR"')
                 self._write("SOUR:FUNC VOLT")
                 self._voltage_configured = True
                 for command in (
                     "SOUR:VOLT 0", f"SOUR:VOLT:RANG {settings.voltage_range_v:g}",
-                    'SENS:FUNC "CURR"', "SENS:CURR:UNIT AMP", "SENS:CURR:RANG:AUTO ON",
+                    "SENS:CURR:UNIT AMP", "SENS:CURR:RANG:AUTO ON",
                     "SENS:CURR:NPLC 1", "SENS:CURR:AVER OFF", "SENS:COUN 1",
                     "SOUR:VOLT:READ:BACK ON", "FORM:DATA ASC",
                 ):
@@ -157,8 +181,7 @@ class Keithley2450BiasProvider:
                 if settings.current_limit_a is not None:
                     self._write(f"SOUR:VOLT:ILIM {settings.current_limit_a:.12g}")
                 self._check_error("configuration")
-                if self._query("SOUR:FUNC?").upper() not in ("VOLT", "VOLTAGE"):
-                    raise BiasError("Keithley voltage source function was not confirmed.")
+                self._confirm_configuration("configuration was not confirmed")
                 for command, expected, label in (
                     ("SOUR:VOLT?", 0.0, "zero voltage"),
                     ("SOUR:VOLT:RANG?", settings.voltage_range_v, "voltage range"),
@@ -167,8 +190,6 @@ class Keithley2450BiasProvider:
                     actual = self._number(command)
                     if not math.isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-12):
                         raise BiasError(f"Keithley {label} mismatch: requested {expected:g}, read {actual:g}.")
-                if not self._boolean("SOUR:VOLT:READ:BACK?"):
-                    raise BiasError("Keithley measured source readback was not enabled.")
                 self._settings = settings
                 self._armed = True
                 self._enabled = False
@@ -212,12 +233,9 @@ class Keithley2450BiasProvider:
                 output_on = self._boolean("OUTP?")
                 if self._enabled and not output_on:
                     raise BiasError("Keithley output was turned OFF during the sweep.")
-                if (self._query("SOUR:FUNC?").upper() not in ("VOLT", "VOLTAGE")
-                        or self._query("SENS:FUNC?").strip('"').upper() not in ("CURR", "CURRENT")
-                        or self._query("SENS:CURR:UNIT?").upper() != "AMP"
-                        or not self._boolean("SOUR:VOLT:READ:BACK?")):
-                    raise BiasError("Keithley source or measurement configuration changed during the sweep.")
+                configuration = self._confirm_configuration("configuration changed during readback")
                 result = {
+                    **configuration,
                     "identity": self._identity,
                     "visa_resource": self._settings.visa_resource,
                     "output_on": output_on,

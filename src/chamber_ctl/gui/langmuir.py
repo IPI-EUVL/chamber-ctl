@@ -466,9 +466,11 @@ class LangmuirControllerGUI:
             self._apply_queue = deque((key, str(value)) for key, value in settings.data.items())
             self._start_after_apply = True
             self._notebook.select(self._live)
-            self._show_message(("Applying single point settings. All waveforms are saved. " if mode == "single_point"
-                                else "Applying sweep settings. ") +
-                               "This run starts the EUV source; completion or cancellation turns source and bias output OFF.")
+            self._show_message(
+                "Applying single-point instrument test settings. EUV source operation is unchanged. "
+                "Bias output turns OFF when the test ends; captured waveforms are saved."
+                if mode == "single_point" else
+                "Applying sweep settings. This run starts the EUV source; completion or cancellation turns source and bias output OFF.")
         except Exception as exc:
             self._show_error(f"Cannot start: {exc}")
 

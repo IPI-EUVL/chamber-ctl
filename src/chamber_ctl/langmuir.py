@@ -137,9 +137,10 @@ class LangmuirSettings(RunSettings):
             raise ValueError("Current sign must be +1 or -1.")
         if not math.isfinite(self.data["settle_seconds"]) or self.data["settle_seconds"] < 0:
             raise ValueError("Bias settling time must be finite and nonnegative.")
-        frequency = self.get_chopper_frequency_hz()
-        if frequency is not None and (not math.isfinite(frequency) or frequency <= 0):
-            raise ValueError("Chopper frequency must be positive, or blank to use the source setting.")
+        if self.data["acquisition_mode"] == "sweep":
+            frequency = self.get_chopper_frequency_hz()
+            if frequency is not None and (not math.isfinite(frequency) or frequency <= 0):
+                raise ValueError("Chopper frequency must be positive, or blank to use the source setting.")
         if deployment == "remote":
             for key in ("acquisition_control_port", "acquisition_artifact_port"):
                 if not 1 <= self.data[key] <= 65535:

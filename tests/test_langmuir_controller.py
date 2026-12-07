@@ -19,6 +19,7 @@ from chamber_ctl.backends import Backend
 from chamber_ctl.data.langmuir import iter_langmuir_waveforms
 from chamber_ctl.data.langmuir_preview import LangmuirPreview
 from chamber_ctl.langmuir import LangmuirSettings
+from chamber_ctl.langmuir_bias import SimulatedBiasProvider
 from chamber_ctl.subsystems import langmuir_controller as controller_module, uuids
 from chamber_ctl.subsystems.source_session import _Task
 
@@ -168,7 +169,7 @@ def wait_run_finished(stack):
                and stack.controller._ExperimentController__resource_session is None)
     assert stack.controller.sweep.snapshot()["output_off_confirmed"]
     assert not stack.controller.sweep.snapshot()["recovery_required"]
-    assert not stack.controller.source.active
+    assert stack.controller.source is None or not stack.controller.source.active
 
 
 def test_complete_simulated_sweep_persists_all_waveforms_and_can_run_again(stack):
@@ -210,6 +211,7 @@ def test_single_point_saves_all_batches_publishes_completed_point_and_preserves_
     wait_run_finished(stack)
     state = stack.controller.sweep.snapshot()
     assert state["captured"] == state["requested"] == 503
+    assert stack.controller.source is None
     wait_until(lambda: any(item.metadata["run_id"] == state["run_id"] for item in previews))
     displayed = [item for item in previews if item.metadata["run_id"] == state["run_id"]]
     assert len(displayed) == 1
@@ -238,11 +240,19 @@ def test_single_point_saves_all_batches_publishes_completed_point_and_preserves_
         assert [batch.metadata["bias_v"] for batch in batches] == [-1., 0., 1.]
     finally:
         reader.close()
-    assert stack.controller.source.calls.count("prepare") == 2
-    assert stack.controller.source.calls.count("cleanup") >= 2
+    assert stack.controller.source.calls.count("prepare") == 1
+    assert stack.controller.source.calls.count("cleanup") == 1
+    source_calls = list(stack.controller.source.calls)
+    completed(stack.interface.set_kw("acquisition_mode", "single_point"))
+    completed(stack.interface.start_experiment())
+    wait_run_finished(stack)
+    assert stack.controller.sweep.snapshot()["captured"] == 503
+    assert stack.controller.source.calls == source_calls
 
 
-def test_cancel_during_bias_settling_turns_output_off_and_allows_next_run(stack):
+@pytest.mark.parametrize("mode", ["sweep", "single_point"])
+def test_cancel_during_bias_settling_turns_output_off_and_allows_next_run(stack, mode):
+    completed(stack.interface.set_kw("acquisition_mode", mode))
     completed(stack.interface.set_kw("settle_seconds", "5"))
     completed(stack.interface.start_experiment())
     wait_until(lambda: stack.controller.sweep.snapshot()["state"] == "settling")
@@ -252,6 +262,32 @@ def test_cancel_during_bias_settling_turns_output_off_and_allows_next_run(stack)
     wait_run_finished(stack)
     assert stack.controller.sweep.snapshot()["captured"] == 0
     assert stack.controller.sweep.snapshot()["state"] == "cancelled"
+    if mode == "single_point":
+        assert stack.controller.source is None
+
+
+def test_single_point_bias_failure_does_not_connect_to_source(stack):
+    class FaultyBias(SimulatedBiasProvider):
+        def readback(self):
+            raise RuntimeError("Test Keithley configuration mismatch")
+    stack.controller.sweep.bias_factory = FaultyBias
+    completed(stack.interface.set_kw("acquisition_mode", "single_point"))
+    completed(stack.interface.start_experiment())
+    wait_run_finished(stack)
+    assert stack.controller.sweep.snapshot()["state"] == "failed"
+    assert "configuration mismatch" in stack.controller.sweep.snapshot()["reason"]
+    assert stack.controller.source is None
+
+
+def test_single_point_close_has_no_source_helper_to_shutdown(stack):
+    completed(stack.interface.set_kw("acquisition_mode", "single_point"))
+    completed(stack.interface.set_kw("test_captures", "3"))
+    completed(stack.interface.start_experiment())
+    wait_run_finished(stack)
+    operation = stack.controller._close()
+    completed(operation)
+    assert operation.get_event_state() == EVENT_OK
+    assert stack.controller.source is None
 
 
 def test_idle_progress_is_republished_and_active_run_rejects_recovery(stack):
@@ -280,7 +316,32 @@ def test_close_hook_attempts_source_close_even_when_cleanup_fails():
     assert source.closed
 
 
-def test_failed_release_requires_explicit_recovery_then_second_run_succeeds(stack):
+def test_source_cleanup_obligation_survives_failure_until_explicit_recovery():
+    controller = object.__new__(controller_module.LangmuirController)
+    calls = []
+    controller._source_cleanup_required = True
+    def cleanup_source(run):
+        calls.append(run)
+        return finished("Source cleanup", RuntimeError("Source OFF unconfirmed") if len(calls) == 1 else None)
+    controller.source = SimpleNamespace(cleanup=cleanup_source)
+    controller.sweep = SimpleNamespace(request_stop=lambda: None,
+        cleanup=lambda _run: finished("Bias cleanup"), _update=lambda **_kwargs: None)
+    operation = controller._cleanup("original sweep")
+    completed(operation)
+    assert operation.get_event_state() == EVENT_REJ
+    assert controller._source_cleanup_required
+    operation = controller._cleanup(None)
+    completed(operation)
+    assert operation.get_event_state() == EVENT_OK
+    assert not controller._source_cleanup_required
+    # Further instrument recovery does not revisit the released source.
+    completed(controller._cleanup(None))
+    assert calls == ["original sweep", None]
+
+
+@pytest.mark.parametrize("mode", ["sweep", "single_point"])
+def test_failed_release_requires_explicit_recovery_then_second_run_succeeds(stack, mode):
+    completed(stack.interface.set_kw("acquisition_mode", mode))
     stack.controller._control.on_release(lambda _claim, _reason, request: request.fail(b"Test cleanup unconfirmed"))
     completed(stack.interface.start_experiment())
     wait_until(lambda: any(claim.get_state() == b"cleanup_failed" for claim in completed(stack.resource.get_status()).get_claims()))
@@ -299,3 +360,5 @@ def test_failed_release_requires_explicit_recovery_then_second_run_succeeds(stac
     completed(second)
     assert second.get_state(uuids.UUID_LANGMUIR_CONTROLLER) == EVENT_OK
     wait_run_finished(stack)
+    if mode == "single_point":
+        assert stack.controller.source is None
