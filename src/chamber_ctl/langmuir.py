@@ -14,6 +14,7 @@ class LangmuirSettings(RunSettings):
         self.data = dict(
             name="Langmuir sweep", description="", operator="",
             acquisition_mode="sweep", test_bias_v=0.0, test_captures=50,
+            waveform_mode="individual",
             bias_start_v=-150.0, bias_stop_v=60.0, bias_step_v=1.0,
             captures_per_bias=500, settle_seconds=2.0,
             smu_resource="", current_limit_a="",
@@ -95,6 +96,10 @@ class LangmuirSettings(RunSettings):
     def captures_per_point(self):
         return self.data["test_captures"] if self.data["acquisition_mode"] == "single_point" else self.data["captures_per_bias"]
 
+    @property
+    def waveforms_per_point(self):
+        return 1 if self.data["waveform_mode"] == "average" else self.captures_per_point
+
     def capture_config(self):
         channels = [self.data["current_channel"]]
         if self.data["voltage_channel"]:
@@ -106,6 +111,8 @@ class LangmuirSettings(RunSettings):
             trigger_channel="external" if trigger == "external" else int(trigger),
             trigger_level_volts=self.data["trigger_level_volts"],
             trigger_slope=self.data["trigger_slope"], timeout_seconds=self.data["capture_timeout_seconds"],
+            waveform_mode=self.data["waveform_mode"],
+            averaging_count=self.captures_per_point if self.data["waveform_mode"] == "average" else 1,
         )
 
     def validate(self, *, simulated=False):
@@ -113,6 +120,8 @@ class LangmuirSettings(RunSettings):
         config = self.capture_config()
         if self.data["source_kind"] not in ("mxo", "siglent", "red_pitaya", "simulated"):
             raise ValueError("Select MXO, Siglent, Red Pitaya, or simulated acquisition.")
+        if self.data["waveform_mode"] == "average" and self.data["source_kind"] not in ("mxo", "simulated"):
+            raise ValueError("Scope averaging is available with MXO or simulated acquisition.")
         deployment = self.data["acquisition_deployment"]
         if deployment not in ("local", "remote"):
             raise ValueError("Select local acquisition or a remote acquisition service.")
@@ -127,8 +136,8 @@ class LangmuirSettings(RunSettings):
             raise ValueError("Current limit must be positive and at most 1 A, or blank to keep the instrument setting.")
         if not 1 <= self.captures_per_point <= 100000:
             raise ValueError("Captures per point must be between 1 and 100000.")
-        if config.sample_count * len(config.channels) * min(500, self.captures_per_point) > 100000000:
-            raise ValueError("Capture window is too large for a 500-shot transfer; reduce the window or sample rate.")
+        if config.sample_count * len(config.channels) * min(500, self.waveforms_per_point) > 100000000:
+            raise ValueError("Capture window is too large for one waveform transfer; reduce the window or sample rate.")
         for key in ("sense_resistance_ohm", "current_probe_ratio", "voltage_probe_ratio",
                     "current_waveform_scale", "voltage_waveform_scale"):
             if not math.isfinite(self.data[key]) or self.data[key] <= 0:

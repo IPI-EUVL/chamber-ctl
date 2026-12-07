@@ -891,7 +891,7 @@ cleanup remains visible and blocks a new run until **Recover cleanup** succeeds.
 This does not resume or repeat an interrupted bias point.
 
 Use **Single point test** to acquire at the entered **Test bias (V)** for the
-selected number of waveforms. This is an instrument check: it claims the LP
+selected number of acquisitions. This is an instrument check: it claims the LP
 and acquisition controls, configures the Keithley, waits for settling, and
 captures at that voltage. It neither claims nor starts, monitors, blocks, or
 stops the EUV source, including on cancellation, failure, and recovery. It works
@@ -904,6 +904,16 @@ The test turns bias output OFF when it ends, saves its waveforms in a distinct
 start/stop/step and waveforms-per-bias fields remain unchanged.
 **Apply settings / start sweep** returns to the configured full sweep and its
 normal source startup/shutdown sequence.
+
+**Saved waveforms** selects **Individual waveforms** (the default, including old
+presets) or **Scope average**. In either mode, the acquisition count specifies
+triggered acquisitions per bias point; the test count applies to single-point
+tests. Individual mode saves every trace. Scope average is available for MXO and
+simulation and saves one averaged trace per selected channel, after the requested
+number of acquisitions. MXO starts a fresh average for each point, with fast
+segmentation disabled, and verifies the scope's actual averaging count before
+declaring completion. The live display labels the confirmed contribution count.
+Siglent and Red Pitaya continue to support individual traces only.
 
 The **Live waveforms** tab reuses the virtual phosphor display. It replaces
 the display only after a complete bias point has been saved and acknowledged;
@@ -966,7 +976,7 @@ Python environment used by the process computer:
 python -m pip install -e C:\euvl\ecs -e 'C:\euvl\pitaya[storage,visa]' -e C:\euvl\chamber-ctl
 ```
 
-This change requires ipi-ecs 0.1.9 and ipi-euv-acquisition 0.1.10; the chamber
+This change requires ipi-ecs 0.1.9 and ipi-euv-acquisition 0.1.11; the chamber
 package is 0.1.5. VISA also needs a working backend for the actual instrument
 connection, such as the installed NI-VISA runtime.
 
@@ -1021,7 +1031,7 @@ Restart the acquisition subsystem after updating it so the new protected
 waveform command is registered. Existing Windows DDS/logger services are reused.
 
 Siglent is selectable locally or through an existing finite-waveform capable
-service; Red Pitaya uses its remote service. MXO and Siglent use segmented/sequence acquisitions and transfer each
+service; Red Pitaya uses its remote service. Individual mode on MXO and Siglent uses segmented/sequence acquisitions and transfers each
 individual channel waveform. Red Pitaya reads both selected ADC channels from
 each trigger; it supports channels 1/2 and an external or ADC trigger, with
 hardware-supported decimation and buffer sizes. For example, 125 MS/s and a
@@ -1042,22 +1052,33 @@ bypasses that transport ownership boundary.
 Each run is an ordinary library record under `EUVL_PATH/datasets`, tagged
 `experiment=langmuir`. It contains `run.json`, the ECS lifecycle timeline,
 `langmuir_captures.jsonl`, `langmuir_result.json`, and uncompressed HDF5 resources
-of type `langmuir_waveforms`. Captures over 500 shots are transferred in batches
-while the bias remains fixed. No averaging, waveform decimation, or lossy
-compression is applied. Each file contains the full time axis, per-shot
+of type `langmuir_waveforms`. Individual captures over 500 shots are transferred
+in batches while the bias remains fixed. Scope-average mode transfers one record
+per selected channel at each bias. Neither mode applies waveform decimation or
+lossy compression. Each file contains the full time axis, per-record
 timestamps (with the adapter's timestamp basis documented in metadata), every
 selected channel, bias index/value/readback, current limit, probe configuration,
 and acquisition source/configuration. Partial completed shots are retained on
-timeout or cancellation. The remote spool is acknowledged only after durable
+timeout or cancellation. A partial average is saved with its actual contribution
+count and does not complete the point. The remote spool is acknowledged only after durable
 local waveform and index writes.
 
 These files use the acquisition package's multichannel finite-waveform schema,
 not the older photodiode snapshot schema. Each `/channels/<channel>` dataset
-is a `[shots, samples]` voltage array. `/time_seconds` is the common sample time
-axis and `/captured_at_unix_ns` contains the shot timestamps. File attributes
+is a `[records, samples]` voltage array. `/time_seconds` is the common sample time
+axis and `/captured_at_unix_ns` contains the record timestamps. File attributes
 hold source identity, acquisition configuration, and Langmuir metadata. Use
 `iter_langmuir_waveforms` below or `euv_acquisition.waveform_store.read_waveforms`
 for a single file.
+
+Waveform metadata and `langmuir_captures.jsonl` record `waveform_mode`,
+`averaging_count_requested`, and `averaging_counts_confirmed` (one actual count
+per stored record). Individual records contribute one acquisition each. An
+averaged record contains only the scope's average; its constituent traces are
+not retained. Counts in progress, capture manifests, indices, and results count
+stored records, not contributions to an average. Older files without these
+fields are individual waveforms. Recovery validates averaging metadata against
+the original run settings before acknowledging the retained artifact.
 
 Existing generic experiment export includes these resources. A Python reader:
 

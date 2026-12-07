@@ -164,6 +164,53 @@ def test_default_sweep_estimate_counts_every_shot_and_both_channels():
     assert "8.44–16.88 GB" in text
 
 
+def test_average_storage_counts_saved_records_and_explains_acquisitions():
+    settings = settings_from_fields({"waveform_mode": "Scope average"})
+    assert settings.data["waveform_mode"] == "average"
+    text = waveform_storage_text(settings)
+    assert "211 averaged waveforms per channel" in text
+    assert "0.02–0.03 GB" in text
+    assert "from 500 acquisitions" in text
+    assert "Individual acquisitions are not saved" in text
+    settings.data.update(acquisition_mode="single_point", test_captures=50)
+    text = waveform_storage_text(settings)
+    assert "1 averaged waveform per channel" in text
+    assert "from 50 acquisitions" in text
+    assert settings_from_fields({"waveform_mode": "Individual waveforms"}).data["waveform_mode"] == "individual"
+
+
+def test_average_progress_separates_stored_waveforms_from_confirmed_acquisitions():
+    snapshot = dict(state="capturing", waveform_mode="average", requested=1, captured=0,
+                    averaging_count_requested=50, averaging_count_confirmed=None)
+    text = langmuir_status_text(snapshot)
+    assert "Averaged waveforms 0 / 1" in text
+    assert "50 acquisitions requested; count awaiting confirmation" in text
+    snapshot.update(captured=1, averaging_count_confirmed=48)
+    text = langmuir_status_text(snapshot)
+    assert "Last average: 48 acquisitions confirmed (50 requested)" in text
+    assert "50 acquisitions confirmed" not in text
+
+
+def test_average_selection_and_preset_load_use_friendly_labels(gui):
+    app, _, _, _ = gui
+    field = app._field_entries["waveform_mode"]
+    assert tuple(field["values"]) == ("Individual waveforms", "Scope average")
+    assert app._values["waveform_mode"].get() == "Individual waveforms"
+    app._values["waveform_mode"].set("Scope average")
+    assert app._settings().data["waveform_mode"] == "average"
+    assert "211 averaged waveforms" in app._estimate_label["text"]
+    settings = LangmuirSettings()
+    settings.data["waveform_mode"] = "average"
+    app._preset_result.put(("Load", settings, None))
+    app._poll_presets()
+    assert app._values["waveform_mode"].get() == "Scope average"
+    legacy = dict(settings.data)
+    del legacy["waveform_mode"]
+    app._preset_result.put(("Load", LangmuirSettings.decode(json.dumps(legacy)), None))
+    app._poll_presets()
+    assert app._values["waveform_mode"].get() == "Individual waveforms"
+
+
 def test_simulation_status_selects_simulated_backend_without_touching_hardware(gui):
     app, _, interface, _ = gui
     assert app._values["source_kind"].get() == "simulated"
@@ -199,8 +246,10 @@ def test_local_discovery_identifies_the_subsystem_host_and_carries_source_identi
     assert status.discoveries[0][1]["acquisition_deployment"] == "local"
 
 
-def test_start_waits_for_every_setting_acknowledgement(gui):
+@pytest.mark.parametrize("mode,label", [("individual", "Individual waveforms"), ("average", "Scope average")])
+def test_start_waits_for_every_setting_acknowledgement(gui, mode, label):
     app, _, interface, _ = gui
+    app._values["waveform_mode"].set(label)
     app._start()
     for _ in range(len(LangmuirSettings().data)):
         assert interface.starts == 0
@@ -210,6 +259,7 @@ def test_start_waits_for_every_setting_acknowledgement(gui):
     assert interface.starts == 1
     assert dict(interface.writes)["current_limit_a"] == ""
     assert dict(interface.writes)["source_kind"] == "simulated"
+    assert dict(interface.writes)["waveform_mode"] == mode
 
 
 def test_single_point_uses_normal_saved_run_without_changing_sweep_form(gui):

@@ -12,7 +12,8 @@ from chamber_ctl.interfaces.scope_interface import PhosphorScopeTk
 
 def preview_signals(preview):
     """Use the captured configuration, never the currently edited GUI settings."""
-    signals = {f"CH{channel} raw (V)": (values, "Voltage (V)")
+    kind = "average" if preview.metadata.get("waveform_mode", "individual") == "average" else "raw"
+    signals = {f"CH{channel} {kind} (V)": (values, "Voltage (V)")
                for channel, values in sorted(preview.channels.items())}
     config = preview.metadata["probe_configuration"]
     current = preview.channels.get(config["current_channel"])
@@ -115,6 +116,13 @@ class LangmuirPhosphor(ttk.Frame):
             times = self._displayed.time_seconds
             self.scope.set_time_limits((times[0], times[-1] if len(times) > 1 else times[0] + 1e-9))
             self.scope.ax.set_ylabel(ylabel, color="white")
+            meta = self._displayed.metadata
+            title = "Langmuir — last completed bias point"
+            if meta.get("waveform_mode", "individual") == "average":
+                count = meta.get("averaging_count_confirmed")
+                title += (f" — average of {count} acquisitions (confirmed)" if count
+                          else " — average (count unconfirmed)")
+            self.scope.ax.set_title(title, color="white")
             self.scope.clear()
             pulses = np.empty((*values.shape, 2))
             pulses[:, :, 0] = times
@@ -142,9 +150,21 @@ class LangmuirPhosphor(ttk.Frame):
             f"Point {meta['bias_index'] + 1}  |  Run {meta['run_id']}"))
         age = max(0, time.monotonic() - self._displayed_received)
         prefix = "Updates paused. " if self._paused else ""
-        detail = (f"{prefix}Preview: {meta['included_count']} of {meta['total_count']} waveforms, "
-            f"sample stride {meta['sample_stride']}. Last preview received {age:.1f} s ago. "
-            "All full waveforms are saved; the display holds this point until the next completes.")
+        average = meta.get("waveform_mode", "individual") == "average"
+        label = "averaged waveforms" if average else "waveforms"
+        detail = (f"{prefix}Preview: {meta['included_count']} of {meta['total_count']} {label}, "
+            f"sample stride {meta['sample_stride']}. Last preview received {age:.1f} s ago. ")
+        if average:
+            confirmed = meta.get("averaging_count_confirmed")
+            requested = meta.get("averaging_count_requested")
+            detail += (f"Average of {confirmed} acquisitions confirmed" if confirmed
+                       else "Averaging count unconfirmed")
+            if requested:
+                detail += f" ({requested} requested)"
+            detail += ". Full averaged waveforms are saved; individual acquisitions are not saved. "
+        else:
+            detail += "All full waveforms are saved. "
+        detail += "The display holds this point until the next completes."
         self._detail_label.configure(text=f"{self._error}\n{detail}" if self._error else detail,
                                      foreground="#a32929" if self._error else "")
 

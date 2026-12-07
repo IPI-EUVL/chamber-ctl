@@ -9,6 +9,7 @@ import threading
 
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 from euv_acquisition.waveform_store import write_waveforms, read_waveforms
+from euv_acquisition.waveforms import validate_averaging_metadata
 
 from chamber_ctl.langmuir import LangmuirSettings
 
@@ -74,11 +75,15 @@ class LangmuirRecorder:
         return self._call(self._append, batch, **metadata)
 
     def _append(self, batch, *, bias_index, bias_v, shot_start, requested_count, bias_readback):
+        config = self.settings.capture_config()
+        counts = validate_averaging_metadata(batch, config)
         capture_id = uuid.UUID(batch.metadata.get("capture_id", str(uuid.uuid5(
             uuid.UUID(self.run_id), f"bias:{bias_index}:shot:{shot_start}"))))
         metadata = dict(batch.metadata, run_id=self.run_id, bias_index=bias_index,
             bias_v=bias_v, shot_start=shot_start, requested_count=requested_count,
             captured_count=batch.count, bias_readback=bias_readback,
+            waveform_mode=config.waveform_mode, averaging_count_requested=config.averaging_count,
+            averaging_counts_confirmed=counts,
             probe_configuration={key: self.settings.data[key] for key in (
                 "current_channel", "voltage_channel", "sense_resistance_ohm", "current_sign",
                 "current_probe_ratio", "voltage_probe_ratio", "current_waveform_scale", "voltage_waveform_scale")})
@@ -92,11 +97,12 @@ class LangmuirRecorder:
         write_waveforms(path, complete, capture_id=capture_id,
             source_kind=batch.metadata.get("source_kind", self.settings.data["source_kind"]),
             source_id=batch.metadata.get("source_id", self.settings.data["source_id"]),
-            config=self.settings.capture_config())
+            config=config)
         self.entry.register_existing_resource(filename, WAVEFORM_RESOURCE)
         index = dict(filename=filename, capture_id=str(capture_id), bias_index=bias_index,
                      bias_v=bias_v, shot_start=shot_start, count=batch.count,
-                     requested_count=requested_count)
+                     requested_count=requested_count, waveform_mode=config.waveform_mode,
+                     averaging_count_requested=config.averaging_count, averaging_counts_confirmed=counts)
         if str(capture_id) not in self.indexed:
             with self.entry.resource("langmuir_captures.jsonl", INDEX_RESOURCE, "a") as output:
                 output.write(json.dumps(index, allow_nan=False) + "\n")
@@ -113,7 +119,9 @@ class LangmuirRecorder:
     def _finish(self, status, reason, captured):
         with self.entry.resource("langmuir_result.json", "langmuir_result", "w") as output:
             json.dump(dict(schema_version=1, run_id=self.run_id, status=status,
-                           reason=reason, captured=captured), output, allow_nan=False)
+                           reason=reason, captured=captured, count_unit="waveform_records",
+                           waveform_mode=self.settings.data["waveform_mode"],
+                           averaging_count_requested=self.settings.capture_config().averaging_count), output, allow_nan=False)
 
     def close(self):
         if not self._closed:
@@ -129,7 +137,10 @@ class LangmuirRecorder:
     def _record_intent(self, capture_id, **metadata):
         import os
         with self.entry.resource("langmuir_capture_intents.jsonl", "langmuir_capture_intents", "a") as output:
-            output.write(json.dumps(dict(capture_id=str(capture_id), run_id=self.run_id, **metadata), allow_nan=False) + "\n")
+            output.write(json.dumps(dict(capture_id=str(capture_id), run_id=self.run_id,
+                waveform_mode=self.settings.data["waveform_mode"],
+                averaging_count_requested=self.settings.capture_config().averaging_count,
+                **metadata), allow_nan=False) + "\n")
             output.flush()
             os.fsync(output.fileno())
 

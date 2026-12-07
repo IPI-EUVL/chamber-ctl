@@ -29,7 +29,8 @@ FIELD_GROUPS = (
     )),
     ("Bias sweep", (
         ("bias_start_v", "Start (V)"), ("bias_stop_v", "Stop, inclusive (V)"),
-        ("bias_step_v", "Step (V)"), ("captures_per_bias", "Waveforms per bias"),
+        ("bias_step_v", "Step (V)"), ("captures_per_bias", "Acquisitions per bias"),
+        ("waveform_mode", "Saved waveforms"),
         ("settle_seconds", "Settling time (s)"), ("smu_resource", "Keithley VISA resource"),
         ("current_limit_a", "Current limit (A; blank keeps existing)"),
     )),
@@ -56,13 +57,20 @@ FIELD_GROUPS = (
         ("chopper_frequency_hz", "Chopper frequency (Hz; blank keeps existing)"),
     )),
 )
-TEST_FIELDS = (("test_bias_v", "Test bias (V)"), ("test_captures", "Waveforms"))
+TEST_FIELDS = (("test_bias_v", "Test bias (V)"), ("test_captures", "Test acquisitions"))
+WAVEFORM_MODES = {"individual": "Individual waveforms", "average": "Scope average"}
+
+
+def field_text(key, value):
+    return WAVEFORM_MODES.get(value, value) if key == "waveform_mode" else str(value)
 
 
 def settings_from_fields(values: dict[str, str]) -> LangmuirSettings:
     settings = LangmuirSettings()
     for key, value in values.items():
         try:
+            if key == "waveform_mode":
+                value = {label: mode for mode, label in WAVEFORM_MODES.items()}.get(value, value)
             settings.set_attr(key, value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{key.replace('_', ' ').capitalize()}: {exc}") from exc
@@ -79,8 +87,18 @@ def langmuir_status_text(snapshot: dict) -> str:
         parts.append(f"Bias {bias:g} V")
     if snapshot.get("bias_total"):
         parts.append(f"Bias point {snapshot.get('bias_index', 0)} / {snapshot['bias_total']}")
+    average = snapshot.get("waveform_mode", "individual") == "average"
     if snapshot.get("requested"):
-        parts.append(f"Waveforms {snapshot.get('captured', 0)} / {snapshot['requested']}")
+        label = "Averaged waveforms" if average else "Waveforms"
+        parts.append(f"{label} {snapshot.get('captured', 0)} / {snapshot['requested']}")
+    if average:
+        requested = snapshot.get("averaging_count_requested")
+        confirmed = snapshot.get("averaging_count_confirmed")
+        if confirmed:
+            parts.append(f"Last average: {confirmed} acquisitions confirmed"
+                         + (f" ({requested} requested)" if requested and requested != confirmed else ""))
+        elif requested:
+            parts.append(f"Average: {requested} acquisitions requested; count awaiting confirmation")
     if snapshot.get("recovery_required"):
         parts.append("Recovery required; review the reason before clearing")
     elif snapshot.get("output_off_confirmed"):
@@ -90,13 +108,20 @@ def langmuir_status_text(snapshot: dict) -> str:
 
 def waveform_storage_text(settings: LangmuirSettings) -> str:
     config = settings.capture_config()
-    captures = len(settings.bias_voltages()) * settings.captures_per_point
+    captures = len(settings.bias_voltages()) * settings.waveforms_per_point
     if captures < 1:
         raise ValueError("Capture count must be positive.")
     values = captures * config.sample_count * len(config.channels)
-    return (f"{captures:,} waveforms per channel; estimated raw samples "
+    average = settings.data["waveform_mode"] == "average"
+    label = "averaged waveform" if average else "waveform"
+    if captures != 1:
+        label += "s"
+    detail = (f"One average per channel per bias point from {settings.captures_per_point:,} acquisitions. "
+              "MXO or simulation only. Individual acquisitions are not saved in this mode."
+              if average else "Every waveform is retained.")
+    return (f"{captures:,} {label} per channel; estimated raw samples "
             f"{values * 4 / 1e9:.2f}–{values * 8 / 1e9:.2f} GB for 32/64-bit values, "
-            "plus timing and metadata. Every waveform is retained.")
+            f"plus timing and metadata. {detail}")
 
 
 class LangmuirStatusInterface:
@@ -333,8 +358,9 @@ class LangmuirControllerGUI:
             group.columnconfigure(1, weight=1)
             for row, (key, label) in enumerate(fields):
                 ttk.Label(group, text=label, wraplength=300).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
-                variable = self._values[key] = tk.StringVar(self._root, value=str(settings.data[key]))
+                variable = self._values[key] = tk.StringVar(self._root, value=field_text(key, settings.data[key]))
                 choices = {
+                    "waveform_mode": tuple(WAVEFORM_MODES.values()),
                     "source_kind": ("mxo", "siglent", "red_pitaya", "simulated"),
                     "acquisition_deployment": ("local", "remote"),
                     "trigger_slope": ("positive", "negative"), "current_sign": ("-1", "1"),
@@ -380,7 +406,7 @@ class LangmuirControllerGUI:
             self._preset_buttons.append(button)
         self._feedback = ttk.Label(outer, text=self._feedback_text, wraplength=900, justify=tk.LEFT)
         self._feedback.grid(row=4, column=0, sticky="ew", pady=(10, 0))
-        self._run_label = ttk.Label(outer, text="All waveform captures are retained in the experiment library.", wraplength=900)
+        self._run_label = ttk.Label(outer, text="Captured waveforms and confirmed averaging counts are retained in the experiment library.", wraplength=900)
         self._run_label.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         outer.bind("<Configure>", lambda event: [label.configure(wraplength=max(300, event.width - 24))
                    for label in (self._status_label, self._feedback, self._run_label)])
@@ -672,7 +698,7 @@ class LangmuirControllerGUI:
         elif name == "Load":
             for key, value in result.data.items():
                 if key in self._values:
-                    self._values[key].set(str(value))
+                    self._values[key].set(field_text(key, value))
             self._show_message("Preset loaded into this form. Review it before starting.")
         else:
             self._show_message(f"Preset saved in the experiment library: {result}")

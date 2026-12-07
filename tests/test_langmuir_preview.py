@@ -82,6 +82,32 @@ def test_last_batch_describes_full_completed_point_and_selected_shot_indices():
     assert result.metadata["shot_start"] == 500
 
 
+def test_legacy_individual_preview_still_decodes():
+    def legacy(header):
+        header["metadata"]["schema_version"] = 1
+        for key in ("waveform_mode", "averaging_count_requested", "averaging_count_confirmed"):
+            del header["metadata"][key]
+    decoded = LangmuirPreview.decode(change_header(preview().encode(), legacy))
+    assert decoded.metadata["schema_version"] == 1
+    assert decoded.metadata["included_count"] == 8
+
+
+def test_average_preview_keeps_confirmed_contribution_count():
+    raw = batch(count=1)
+    raw.metadata.update(waveform_mode="average", averaging_count_requested=500, averaging_counts_confirmed=[500])
+    settings = LangmuirSettings()
+    settings.data["waveform_mode"] = "average"
+    value = build_langmuir_preview(raw, run_id=uuid.UUID(int=2), bias_index=0,
+        bias_v=-10., shot_start=0, settings=settings, total_count=1)
+    decoded = LangmuirPreview.decode(value.encode())
+    assert decoded.metadata["waveform_mode"] == "average"
+    assert decoded.metadata["averaging_count_confirmed"] == 500
+    raw.metadata["averaging_counts_confirmed"] = [499]
+    with pytest.raises(ValueError, match="Incomplete"):
+        build_langmuir_preview(raw, run_id=uuid.UUID(int=2), bias_index=0,
+            bias_v=-10., shot_start=0, settings=settings, total_count=1)
+
+
 @pytest.mark.parametrize("change", [
     lambda h: h.update(samples=10**20),
     lambda h: h.update(channels=[1, 1]),

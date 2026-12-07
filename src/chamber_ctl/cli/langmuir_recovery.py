@@ -12,6 +12,7 @@ from ipi_ecs.dds import client
 from ipi_ecs.dds.magics import EVENT_OK
 from ipi_ecs.dds.resources import RESOURCE_READY
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
+from euv_acquisition.waveforms import validate_averaging_metadata
 
 from chamber_ctl import ECS_IP, ECS_PORT
 from chamber_ctl.data.langmuir import LangmuirRecorder
@@ -39,6 +40,10 @@ def recovery_context(data_path, run_id, capture_id):
         if not intents or any(item != intents[0] for item in intents):
             raise ValueError("No unique durable run/bias intent matches this capture ID; refusing to guess its bias.")
         intent = intents[0]
+        config = settings.capture_config()
+        if (intent.get("waveform_mode", "individual") != config.waveform_mode
+                or intent.get("averaging_count_requested", 1) != config.averaging_count):
+            raise ValueError("Retained capture intent does not match the run's averaging settings.")
         return settings, {key: intent[key] for key in
             ("bias_index", "bias_v", "shot_start", "requested_count", "bias_readback")}
     finally:
@@ -53,6 +58,7 @@ def recover_capture(data_path, run_id, capture_id, source_factory, *, recorder_f
         source.open(recovery_capture_id=capture_id)
         batch = source.fetch_recovery()
         if batch is not None:
+            validate_averaging_metadata(batch, settings.capture_config())
             if batch.count > metadata["requested_count"] or set(batch.channels) != set(settings.capture_config().channels):
                 raise ValueError("Retained waveform shape does not match the recorded capture intent.")
             recorder.append(batch, **metadata)
@@ -106,7 +112,7 @@ def main(argv=None):
             time.sleep(.1)
         count = recover_capture(data_path, args.run_id, args.capture_id,
                                 lambda settings: OwnedWaveformSource(handle, settings))
-        print(f"Saved {count} retained shots to Langmuir run {args.run_id}; no sweep was restarted.")
+        print(f"Saved {count} retained waveform records to Langmuir run {args.run_id}; no sweep was restarted.")
     finally:
         connection.close()
     return 0

@@ -1,4 +1,5 @@
 from collections import deque
+from dataclasses import replace
 import threading
 import time
 import tkinter as tk
@@ -30,9 +31,17 @@ def preview(*, run_id=None, point=0, timestamp=100):
              source_kind="simulated", source_id="preview-test"))
 
 
-@pytest.fixture
-def view():
+@pytest.fixture(scope="module")
+def tk_host():
     root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def view(tk_host):
+    root = tk.Toplevel(tk_host)
     root.withdraw()
     widget = LangmuirPhosphor(root)
     widget.pack(fill=tk.BOTH, expand=True)
@@ -48,6 +57,39 @@ def test_current_and_voltage_use_captured_scaling_without_altering_raw_data():
     np.testing.assert_array_equal(signals["Probe voltage (V)"][0], data.channels[1] * 10)
     np.testing.assert_array_equal(data.channels[2][0], [0, 1, 2, 1])
     assert signals["CH2 raw (V)"][0] is data.channels[2]
+
+
+def test_average_preview_uses_confirmed_count_and_captured_conversion(view):
+    data = preview()
+    data = replace(data, channels={key: value[:1] for key, value in data.channels.items()},
+                   captured_at_unix_ns=data.captured_at_unix_ns[:1],
+                   metadata=dict(data.metadata, schema_version=2, waveform_mode="average",
+                                 averaging_count_requested=50, averaging_count_confirmed=50,
+                                 total_count=1, included_count=1, shot_start=0))
+    data = LangmuirPreview.decode(data.encode())
+    view.accept(data)
+    assert "average of 50 acquisitions (confirmed)" in view.scope.ax.get_title()
+    assert "1 of 1 averaged waveforms" in view._detail_label["text"]
+    assert "50 acquisitions confirmed (50 requested)" in view._detail_label["text"]
+    assert "individual acquisitions are not saved" in view._detail_label["text"]
+    signals = preview_signals(data)
+    assert signals["CH2 average (V)"][0] is data.channels[2]
+    assert "CH2 raw (V)" not in signals
+    np.testing.assert_array_equal(signals["Probe current (mA)"][0], data.channels[2] * -50)
+    # Later individual points must return to the ordinary title and raw labels.
+    view.accept(preview(run_id=data.metadata["run_id"], point=1))
+    assert "average of" not in view.scope.ax.get_title()
+    assert "CH2 raw (V)" in view._selector["values"]
+
+
+def test_average_preview_does_not_present_requested_count_as_confirmed(view):
+    data = preview()
+    data.metadata.update(waveform_mode="average", averaging_count_requested=500,
+                         averaging_count_confirmed=None)
+    view.accept(data)
+    assert "count unconfirmed" in view.scope.ax.get_title()
+    assert "Averaging count unconfirmed (500 requested)" in view._detail_label["text"]
+    assert "500 acquisitions confirmed" not in view._detail_label["text"]
 
 
 def test_completed_point_stays_visible_and_next_point_replaces_it(view):

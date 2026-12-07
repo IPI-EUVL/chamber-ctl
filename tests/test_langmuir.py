@@ -103,11 +103,46 @@ def test_single_point_validates_voltage_count_and_mode(changes):
 def test_existing_settings_decode_as_sweep_without_single_point_fields():
     value = settings()
     original = {key: item for key, item in value.data.items()
-                if key not in ("acquisition_mode", "test_bias_v", "test_captures")}
+                if key not in ("acquisition_mode", "test_bias_v", "test_captures", "waveform_mode")}
     restored = LangmuirSettings.decode(json.dumps(original))
     assert restored.data["acquisition_mode"] == "sweep"
+    assert restored.data["waveform_mode"] == "individual"
     assert restored.bias_voltages() == value.bias_voltages()
     assert restored.captures_per_point == value.captures_per_point
+    assert restored.waveforms_per_point == value.captures_per_point
+    assert restored.capture_config().averaging_count == 1
+
+
+@pytest.mark.parametrize("mode, count", [("sweep", 5), ("single_point", 7)])
+def test_averaging_preserves_requested_pulses_but_saves_one_record(mode, count):
+    value = settings(waveform_mode="average", acquisition_mode=mode,
+                     captures_per_bias=5, test_captures=7)
+    assert value.validate(simulated=True) is value
+    assert value.captures_per_point == count
+    assert value.waveforms_per_point == 1
+    assert value.capture_config().waveform_mode == "average"
+    assert value.capture_config().averaging_count == count
+    assert LangmuirSettings.decode(value.encode()).data == value.data
+
+
+@pytest.mark.parametrize("source_kind", ["siglent", "red_pitaya"])
+def test_averaging_rejects_unsupported_acquisition_sources(source_kind):
+    value = settings(source_kind=source_kind, waveform_mode="average",
+                     acquisition_deployment="remote", smu_resource="USB0::KEITHLEY::INSTR")
+    with pytest.raises(ValueError, match="averaging.*MXO"):
+        value.validate(simulated=False)
+
+
+def test_averaged_transfer_limit_counts_output_records_not_contributing_pulses():
+    value = settings(waveform_mode="average", captures_per_bias=500,
+                     sample_rate_hz=10000000., window_seconds=.02)
+    assert value.validate(simulated=True) is value
+    value.data["waveform_mode"] = "individual"
+    with pytest.raises(ValueError, match="Capture window is too large"):
+        value.validate(simulated=True)
+    value.data.update(waveform_mode="average", window_seconds=6.)
+    with pytest.raises(ValueError, match="Capture window is too large"):
+        value.validate(simulated=True)
 
 
 @pytest.mark.parametrize("frequency", ["unused", "0", "nan"])
@@ -313,9 +348,18 @@ def test_configurable_polarity_and_scaling_leave_raw_unchanged():
     np.testing.assert_array_equal(batch.channels[2], original)
 
 
-def test_library_waveforms_round_trip_without_compression(tmp_path):
+@pytest.mark.parametrize("waveform_mode, confirmed", [
+    pytest.param("individual", 1, id="individual"),
+    pytest.param("average", 5, id="complete-average"),
+    pytest.param("average", 3, id="partial-average"),
+])
+def test_library_waveforms_round_trip_without_compression(tmp_path, waveform_mode, confirmed):
+    from dataclasses import replace
     import h5py
-    config = settings()
+    config = settings(waveform_mode=waveform_mode, captures_per_bias=5 if waveform_mode == "average" else 3)
+    count = config.waveforms_per_point
+    requested_average = config.capture_config().averaging_count
+    confirmed_counts = [confirmed] * count
     library = Library(str(tmp_path))
     entry = library.create_entry("Probe test", "")
     entry.set_tag("experiment", "langmuir")
@@ -326,34 +370,61 @@ def test_library_waveforms_round_trip_without_compression(tmp_path):
     with entry.resource("metadata.json", "metadata", "w") as output:
         json.dump(dict(version=1, created_at=time.time(), event_uuid=str(uuid.uuid4())), output)
     library.close()
-    source = SimulatedWaveformSource(config.capture_config())
+    capture_config = config.capture_config()
+    if waveform_mode == "average":
+        capture_config = replace(capture_config, averaging_count=confirmed)
+    source = SimulatedWaveformSource(capture_config)
     source.open()
-    batch = source.capture(3, threading.Event())
+    batch = source.capture(count, threading.Event())
+    batch = replace(batch, metadata=dict(batch.metadata,
+        averaging_count_requested=requested_average))
+    if waveform_mode == "individual":
+        # Retained captures made before averaging support have none of these fields.
+        batch = replace(batch, metadata={key: value for key, value in batch.metadata.items()
+            if key not in ("waveform_mode", "averaging_count_requested", "averaging_counts_confirmed")})
     recorder = LangmuirRecorder(tmp_path, uuid.UUID(int=2), config)
     filename = recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
-                               requested_count=3, bias_readback={"current_limit_a":.001})
+                               requested_count=count, bias_readback={"current_limit_a":.001})
     assert recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
-                           requested_count=3, bias_readback={"current_limit_a":.001}) == filename
-    assert len((recorder.directory / "langmuir_captures.jsonl").read_text().splitlines()) == 1
+                           requested_count=count, bias_readback={"current_limit_a":.001}) == filename
+    index_path = recorder.directory / "langmuir_captures.jsonl"
+    index = [json.loads(line) for line in index_path.read_text().splitlines()]
+    assert len(index) == 1
+    assert index[0]["count"] == index[0]["requested_count"] == count
+    assert index[0]["waveform_mode"] == waveform_mode
+    assert index[0]["averaging_count_requested"] == requested_average
+    assert index[0]["averaging_counts_confirmed"] == confirmed_counts
     saved = list(iter_langmuir_waveforms(recorder.entry))
-    assert len(saved) == 1 and saved[0].count == 3
+    assert len(saved) == 1 and saved[0].count == count
     for channel in batch.channels:
         np.testing.assert_array_equal(saved[0].channels[channel], batch.channels[channel])
     assert saved[0].metadata["probe_configuration"]["sense_resistance_ohm"] == 1000
+    assert saved[0].metadata["averaging_counts_confirmed"] == confirmed_counts
+    assert saved[0].metadata["configuration"]["averaging_count"] == requested_average
     with h5py.File(recorder.directory / filename, "r") as data:
         assert data["channels/2"].compression is None
+        stored_config = json.loads(data.attrs["configuration_json"])
+        stored_metadata = json.loads(data.attrs["metadata_json"])
+        assert stored_config["waveform_mode"] == waveform_mode
+        assert stored_config["averaging_count"] == requested_average
+        assert stored_metadata["averaging_count_requested"] == requested_average
+        assert stored_metadata["averaging_counts_confirmed"] == confirmed_counts
     capture_id = uuid.uuid4()
-    metadata = dict(bias_index=1, bias_v=0., shot_start=0, requested_count=3,
+    metadata = dict(bias_index=1, bias_v=0., shot_start=0, requested_count=count,
                     bias_readback={"current_limit_a": .001})
     recorder.record_intent(capture_id, **metadata)
+    intent_path = recorder.directory / "langmuir_capture_intents.jsonl"
     recorder.close()
+    if waveform_mode == "individual":
+        intent = json.loads(intent_path.read_text())
+        del intent["waveform_mode"], intent["averaging_count_requested"]
+        intent_path.write_text(json.dumps(intent) + "\n")
 
     from chamber_ctl.cli.langmuir_recovery import recovery_context, recover_capture
     recovered_settings, intent = recovery_context(tmp_path, uuid.UUID(int=2), capture_id)
     assert recovered_settings.data == config.data and intent == metadata
     with pytest.raises(ValueError, match="intent"):
         recovery_context(tmp_path, uuid.UUID(int=2), uuid.uuid4())
-    from dataclasses import replace
     retained = replace(batch, metadata=dict(batch.metadata, capture_id=str(capture_id)))
     calls = []
     class Recovery:
@@ -368,9 +439,19 @@ def test_library_waveforms_round_trip_without_compression(tmp_path):
             try:
                 saved = list(iter_langmuir_waveforms(reader.get_run(uuid.UUID(int=2)).get_record()))
                 assert len(saved) == 2
+                assert saved[-1].count == count
+                assert saved[-1].metadata["configuration"]["waveform_mode"] == waveform_mode
+                assert saved[-1].metadata["configuration"]["averaging_count"] == requested_average
+                assert saved[-1].metadata["averaging_counts_confirmed"] == confirmed_counts
+                recovered_index = json.loads(index_path.read_text().splitlines()[-1])
+                assert recovered_index["capture_id"] == str(capture_id)
+                assert recovered_index["averaging_counts_confirmed"] == confirmed_counts
             finally:
                 reader.close()
             calls.append("ack")
         def close(self): calls.append("close")
-    assert recover_capture(tmp_path, uuid.UUID(int=2), capture_id, lambda _s: Recovery()) == 3
+    def recovery_source(original_settings):
+        assert original_settings.data == config.data
+        return Recovery()
+    assert recover_capture(tmp_path, uuid.UUID(int=2), capture_id, recovery_source) == count
     assert calls == ["adopt", "recover", "ack", "close"]

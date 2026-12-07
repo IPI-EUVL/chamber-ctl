@@ -8,6 +8,8 @@ import struct
 import uuid
 
 import numpy as np
+from euv_acquisition.waveforms import validate_averaging_metadata
+from chamber_ctl.langmuir import LangmuirSettings
 
 
 MAX_PREVIEW_PAYLOAD_BYTES = 60_000
@@ -20,6 +22,7 @@ _PROBE_FIELDS = ("current_channel", "voltage_channel", "sense_resistance_ohm", "
 _METADATA_FIELDS = {"schema_version", "run_id", "capture_id", "bias_index", "bias_v", "shot_start",
                     "total_count", "included_count", "original_samples", "sample_stride",
                     "probe_configuration", "source_kind", "source_id"}
+_AVERAGING_FIELDS = {"waveform_mode", "averaging_count_requested", "averaging_count_confirmed"}
 
 
 def _integer(value, minimum, maximum):
@@ -38,9 +41,21 @@ class LangmuirPreview:
 
     def _validate(self):
         meta = self.metadata
-        if (not isinstance(meta, dict) or set(meta) != _METADATA_FIELDS
-                or not _integer(meta["schema_version"], 1, 1)):
+        if not isinstance(meta, dict) or not _integer(meta.get("schema_version"), 1, 2):
             raise ValueError("Unsupported Langmuir preview metadata.")
+        fields = _METADATA_FIELDS | (_AVERAGING_FIELDS if meta["schema_version"] == 2 else set())
+        if set(meta) != fields:
+            raise ValueError("Unsupported Langmuir preview metadata.")
+        if meta["schema_version"] == 2:
+            requested, confirmed = meta["averaging_count_requested"], meta["averaging_count_confirmed"]
+            if (meta["waveform_mode"] not in ("individual", "average")
+                    or not _integer(requested, 1, 100_000) or not _integer(confirmed, 1, requested)
+                    or confirmed != requested):
+                raise ValueError("Invalid preview averaging count.")
+            if meta["waveform_mode"] == "individual" and requested != 1:
+                raise ValueError("Individual previews cannot contain averaged waveforms.")
+            if meta["waveform_mode"] == "average" and (meta["included_count"] != 1 or meta["total_count"] != 1):
+                raise ValueError("An averaged point preview must contain one waveform record.")
         for key in ("run_id", "capture_id"):
             if not isinstance(meta[key], str):
                 raise ValueError(f"Invalid preview {key}.")
@@ -151,13 +166,17 @@ class LangmuirPreview:
 
 def build_langmuir_preview(batch, *, run_id, bias_index, bias_v, shot_start, settings, total_count=None):
     values = settings.data if hasattr(settings, "data") else settings
+    config = LangmuirSettings.decode(json.dumps(values)).capture_config()
+    confirmed = validate_averaging_metadata(batch, config, require_complete=True)
     samples = len(batch.time_seconds)
     count = min(PREVIEW_TRACE_LIMIT, batch.count)
     sample_budget = ((MAX_PREVIEW_PAYLOAD_BYTES - MAX_PREVIEW_METADATA_BYTES - 8 - count * 8)
                      // (8 + len(batch.channels) * count * 4))
     stride = max(1, math.ceil(samples / min(PREVIEW_SAMPLE_LIMIT, sample_budget)))
     capture_id = batch.metadata.get("capture_id") or str(uuid.uuid5(uuid.UUID(str(run_id)), f"bias:{bias_index}:shot:{shot_start}"))
-    metadata = dict(schema_version=1, run_id=str(run_id), capture_id=str(capture_id),
+    metadata = dict(schema_version=2, run_id=str(run_id), capture_id=str(capture_id),
+        waveform_mode=config.waveform_mode, averaging_count_requested=config.averaging_count,
+        averaging_count_confirmed=confirmed[-1] if confirmed else 0,
         bias_index=bias_index, bias_v=bias_v, shot_start=shot_start,
         total_count=shot_start + batch.count if total_count is None else total_count,
         included_count=count, original_samples=samples, sample_stride=stride,

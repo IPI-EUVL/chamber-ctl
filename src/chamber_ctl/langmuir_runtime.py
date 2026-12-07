@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
-from euv_acquisition.waveforms import WaveformCaptureError
+from euv_acquisition.waveforms import WaveformCaptureError, validate_averaging_metadata
 
 from chamber_ctl.data.langmuir import LangmuirRecorder
 from chamber_ctl.data.langmuir_preview import build_langmuir_preview
@@ -33,6 +33,7 @@ class LangmuirSweep:
         self.finished = False
         self._status = dict(state="idle", reason="Ready for a Langmuir sweep.", run_id=None,
             bias_index=0, bias_total=0, bias_v=None, captured=0, requested=0,
+            waveform_mode="individual", averaging_count_requested=1, averaging_count_confirmed=None,
             output_off_confirmed=True, recovery_required=False,
             backend="simulation" if simulated else "hardware")
 
@@ -130,7 +131,10 @@ class LangmuirSweep:
             self.finished, self.error = False, None
             values = self.settings.bias_voltages()
             self._update(state="preparing", run_id=str(run.get_uuid()), captured=0,
-                requested=len(values) * self.settings.captures_per_point, bias_index=0,
+                requested=len(values) * self.settings.waveforms_per_point, bias_index=0,
+                waveform_mode=self.settings.data["waveform_mode"],
+                averaging_count_requested=self.settings.capture_config().averaging_count,
+                averaging_count_confirmed=None,
                 bias_total=len(values), reason="Opening acquisition and bias instruments.", recovery_required=False)
             self.recorder = self.recorder_factory(self.data_path, run.get_uuid(), self.settings)
             self.capture = self.capture_factory(self.settings)
@@ -157,17 +161,19 @@ class LangmuirSweep:
     def _save_pending(self):
         if self._pending is not None:
             batch, metadata = self._pending
+            counts = validate_averaging_metadata(batch, self.settings.capture_config())
             self.recorder.append(batch, **metadata)
             # Persistence precedes destructive acknowledgement of remote spool.
             acknowledge = getattr(self.capture, "acknowledge", None)
             if acknowledge is not None:
                 acknowledge()
-            self._update(captured=self.snapshot()["captured"] + batch.count)
+            self._update(captured=self.snapshot()["captured"] + batch.count,
+                         averaging_count_confirmed=counts[-1] if counts else None)
             self._pending = None
 
     def _acquire(self):
         try:
-            count = self.settings.captures_per_point
+            count = self.settings.waveforms_per_point
             for index, voltage in enumerate(self.settings.bias_voltages()):
                 if self._cancel.is_set():
                     break
@@ -182,7 +188,10 @@ class LangmuirSweep:
                     if self._cancel.is_set():
                         break
                     requested = min(500, count - start)
-                    self._update(state="capturing", reason=f"Bias {voltage:g} V; capturing shots {start + 1}–{start + requested}.")
+                    reason = (f"Bias {voltage:g} V; averaging {self.settings.captures_per_point} acquisitions."
+                              if self.settings.data["waveform_mode"] == "average" else
+                              f"Bias {voltage:g} V; capturing shots {start + 1}–{start + requested}.")
+                    self._update(state="capturing", reason=reason, averaging_count_confirmed=None)
                     failure = None
                     metadata = dict(bias_index=index, bias_v=voltage, shot_start=start,
                                     requested_count=requested, bias_readback=readback)
@@ -198,11 +207,14 @@ class LangmuirSweep:
                             raise ValueError("Returned waveform channels or shot count do not match the capture request.")
                         self._pending = (batch, metadata)
                         self._save_pending()
+                        if not self._cancel.is_set() and failure is None:
+                            validate_averaging_metadata(batch, self.settings.capture_config(), require_complete=True)
                         if batch.count != requested and not self._cancel.is_set() and failure is None:
                             raise RuntimeError(f"Incomplete waveform batch: expected {requested}, saved {batch.count}.")
                     if failure is not None and not self._cancel.is_set():
                         raise failure
-                    if batch is not None and start + batch.count == count and failure is None:
+                    if (batch is not None and start + batch.count == count and failure is None
+                            and not self._cancel.is_set()):
                         # Publish only complete points, after every raw batch
                         # was persisted and its remote spool acknowledged.
                         self._queue_preview(batch, metadata, count)
