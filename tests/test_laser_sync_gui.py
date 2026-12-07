@@ -1,6 +1,7 @@
 import queue
 import threading
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -465,3 +466,73 @@ def test_close_leaves_shared_interface_to_finish_its_async_shutdown():
     assert calls == ["source close", "operator close", "worker stop", "laser client close"]
     with pytest.raises(RuntimeError, match="closing or closed"):
         gui._LaserSyncTestGUI__call_preinit()
+
+
+@contextmanager
+def _native_layout(own_window):
+    """Build widgets only: no DDS, hardware, logger, or control worker."""
+    try:
+        root = laser_sync_gui.tk.Tk()
+    except laser_sync_gui.tk.TclError as exc:
+        pytest.skip(f"Native Tk is unavailable: {exc}")
+    root.withdraw()
+    try:
+        gui = _gui()
+        gui._LaserSyncTestGUI__own_window = own_window
+        parent = root
+        if not own_window:
+            parent = laser_sync_gui.tk.Frame(root)
+            parent.pack(fill="both", expand=True)
+            gui._LaserSyncTestGUI__on_open_source = lambda: None
+        gui._LaserSyncTestGUI__build_ui(parent)
+        root.geometry("760x480")
+        root.attributes("-alpha", 0.0)
+        root.deiconify()
+        root.update()
+        yield root, gui
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("own_window", [False, True])
+def test_short_window_scrolls_full_panel_and_keeps_off_controls_visible(own_window):
+    with _native_layout(own_window) as (root, gui):
+        canvas = gui._LaserSyncTestGUI__scroll_canvas
+        footer = gui._LaserSyncTestGUI__fixed_controls
+        top, bottom = canvas.yview()
+        assert top == 0 and bottom < 1, "The full panel must scroll in a 480-pixel-high window"
+        assert canvas.winfo_height() > 40
+        footer_top = footer.winfo_rooty()
+        assert footer_top >= root.winfo_rooty()
+        assert footer_top + footer.winfo_height() <= root.winfo_rooty() + root.winfo_height()
+
+        canvas.yview_moveto(1)
+        root.update_idletasks()
+        status = gui._LaserSyncTestGUI__timing_label
+        assert status.winfo_rooty() >= canvas.winfo_rooty()
+        assert status.winfo_rooty() + status.winfo_height() <= canvas.winfo_rooty() + canvas.winfo_height()
+        assert footer.winfo_rooty() == footer_top
+        assert gui._LaserSyncTestGUI__result_label.master is footer
+
+        buttons = [child for child in footer.winfo_children() if isinstance(child, laser_sync_gui.tk.Button)]
+        assert [button.cget("text") for button in buttons] == ["Laser OFF", "Chopper OFF", "Block transmission"]
+        for button in buttons:
+            button.invoke()
+        assert list(gui._LaserSyncTestGUI__cmd_queue.queue) == [
+            ("laser_off", None), ("chopper_off", None), ("laser_shut", None)]
+
+
+def test_panel_wheel_and_keyboard_focus_do_not_install_global_bindings():
+    with _native_layout(False) as (root, gui):
+        canvas = gui._LaserSyncTestGUI__scroll_canvas
+        entry = gui._LaserSyncTestGUI__preinit_phase_entry
+        assert root.bind_all("<MouseWheel>") == ""
+        assert entry.bind("<MouseWheel>")
+        assert gui._LaserSyncTestGUI__on_scroll_wheel(SimpleNamespace(delta=-120)) == "break"
+        assert canvas.yview()[0] > 0
+        canvas.yview_moveto(1)
+        root.update_idletasks()
+        gui._LaserSyncTestGUI__show_focused_control(SimpleNamespace(widget=entry))
+        root.update_idletasks()
+        assert canvas.winfo_rooty() <= entry.winfo_rooty()
+        assert entry.winfo_rooty() + entry.winfo_height() <= canvas.winfo_rooty() + canvas.winfo_height()

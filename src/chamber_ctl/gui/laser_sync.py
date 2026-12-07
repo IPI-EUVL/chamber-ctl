@@ -173,17 +173,55 @@ class LaserSyncTestGUI:
         if self.__own_window and hasattr(root, "geometry"):
             root.geometry("900x600")
 
-        frame = tk.Frame(root)
-        frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+        outer = tk.Frame(root)
+        outer.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
 
-        title = tk.Label(frame, text="Laser Sync Control", font=("Arial", 24, "bold"))
+        title = tk.Label(outer, text="Laser Sync Control", font=("Arial", 24, "bold"))
         title.pack(anchor="w")
 
-        self.__connection_label = tk.Label(frame, text="Connection: DISCONNECTED", font=("Arial", 12))
+        self.__connection_label = tk.Label(outer, text="Connection: DISCONNECTED", font=("Arial", 12))
         self.__connection_label.pack(anchor="w", pady=(8, 0))
 
-        self.__exp_state_label = tk.Label(frame, text="Source: Unknown", font=("Arial", 12))
+        self.__exp_state_label = tk.Label(outer, text="Source: Unknown", font=("Arial", 12))
         self.__exp_state_label.pack(anchor="w")
+        self.__build_source_controls(outer)
+
+        # Keep stop actions and command feedback accessible at every scroll
+        # position, including when this panel is embedded in the central GUI.
+        self.__fixed_controls = tk.Frame(outer)
+        self.__fixed_controls.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        for column, (text, command) in enumerate((
+            ("Laser OFF", self.__on_laser_off), ("Chopper OFF", self.__on_chopper_off),
+            ("Block transmission", self.__on_laser_shut),
+        )):
+            tk.Button(self.__fixed_controls, text=text, command=command).grid(
+                row=0, column=column, padx=(0, 8), pady=(0, 4), sticky="w")
+        self.__result_label = tk.Label(self.__fixed_controls, text="Last action: none",
+                                       font=("Arial", 11), justify="left", anchor="w")
+        self.__result_label.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.__fixed_controls.bind("<Configure>", lambda event:
+            self.__result_label.configure(wraplength=max(100, event.width - 8)))
+
+        content_host = tk.Frame(outer)
+        content_host.pack(fill=tk.BOTH, expand=True)
+        content_host.rowconfigure(0, weight=1)
+        content_host.columnconfigure(0, weight=1)
+        canvas = self.__scroll_canvas = tk.Canvas(content_host, width=1, height=1,
+            borderwidth=0, highlightthickness=0, yscrollincrement=20, takefocus=True)
+        vertical = tk.Scrollbar(content_host, orient=tk.VERTICAL, command=canvas.yview)
+        horizontal = tk.Scrollbar(content_host, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        frame = self.__scroll_content = tk.Frame(canvas)
+        window = self.__scroll_window = canvas.create_window((0, 0), window=frame, anchor=tk.NW)
+        frame.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event:
+            canvas.itemconfigure(window, width=max(event.width, frame.winfo_reqwidth())))
+        for key, direction in (("<Prior>", -1), ("<Next>", 1)):
+            canvas.bind(key, lambda _event, direction=direction:
+                        canvas.yview_scroll(direction, "pages") or "break")
 
         phase_frame = tk.LabelFrame(frame, text="Phase Setup")
         phase_frame.pack(fill=tk.X, pady=(12, 8))
@@ -240,15 +278,11 @@ class LaserSyncTestGUI:
         self.__chopper_settling_entry.grid(row=4, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Settling", command=self.__on_set_chopper_settling_time).grid(row=4, column=2, padx=8, pady=8)
 
-        self.__build_source_controls(frame)
-
         manual_frame = tk.LabelFrame(frame, text="Manual Device Controls")
         manual_frame.pack(fill=tk.X, pady=(0, 8))
 
         tk.Button(manual_frame, text="Laser ON", width=14, command=self.__on_laser_on).grid(row=0, column=0, padx=8, pady=8)
-        tk.Button(manual_frame, text="Laser OFF", width=14, command=self.__on_laser_off).grid(row=0, column=1, padx=8, pady=8)
         tk.Button(manual_frame, text="Chopper ON", width=14, command=self.__on_chopper_on).grid(row=0, column=2, padx=8, pady=8)
-        tk.Button(manual_frame, text="Chopper OFF", width=14, command=self.__on_chopper_off).grid(row=0, column=3, padx=8, pady=8)
 
         tk.Label(manual_frame, text="Manual Target Phase", font=("Arial", 11)).grid(row=1, column=0, padx=8, pady=8, sticky="w")
         self.__manual_phase_entry = tk.Entry(manual_frame, width=16)
@@ -268,7 +302,6 @@ class LaserSyncTestGUI:
         tk.Button(exposure_frame, text="Timed transmission", command=self.__on_do_timed_exposure).grid(row=0, column=2, padx=8, pady=8)
 
         tk.Button(exposure_frame, text="Open phase", width=14, command=self.__on_do_continuous_exposure).grid(row=1, column=0, padx=8, pady=8)
-        tk.Button(exposure_frame, text="Block transmission", width=18, command=self.__on_laser_shut).grid(row=1, column=1, padx=8, pady=8)
 
         status_frame = tk.LabelFrame(frame, text="Laser Status")
         status_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
@@ -288,8 +321,39 @@ class LaserSyncTestGUI:
         self.__timing_label = tk.Label(status_frame, text="Timing: skew=1.000 warmup=5.000 startup=5.000 settling=5.000", font=("Arial", 12))
         self.__timing_label.pack(anchor="w", padx=8, pady=(4, 0))
 
-        self.__result_label = tk.Label(status_frame, text="Last action: none", font=("Arial", 11))
-        self.__result_label.pack(anchor="w", padx=8, pady=(12, 8))
+        # Bind only this panel's widgets: bind_all would steal wheel events
+        # from other central-GUI tabs and leave bindings behind on close.
+        self.__bind_scroll_widgets(frame)
+        canvas.bind("<MouseWheel>", self.__on_scroll_wheel)
+
+    def __bind_scroll_widgets(self, widget):
+        widget.bind("<MouseWheel>", self.__on_scroll_wheel, add="+")
+        widget.bind("<Button-4>", self.__on_scroll_wheel, add="+")
+        widget.bind("<Button-5>", self.__on_scroll_wheel, add="+")
+        widget.bind("<FocusIn>", self.__show_focused_control, add="+")
+        for child in widget.winfo_children():
+            self.__bind_scroll_widgets(child)
+
+    def __on_scroll_wheel(self, event):
+        if self.__scroll_canvas.yview() == (0.0, 1.0):
+            return
+        delta = getattr(event, "delta", 0)
+        if not delta and getattr(event, "num", None) not in (4, 5):
+            return
+        direction = (-max(1, abs(int(delta / 120))) if delta > 0 else
+                     max(1, abs(int(delta / 120))) if delta < 0 else
+                     -1 if getattr(event, "num", None) == 4 else 1)
+        self.__scroll_canvas.yview_scroll(direction * 3, "units")
+        return "break"
+
+    def __show_focused_control(self, event):
+        canvas = self.__scroll_canvas
+        top = event.widget.winfo_rooty() - canvas.winfo_rooty()
+        bottom = top + event.widget.winfo_height()
+        if top < 0:
+            canvas.yview_scroll(math.floor((top - 4) / 20), "units")
+        elif bottom > canvas.winfo_height():
+            canvas.yview_scroll(math.ceil((bottom - canvas.winfo_height() + 4) / 20), "units")
 
     def __build_source_controls(self, parent):
         control_frame = tk.LabelFrame(parent, text="Source Control")

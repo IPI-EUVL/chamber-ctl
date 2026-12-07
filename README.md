@@ -245,6 +245,13 @@ Before enabling the real MFC:
    Every write still checks reported gas and units and verifies the returned
    setpoint. A timeout reports an uncertain result rather than resending it.
 
+`units` / `unit_code` select explicit command units: `SLPM` / `7` or `SCCM` / `12`.
+They need not match the instrument's display units. Labelled `LR` and `LS`
+readbacks are validated and converted into those command units; ordinary-frame
+units still come from the separate commissioned fields above. Invalid replies
+identify the operation, configured/reported units, and raw response. Hardware
+JSON changes take effect when Vacuum Controller restarts.
+
 The protocol reference is Alicat's [Serial Primer](https://documents.alicat.com/Alicat-Serial-Primer.pdf).
 Read-only commissioning queries for firmware 10v02 are `NLR`, `NLS`,
 `NFPF 5 12` (mass-flow full scale in sccm), and multiline `N??D*` (ordinary-frame
@@ -339,9 +346,14 @@ during an active exposure.
 The MC2000B's `refoutfreq?` reports its selected reference output. In TARGET output
 mode this is a synthesized signal, so the application reports measured wheel
 frequency and readiness as unavailable. External-reference mode cannot accept an
-internal speed target. Input/output combinations using different blade slots also
-report unavailable readiness rather than compare incompatible frequencies. The
-application does not silently change reference or output modes.
+internal speed target. For the high-precision 2/100 and 10/100 blades, readiness
+accounts for the selected input/output slot ratio. For example, a 9500 Hz outer
+reference corresponds to a 950 Hz inner output on the 10/100 blade. The tolerance
+is applied in internal-reference Hz; published output frequency remains the
+measured REF OUT value used by laser/acquisition timing. Changing the blade or
+reference/output selection restarts settling. Unsupported dual-frequency output
+combinations remain unavailable. The application does not change reference or
+output modes.
 
 After updating the code, restart the Laser Sync subsystem and GUI together to use
 the new readback fields. With laser output disabled, the hardware acceptance check

@@ -77,31 +77,52 @@ def _finite_number(value: str, description: str) -> float:
     return result
 
 
-def _alicat_fields(response: bytes, address: str) -> list[str]:
+def _alicat_reply_error(response: bytes, operation: str, message: str) -> VacuumProtocolError:
+    detail = repr(response[:160]) + ("..." if len(response) > 160 else "")
+    return VacuumProtocolError(f"Alicat {operation}: {message}; reply {detail}")
+
+
+def _alicat_fields(response: bytes, address: str, operation="data frame") -> list[str]:
     try:
         fields = response.decode("ascii").strip().split()
     except UnicodeDecodeError as exc:
-        raise VacuumProtocolError("Non-ASCII Alicat reply") from exc
+        raise _alicat_reply_error(response, operation, "Non-ASCII Alicat reply") from exc
     if not fields or fields[0] != address:
-        raise VacuumProtocolError("Alicat address mismatch")
+        raise _alicat_reply_error(response, operation, f"Alicat address mismatch; expected {address}")
     return fields
 
 
-def _check_units(code: str, label: str, config: MFCConfig) -> None:
-    if not code.isdigit() or int(code) != config.unit_code:
-        raise VacuumProtocolError("Alicat engineering-unit code differs from configuration")
-    if label.casefold() != config.units.casefold():
-        raise VacuumProtocolError("Alicat engineering-unit label differs from configuration")
+def _check_units(code: str, label: str, config: MFCConfig, operation: str, response: bytes) -> None:
+    # LR's default units and an LS reply's explicitly reported units need not
+    # equal our configured command units. Validate BOTH code/label pairs before
+    # converting standard volumes; never infer normal-flow or unknown units.
+    supported = {7: "slpm", 12: "sccm"}
+    received = int(code) if code.isdigit() else None
+    if (supported.get(config.unit_code) != config.units.casefold()
+            or supported.get(received) != label.casefold()):
+        raise _alicat_reply_error(response, operation,
+            "engineering-unit mismatch: expected configured "
+            f"{config.unit_code} {config.units}; received {code} {label}; "
+            "only consistent 7 SLPM or 12 SCCM pairs are supported")
 
 
-def parse_alicat_setpoint(response: bytes, config: MFCConfig) -> tuple[float, float]:
-    """LS returns address, actual setpoint, requested setpoint, unit code, label."""
-    fields = _alicat_fields(response, config.address)
+def _flow_value(value: str, label: str, config: MFCConfig, description: str) -> float:
+    native = _finite_number(value, description)
+    converted = convert_flow_units(native, label, config.units)
+    if not math.isfinite(converted) or (native != 0.0 and converted == 0.0):
+        raise VacuumProtocolError(f"Alicat {description} cannot be represented in configured {config.units}")
+    return converted
+
+
+def parse_alicat_setpoint(response: bytes, config: MFCConfig, *, operation="LS reply") -> tuple[float, float]:
+    """Validate LS units and return actual/requested in configured command units."""
+    fields = _alicat_fields(response, config.address, operation)
     if len(fields) != 5:
-        raise VacuumProtocolError("Unsupported Alicat LS response; firmware 9v00+ required")
-    _check_units(fields[3], fields[4], config)
-    actual = _finite_number(fields[1], "actual setpoint")
-    requested = _finite_number(fields[2], "requested setpoint")
+        raise _alicat_reply_error(response, operation,
+            "Unsupported Alicat LS response; expected address, actual, requested, unit code, label")
+    _check_units(fields[3], fields[4], config, operation, response)
+    actual = _flow_value(fields[1], fields[4], config, f"{operation} actual setpoint")
+    requested = _flow_value(fields[2], fields[4], config, f"{operation} requested setpoint")
     if actual < 0:
         raise VacuumProtocolError("Negative Alicat setpoint is outside this MFC profile")
     return actual, requested
@@ -111,7 +132,8 @@ def parse_alicat_frame(response: bytes, config: MFCConfig) -> tuple[float, float
     """Parse only the explicitly configured ordinary-frame profile."""
     fields = _alicat_fields(response, config.address)
     if len(fields) != config.expected_fields:
-        raise VacuumProtocolError("Alicat data frame differs from the configured layout")
+        raise _alicat_reply_error(response, "data frame",
+            f"Alicat data frame differs from the configured layout; expected {config.expected_fields} fields")
     flow = _finite_number(fields[config.mass_flow_index], "mass flow")
     setpoint = _finite_number(fields[config.setpoint_index], "frame setpoint")
     if config.measurement_units is not None:
@@ -127,13 +149,14 @@ def parse_alicat_frame(response: bytes, config: MFCConfig) -> tuple[float, float
 
 
 def _parse_alicat_range(response: bytes, config: MFCConfig) -> tuple[float, float]:
-    fields = _alicat_fields(response, config.address)
+    fields = _alicat_fields(response, config.address, "LR readback")
     if len(fields) not in (4, 6) or fields[1] != "37":
-        raise VacuumProtocolError("Alicat must report mass-flow control variable 37")
-    _check_units(fields[2], fields[3], config)
+        raise _alicat_reply_error(response, "LR readback",
+            "Alicat must report mass-flow control variable 37 with 4 or 6 fields")
+    _check_units(fields[2], fields[3], config, "LR readback", response)
     if len(fields) == 6:
-        lower = _finite_number(fields[4], "minimum setpoint")
-        upper = _finite_number(fields[5], "maximum setpoint")
+        lower = _flow_value(fields[4], fields[3], config, "LR minimum setpoint")
+        upper = _flow_value(fields[5], fields[3], config, "LR maximum setpoint")
         if upper <= lower:
             raise VacuumProtocolError("Invalid Alicat setpoint limits")
         return max(0.0, lower), min(config.full_scale, upper)
@@ -354,7 +377,7 @@ class HardwareVacuumProvider(VacuumProvider):
         if config.protocol_mode != "ls" or config.unit_code is None:
             raise VacuumProtocolError("Only explicitly configured Alicat LS profiles are supported")
         limits = _parse_alicat_range(self._mfc_exchange(config, "LR"), config)
-        actual, _ = parse_alicat_setpoint(self._mfc_exchange(config, "LS"), config)
+        actual, _ = parse_alicat_setpoint(self._mfc_exchange(config, "LS"), config, operation="LS readback")
         flow, frame_setpoint, gas = parse_alicat_frame(self._mfc_exchange(config, ""), config)
         if not self._same_setpoint(actual, frame_setpoint, config):
             raise VacuumProtocolError("Alicat LS and ordinary-frame setpoints disagree")
@@ -417,7 +440,8 @@ class HardwareVacuumProvider(VacuumProvider):
                     return False, f"MFC reports allowable setpoints {lower:g} to {upper:g} {config.units}"
                 attempted = True
                 actual, requested = parse_alicat_setpoint(
-                    self._mfc_exchange(config, f"LS {value:.12g} {config.unit_code}"), config
+                    self._mfc_exchange(config, f"LS {value:.12g} {config.unit_code}"), config,
+                    operation="LS command acknowledgment"
                 )
                 if not self._same_setpoint(requested, value, config):
                     raise VacuumProtocolError("Alicat acknowledgement does not match the requested setpoint")
@@ -457,7 +481,8 @@ class HardwareVacuumProvider(VacuumProvider):
                     return False, "MFC provider is stopped; zero command was not queued"
             try:
                 actual, requested = parse_alicat_setpoint(
-                    self._mfc_exchange(config, f"LS 0 {config.unit_code}"), config
+                    self._mfc_exchange(config, f"LS 0 {config.unit_code}"), config,
+                    operation="LS zero acknowledgment"
                 )
                 # Zero must be exact: the ordinary display-quantization tolerance
                 # must never turn a small positive demand into a confirmed stop.

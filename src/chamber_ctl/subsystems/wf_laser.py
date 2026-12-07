@@ -450,6 +450,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
         now = self.__monotonic()
         was_fresh = self.__chopper_readback_is_fresh_locked()
         previous_target = self.__target_chopper_frequency_hz
+        previous_mode = (self.__chopper_blade, self.__chopper_reference, self.__chopper_output)
         enabled = bool(values["enable?"])
         if enabled and self.__chopper_enabled is not True:
             self.__chopper_started_at = now
@@ -467,7 +468,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
         self.__measured_chopper_frequency_hz = values["refoutfreq?"] if output != 0 else None
         self.__last_chopper_poll = now
         self.__last_good_chopper_poll = now
-        if not was_fresh or previous_target != self.__target_chopper_frequency_hz or not self.__chopper_is_at_target_locked():
+        if (not was_fresh or previous_target != self.__target_chopper_frequency_hz
+                or previous_mode != (blade, reference, output)
+                or not self.__chopper_is_at_target_locked()):
             self.__chopper_stable_since = None
         if self.__chopper_is_at_target_locked() and self.__chopper_stable_since is None:
             self.__chopper_stable_since = now
@@ -476,7 +479,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
         elif not self.__chopper_uses_internal_reference_locked():
             self.__set_chopper_error_locked("Chopper uses an external reference; internal target is not the active speed target.")
         elif not self.__chopper_target_comparison_supported_locked():
-            self.__set_chopper_error_locked("Chopper reference input and output use different blade slots; target comparison is unavailable.")
+            self.__set_chopper_error_locked("Chopper reference output mode does not support target comparison.")
         else:
             self.__clear_chopper_error_locked()
         return True
@@ -485,15 +488,24 @@ class WFLaserSyncProvider(LaserSyncProvider):
         return self.__chopper_reference in ((0, 1) if self.__chopper_blade in (0, 6, 7) else (0,))
 
     def __chopper_target_comparison_supported_locked(self) -> bool:
-        # MC2000B manual TTN102010-D02, sections 5.3/5.4 and 8.3/8.4:
-        # https://mail.coraluma.com/data/Mike/Mike/Components/Parts/Chopper%20System%20ThorLabs%20MC2000B-Manual.pdf
-        # Do not infer blade-slot ratios or treat synthesized TARGET output as
-        # measured speed. Unsupported combinations remain explicit diagnostics.
+        return self.__chopper_output_to_reference_ratio_locked() is not None
+
+    def __chopper_output_to_reference_ratio_locked(self) -> float | None:
+        # MC2000B manual TTN102010-D02, sections 5.3/5.4, 6.5 and 8.1-8.4:
+        # freq? is the internal reference; refoutfreq? is the selected output.
+        # High-precision blades normally lock the outer slots and output INNER.
+        # Convert only the comparison, preserving the measured output used by
+        # laser timing. TARGET is synthesized and never proves wheel motion.
         if not self.__chopper_uses_internal_reference_locked():
-            return False
+            return None
         if self.__chopper_blade in (0, 6, 7):
-            return self.__chopper_output == self.__chopper_reference + 1
-        return self.__chopper_output == 1
+            if self.__chopper_output not in (1, 2):
+                return None
+            inner_slots = 10 if self.__chopper_blade == 6 else 2
+            reference_slots = 100 if self.__chopper_reference == 0 else inner_slots
+            output_slots = 100 if self.__chopper_output == 1 else inner_slots
+            return reference_slots / output_slots
+        return 1.0 if self.__chopper_output == 1 else None
 
     def __send_chopper_command_locked(self, command: str) -> bool:
         now = self.__monotonic()
@@ -579,14 +591,16 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
 
     def __chopper_is_at_target_locked(self) -> bool:
+        output_to_reference = self.__chopper_output_to_reference_ratio_locked()
         return (
             self.__chopper_readback_is_fresh_locked()
             and self.__chopper_enabled is True
-            and self.__chopper_target_comparison_supported_locked()
+            and output_to_reference is not None
             and self.__target_chopper_frequency_hz is not None
             and self.__measured_chopper_frequency_hz is not None
             and self.__measured_chopper_frequency_hz > 0
-            and abs(self.__measured_chopper_frequency_hz - self.__target_chopper_frequency_hz)
+            and abs(self.__measured_chopper_frequency_hz * output_to_reference
+                    - self.__target_chopper_frequency_hz)
             <= self.__frequency_tolerance_hz
         )
 

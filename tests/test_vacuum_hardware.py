@@ -7,6 +7,7 @@ from chamber_ctl.subsystems.vacuum_hardware import (
     HardwareVacuumProvider,
     VacuumProtocolError,
     _SerialBus,
+    _parse_alicat_range,
     hpt_read_request,
     parse_alicat_frame,
     parse_alicat_setpoint,
@@ -166,8 +167,11 @@ def test_explicit_alicat_profile_and_units():
 
 @pytest.mark.parametrize("reply", [
     b"B 2.5 2.5 7 SLPM\r",
-    b"A 2.5 2.5 12 SCCM\r",
     b"A 2.5 2.5 7 SCCM\r",
+    b"A 2.5 2.5 12 SLPM\r",
+    b"A 2.5 2.5 0 SCCM\r",
+    b"A 2.5 2.5 42 NCCM\r",
+    b"A 2.5 2.5 unknown SCCM\r",
     b"A nan 2.5 7 SLPM\r",
     b"A 2.5 inf 7 SLPM\r",
     b"A -1 -1 7 SLPM\r",
@@ -177,6 +181,112 @@ def test_explicit_alicat_profile_and_units():
 def test_alicat_rejects_invalid_or_unsupported_setpoint_reply(reply):
     with pytest.raises(VacuumProtocolError):
         parse_alicat_setpoint(reply, mfc_config())
+
+
+@pytest.mark.parametrize("configured,reply,expected", [
+    ({}, b"A 2500 3000 12 SCCM\r", (2.5, 3.0)),
+    ({"units": "SCCM", "unit_code": 12, "full_scale": 20000}, b"A 2.5 3 7 SLPM\r", (2500, 3000)),
+])
+def test_ls_reported_compatible_units_convert_actual_and_requested(configured, reply, expected):
+    assert parse_alicat_setpoint(reply, mfc_config(**configured)) == expected
+
+
+@pytest.mark.parametrize("reply,expected", [
+    (b"A 37 12 SCCM 1000 5000\r", (1, 5)),
+    (b"A 37 12 SCCM 0 30000\r", (0, 20)),
+    (b"A 37 12 SCCM\r", (0, 20)),
+])
+def test_lr_native_units_are_converted_before_clipping_to_configured_range(reply, expected):
+    assert _parse_alicat_range(reply, mfc_config()) == expected
+
+
+@pytest.mark.parametrize("reply", [b"A 0 0 7 SCCM\r", b"A 0 0 42 NCCM\r", b"A 0 0 bad SLPM\r"])
+def test_unit_failure_reports_operation_expected_and_received(reply):
+    with pytest.raises(VacuumProtocolError) as caught:
+        parse_alicat_setpoint(reply, mfc_config(), operation="LS zero acknowledgment")
+    message = str(caught.value)
+    assert "LS zero acknowledgment" in message and "expected configured 7 SLPM" in message
+    assert "received " + " ".join(reply.decode().split()[-2:]) in message
+    assert repr(reply) in message
+
+
+@pytest.mark.parametrize("parser,reply,operation", [
+    (parse_alicat_setpoint, b"A ?\r", "LS reply"),
+    (parse_alicat_setpoint, b"B 0 0 7 SLPM\r", "LS reply"),
+    (_parse_alicat_range, b"A 37 1 ---\r", "LR readback"),
+    (_parse_alicat_range, b"A 34 7 SLPM\r", "LR readback"),
+    (parse_alicat_frame, b"A ?\r", "data frame"),
+])
+def test_invalid_reply_identifies_operation_and_raw_response(parser, reply, operation):
+    with pytest.raises(VacuumProtocolError) as caught:
+        parser(reply, mfc_config())
+    assert operation in str(caught.value)
+    assert repr(reply) in str(caught.value)
+
+
+def test_invalid_reply_diagnostic_is_bounded():
+    reply = b"A " + b"bad " * 300 + b"\r"
+    with pytest.raises(VacuumProtocolError) as caught:
+        parse_alicat_setpoint(reply, mfc_config())
+    message = str(caught.value)
+    assert repr(reply[:160]) + "..." in message
+    assert len(message) < 400
+
+
+class MixedUnitAlicat:
+    """Instrument model whose query/ACK units differ from command units."""
+    def __init__(self, reply_code, extended_range):
+        self.reply_code = reply_code
+        self.extended_range = extended_range
+        self.setpoint_sccm = 1000.0
+
+    def __call__(self, request):
+        command = request.decode().strip()[1:]
+        factor = 1000 if self.reply_code == 7 else 1
+        label = "SLPM" if self.reply_code == 7 else "SCCM"
+        if command == "LR":
+            limits = f" 0 {5000 / factor}" if self.extended_range else ""
+            response = f"A 37 {self.reply_code} {label}{limits}"
+        elif command.startswith("LS"):
+            fields = command.split()
+            if len(fields) == 3:
+                self.setpoint_sccm = float(fields[1]) * {7: 1000, 12: 1}[int(fields[2])]
+            value = self.setpoint_sccm / factor
+            response = f"A {value} {value} {self.reply_code} {label}"
+        elif command == "":
+            response = f"A 14.7 25 0 900 {self.setpoint_sccm} H2"
+        else:
+            raise AssertionError(command)
+        return response.encode() + b"\r"
+
+
+@pytest.mark.parametrize("command_code", [7, 12])
+@pytest.mark.parametrize("extended_range", [False, True])
+def test_mixed_native_and_command_units_allow_verified_read_write_and_gas_off(command_code, extended_range):
+    factor = 1000 if command_code == 7 else 1
+    configured = mfc_config(units="SLPM" if command_code == 7 else "SCCM", unit_code=command_code,
+        full_scale=20000 / factor, measurement_units="SCCM", frame_setpoint_units="SCCM")
+    device = MixedUnitAlicat(12 if command_code == 7 else 7, extended_range)
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(configured,))
+    instance.start()
+    state = instance.refresh_hardware_status().mfcs[0]
+    assert state.connected and state.pid_ready
+    assert state.setpoint == 1000 / factor and state.measured_flow == 900 / factor
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2500 / factor)
+    assert ok, message
+    assert device.setpoint_sccm == 2500
+    assert instance.get_hardware_status().mfcs[0].setpoint == 2500 / factor
+    if extended_range:
+        before = len(serial.writes)
+        ok, message = instance.set_mfc_setpoint("hydrogen", 6000 / factor)
+        assert not ok and "allowable setpoints" in message
+        assert all(not request.startswith(b"ALS ") for request in serial.writes[before:])
+    ok, message = instance.stop_mfc_flow("hydrogen")
+    assert ok, message
+    assert instance.get_hardware_status().mfcs[0].setpoint == 0
+    assert serial.writes.count(f"ALS 0 {command_code}\r".encode()) == 1
+    assert instance.config.mfcs[0] == configured
 
 
 def test_start_only_observes_when_polled_and_separate_configured_ports():
@@ -558,7 +668,8 @@ def test_emergency_zero_still_attempted_after_mfc_readback_failure():
     assert instance.get_hardware_status().mfcs[0].setpoint is None
 
 
-@pytest.mark.parametrize("reply", [b"", b"A 0 0 12 SCCM\r", b"A 0.000001 0 7 SLPM\r"])
+@pytest.mark.parametrize("reply", [b"", b"A 0 0 12 SLPM\r", b"A 0.000001 0 7 SLPM\r",
+                                   b"A 5e-324 0 12 SCCM\r"])
 def test_emergency_zero_rejects_missing_wrong_units_and_small_positive_acknowledgement(reply):
     device = Alicat()
     device.override["ALS 0 7"] = reply
@@ -581,6 +692,20 @@ def test_emergency_zero_needs_independent_readback_and_does_not_replay():
     instance.refresh_hardware_status()
     assert serial.writes.count(b"ALS 0 7\r") == 1
     assert instance.get_hardware_status().mfcs[0].setpoint == 3
+
+
+def test_failed_zero_confirmation_identifies_native_unit_readback():
+    device = Alicat()
+    device.override["ALR"] = b"A 37 1 ---\r"
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.start()
+    ok, message = instance.stop_mfc_flow("hydrogen")
+    assert not ok
+    assert "LR readback" in message and "received 1 ---" in message
+    assert repr(b"A 37 1 ---\r") in message
+    assert "zero command outcome is unconfirmed" in message
+    assert serial.writes == [b"ALS 0 7\r", b"ALR\r"]
+    assert not instance.get_hardware_status().mfcs[0].connected
 
 
 def test_emergency_zero_requires_configured_authorization_and_running_provider():

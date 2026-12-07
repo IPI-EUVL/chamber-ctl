@@ -370,8 +370,61 @@ def test_different_blade_slots_are_not_compared_as_equal_frequencies():
     status = provider.refresh_hardware_status()
     assert status.chopper_enabled is True
     assert status.measured_chopper_frequency_hz == 190
+    assert status.chopper_at_target is False
+    assert status.chopper_error is None
+
+
+@pytest.mark.parametrize("blade,inner_slots", [(0, 2), (6, 10), (7, 2)])
+@pytest.mark.parametrize("reference,output", [(0, 1), (0, 2), (1, 1), (1, 2)])
+def test_high_precision_blade_compares_selected_slot_frequencies(blade, inner_slots, reference, output):
+    reference_slots = 100 if reference == 0 else inner_slots
+    output_slots = 100 if output == 1 else inner_slots
+    target = reference_slots * 95
+    measured = output_slots * 95
+    device = _FakeSerial(measured, target=target, enabled=True,
+                         blade=blade, reference=reference, output=output)
+    provider = _provider(_Clock(), device)
+    status = provider.refresh_hardware_status()
+    assert status.chopper_at_target is True
+    assert status.chopper_error is None
+    assert status.target_chopper_frequency_hz == target
+    # Acquisition timing must retain the actual selected output, not the
+    # converted internal reference used only for the readiness comparison.
+    assert status.measured_chopper_frequency_hz == measured
+    assert provider.get_chopper_frequency_hz() == measured
+    assert all(command.endswith("?") for command in device.writes)
+
+
+@pytest.mark.parametrize("measured,ready", [(950, True), (950.2, True), (950.21, False), (0, False)])
+def test_cross_slot_tolerance_remains_in_internal_reference_hz(measured, ready):
+    device = _FakeSerial(measured, target=9500, enabled=True, blade=6, reference=0, output=2)
+    status = _provider(_Clock(), device).refresh_hardware_status()
+    assert status.chopper_at_target is ready
+
+
+def test_slot_configuration_change_restarts_settling_dwell():
+    clock = _Clock()
+    device = _FakeSerial(9500, target=9500, enabled=True, blade=6, reference=0, output=1)
+    provider = _provider(clock, device, chopper_settling_time=1.0)
+    provider.refresh_hardware_status()
+    clock.value = 1
+    assert provider.refresh_hardware_status().chopper_settled
+    device.output = 2
+    device.frequency_hz = 950
+    clock.value = 2
+    status = provider.refresh_hardware_status()
+    assert status.chopper_at_target is True
+    assert not status.chopper_settled
+    clock.value = 3
+    assert provider.refresh_hardware_status().chopper_settled
+
+
+@pytest.mark.parametrize("output", [2, 3, 4])
+def test_unimplemented_dual_frequency_comparison_remains_explicit(output):
+    device = _FakeSerial(190, enabled=True, blade=10, output=output)
+    status = _provider(_Clock(), device).refresh_hardware_status()
     assert status.chopper_at_target is None
-    assert "different blade slots" in status.chopper_error
+    assert "does not support target comparison" in status.chopper_error
 
 
 @pytest.mark.parametrize("setter", ["frequency", "enable"])
