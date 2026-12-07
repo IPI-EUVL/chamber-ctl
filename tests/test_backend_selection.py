@@ -81,3 +81,30 @@ def test_lifecycle_registers_selected_targets(backend, monkeypatch):
         else:
             assert target is expected[identifier]
     assert closed == [True]
+
+
+def test_windows_service_registers_source_vacuum_and_the_same_physical_subsystems(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import sys
+
+    # Exercise the service's registration method without installing pywin32,
+    # opening SCM, or constructing a service/device on the test host.
+    for name in ("win32serviceutil", "win32service", "win32event", "servicemanager"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "ipi_ecs.services.lifecycle_manager_service",
+                        SimpleNamespace(LifecycleManagerService=object))
+    monkeypatch.setenv("CHAMBER_BACKEND", "simulation")
+    path = Path(lifecycle_manager.__file__).parents[1] / "services" / "lifecycle_manager_service.py"
+    spec = importlib.util.spec_from_file_location("_chamber_service_registration_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    registered = {}
+    service = object.__new__(module.ChamberLifecycleManagerService)
+    service._lifecycle_manager = SimpleNamespace(add_subsystem=registered.__setitem__)
+    service.add_subsystems()
+    assert registered[uuids.UUID_SOURCE_CONTROLLER] is lifecycle_manager.source_controller.main
+    assert registered[uuids.UUID_VACUUM_CONTROLLER] is lifecycle_manager.vacuum.main
+    assert registered[uuids.UUID_SAMPLE_MOTION_CONTROLLER] is lifecycle_manager.sample_motion.main
+    assert registered[uuids.UUID_EUV_ACQUISITION_CONTROLLER] is lifecycle_manager.euv_acquisition_controller.main
+    assert registered == lifecycle_manager.get_subsystem_targets(Backend.HARDWARE)

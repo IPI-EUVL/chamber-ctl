@@ -7,7 +7,8 @@ import win32event
 import servicemanager
 
 from ipi_ecs.services.lifecycle_manager_service import LifecycleManagerService
-from chamber_ctl.subsystems import euv_acquisition_controller, exposure_controller, laser, target_controller
+from chamber_ctl.backends import Backend
+from chamber_ctl.subsystems.lifecycle_manager import get_subsystem_targets
 from chamber_ctl.subsystems import uuids
 
 class ChamberLifecycleManagerService(LifecycleManagerService):
@@ -18,11 +19,8 @@ class ChamberLifecycleManagerService(LifecycleManagerService):
     _svc_display_name_ = "chamber-ctl Lifecycle Manager Service"
     _svc_description_ = "Lifecycle Manager Service for Chamber Control"
     def add_subsystems(self):
-        # Add chamber-specific subsystems here.
-        self._lifecycle_manager.add_subsystem(uuids.UUID_EXPOSURE_CONTROLLER, exposure_controller.main)
-        self._lifecycle_manager.add_subsystem(uuids.UUID_EUV_ACQUISITION_CONTROLLER, euv_acquisition_controller.main)
-        self._lifecycle_manager.add_subsystem(uuids.UUID_TARGET_CONTROLLER, target_controller.main)
-        self._lifecycle_manager.add_subsystem(uuids.UUID_LASER_CONTROLLER, laser.main)
+        for identifier, target in get_subsystem_targets(Backend.HARDWARE).items():
+            self._lifecycle_manager.add_subsystem(identifier, target)
 
 def main():
     if len(sys.argv) == 1:
