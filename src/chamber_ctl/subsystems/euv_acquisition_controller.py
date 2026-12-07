@@ -284,6 +284,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._control_requests: queue.Queue[_AcquisitionControlRequest] = queue.Queue()
         self._ownership_cleanup_requests: queue.Queue = queue.Queue()
         self._ownership_cleanup_pending = None
+        from chamber_ctl.subsystems.waveform_bridge import WaveformBridge
+        self._waveforms = WaveformBridge(self)
         self._recovery_active = False
         self._capture_client: AcquisitionClient | None = None
         self._artifact_importer: AcquisitionArtifactImporter | None = None
@@ -386,9 +388,12 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._run_event_emitter.set_provider(self._run_event_provider)
         self._stop_exposure_event = handle.add_event_provider(b"stop_exposure")
         control = handle.add_resource(b"control").set_policy(ActivityResourcePolicy())
+        self._control_resource = control
         control.on_claim(self._on_control_claim)
         control.on_release(self._on_control_release)
         control.on_recover(self._on_control_recover)
+        self._waveforms.bind(handle)
+        handle.add_event_handler(b"recover_waveform_control").on_called(self._on_recover_waveform_control)
         for name, callback, modes in (
             (b"recover_orphaned_capture_session", self._on_recover_orphaned_capture_session, (b"activity", b"operator")),
             (b"acquisition_test_start", self._on_diagnostic_start, (b"activity",)),
@@ -439,6 +444,24 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
     def _on_control_recover(self, _action, handle) -> None:
         self._ownership_cleanup_requests.put((b"Acquisition ownership recovery.", handle))
 
+    def _on_recover_waveform_control(self, _sender, payload, handle):
+        if payload != b"confirm":
+            handle.fail(b"Waveform ownership recovery requires explicit confirmation.")
+            return
+        if self._run is not None or self._diagnostic is not None:
+            handle.fail(b"Stop the current acquisition before recovering waveform ownership.")
+            return
+        from ipi_ecs.dds.resources import RESOURCE_FAILED
+        def inspected(status):
+            if status.get_state() == RESOURCE_FAILED:
+                self._control_resource.recover().then(
+                    lambda *_a: handle.ret(b"Acquisition recovery requested; retained waveforms remain available.")
+                ).catch(lambda *a, **kw: handle.fail(str(kw.get("reason", a)).encode()))
+            else:
+                handle.ret(b"Acquisition authority does not require failed-claim recovery.")
+        self._control_resource.get_status().then(inspected).catch(
+            lambda *a, **kw: handle.fail(str(kw.get("reason", a)).encode()))
+
     def _process_ownership_cleanup(self) -> None:
         if self._ownership_cleanup_pending is None:
             try:
@@ -449,9 +472,31 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         reason, handle = self._ownership_cleanup_pending
         detail = bytes(reason).decode("utf-8", errors="replace") or "Acquisition activity ownership ended."
         try:
+            bridge = getattr(self, "_waveforms", None)
+            if bridge is not None:
+                bridge.cleanup(allow_retained=reason == b"Acquisition ownership recovery.")
             with self._run_lock:
                 run = self._run
                 diagnostic = self._diagnostic
+            if (bridge is not None and getattr(bridge, "activity_used", False)
+                    and run is None and diagnostic is None):
+                bridge.activity_used = False
+                handle.ret(b"Selected waveform source cleanup confirmed; retained artifacts remain recoverable.")
+                self._ownership_cleanup_pending = None
+                return
+            board_status = getattr(self, "_board_status", {})
+            if (reason == b"Acquisition ownership recovery." and bridge is not None
+                    and run is None and diagnostic is None
+                    and getattr(self, "_capture_client", None) is None
+                    and not getattr(self, "_deferred_finalization_detail", None)
+                    and not board_status.get("capture_active") and board_status.get("session") is None):
+                # Registration also invokes recovery. With no local session to
+                # reconcile, an offline primary must not prevent selecting a
+                # different waveform endpoint. Each selected service still
+                # checks active/retained jobs before admitting a new capture.
+                handle.ret(b"Local acquisition ownership is idle; selected service readiness is checked before capture.")
+                self._ownership_cleanup_pending = None
+                return
             if run is not None:
                 # Loss of the controller must not promote a partially observed
                 # run or purge its unconfirmed artifacts.
@@ -1144,6 +1189,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 try:
                     self._maintain_capture_connection()
                     self._process_ownership_cleanup()
+                    self._waveforms.process()
                     self._process_pending_preinit()
                     self._complete_pending_lifecycle_events()
                     self._process_recovery_requests()
@@ -2670,6 +2716,17 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
 
     def _maintain_capture_connection(self) -> None:
         capture_client = self._capture_client
+        bridge = getattr(self, "_waveforms", None)
+        if bridge is not None and bridge.has_activity:
+            # Finite acquisition services its own selected connection. Retrying
+            # an unrelated offline primary here can otherwise delay every
+            # waveform command and its ownership/command heartbeats.
+            if capture_client is not None and capture_client is not bridge.client:
+                try:
+                    capture_client.heartbeat_if_due()
+                except Exception as exc:
+                    self._discard_capture_client(f"Idle primary digitizer connection failed: {exc}")
+            return
         if capture_client is None:
             try:
                 capture_client = self._ensure_capture_client()
@@ -2884,6 +2941,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
 
     def close(self) -> None:
         self._daemon.stop()
+        self._waveforms.shutdown()
         self._close_capture_client()
         self._run_event_emitter.flush(5.0)
         self._run_event_emitter.close()

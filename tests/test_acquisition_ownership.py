@@ -136,6 +136,46 @@ def test_recovery_does_not_acknowledge_source_that_still_captures():
     assert b"still reports active" in handle.error
 
 
+def test_initial_ownership_recovery_does_not_require_an_unselected_primary_digitizer():
+    from chamber_ctl.subsystems.waveform_bridge import WaveformBridge
+
+    subsystem = controller()
+    subsystem._capture_client = None
+    subsystem._waveforms = WaveformBridge(subsystem)
+    subsystem._ensure_capture_client = lambda **_kw: pytest.fail("unselected offline primary was contacted")
+    handle = Handle()
+    subsystem._on_control_recover(None, handle)
+    subsystem._process_ownership_cleanup()
+    assert handle.error is None
+    assert b"Local acquisition ownership is idle" in handle.result
+    assert subsystem._ownership_cleanup_pending is None
+
+
+@pytest.mark.parametrize("board_status,deferred", [
+    ({"capture_active": True}, None),
+    ({"capture_active": False, "session": {"session_id": "retained"}}, None),
+    ({}, "Unconfirmed artifact finalization"),
+])
+def test_offline_primary_recovery_preserves_known_continuous_session_debt(board_status, deferred):
+    from chamber_ctl.subsystems.waveform_bridge import WaveformBridge
+
+    subsystem = controller()
+    subsystem._capture_client = None
+    subsystem._waveforms = WaveformBridge(subsystem)
+    subsystem._board_status = board_status
+    subsystem._deferred_finalization_detail = deferred
+    def offline(**_kw):
+        raise ConnectionError("Primary digitizer is offline")
+    subsystem._ensure_capture_client = offline
+    handle = Handle()
+    subsystem._on_control_recover(None, handle)
+    subsystem._process_ownership_cleanup()
+    assert handle.result is None
+    assert b"Primary digitizer is offline" in handle.error
+    assert subsystem._board_status is board_status
+    assert subsystem._deferred_finalization_detail == deferred
+
+
 def test_rejected_preflight_reservation_does_not_create_orphan_recovery_debt():
     subsystem = controller()
     run = SimpleNamespace(session_id=None)

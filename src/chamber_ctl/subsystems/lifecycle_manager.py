@@ -9,6 +9,7 @@ from chamber_ctl.backends import Backend, SIMULATED_CAPTURE_SOURCE
 from chamber_ctl.subsystems import batch_controller, euv_acquisition_controller, exposure_controller, target_controller, laser, sample_motion, experiment_sequencer, development_metrics_bridge
 import chamber_ctl.subsystems.uuids as uuids
 from chamber_ctl.subsystems import source_controller, vacuum
+from chamber_ctl.subsystems import langmuir_controller
 
 
 def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
@@ -16,6 +17,7 @@ def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
     backend = Backend(backend)
     targets = {
         uuids.UUID_EXPOSURE_CONTROLLER: exposure_controller.main,
+        uuids.UUID_LANGMUIR_CONTROLLER: langmuir_controller.main,
         uuids.UUID_TARGET_CONTROLLER: target_controller.main,
         uuids.UUID_EUV_ACQUISITION_CONTROLLER: euv_acquisition_controller.main,
         uuids.UUID_LASER_CONTROLLER: laser.main,
@@ -28,6 +30,7 @@ def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
     }
     if backend == Backend.SIMULATION:
         targets.update({
+            uuids.UUID_LANGMUIR_CONTROLLER: partial(langmuir_controller.main, backend=Backend.SIMULATION),
             uuids.UUID_SOURCE_CONTROLLER: partial(
                 source_controller.main, backend=Backend.SIMULATION,
             ),

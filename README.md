@@ -866,3 +866,156 @@ controller and acknowledged back to vacuum; pressure startup gating remains
 deferred. Use the Vacuum tab for pressure controls and explicit fault clearing.
 After a fault ends a manual source run, use **Source OFF / cancel** to release
 that panel's previous session before requesting another **Source ON**.
+
+## Time-resolved Langmuir measurements
+
+The **Langmuir** tab starts an ordinary ECS experiment of type `langmuir`.
+Its controller claims its procedure, the source session, and (for hardware)
+the acquisition controller. It prepares the instruments with bias OFF, warms
+the source, permits EUV transmission, then steps the bias and records every
+triggered waveform. Photodiode pulse health is not required for this capture.
+Existing source interlocks and vacuum shutdown requests remain active.
+
+Defaults are −150 through +60 V inclusive in 1 V steps, 500 shots per bias,
+and 2 s settling after each bias change. The source transmits throughout the
+sweep: this measures EUV-induced plasma below the Zr filter. Completion,
+cancellation, or failure commands bias zero/output OFF and source OFF. Failed
+cleanup remains visible and blocks a new run until **Recover cleanup** succeeds.
+This does not resume or repeat an interrupted bias point.
+
+The Keithley current-limit field is blank by default. Blank means **read and
+preserve the instrument's existing voltage-source current limit**. The actual
+readback is saved with the data. An entered value explicitly changes it, in
+amperes. The driver preserves terminal selection and output-off mode, verifies
+native 2450 SCPI mode, and does not reconnect and replay a voltage after an
+uncertain command. Confirm the Keithley is using its native SCPI command set.
+
+Current and optional probe-voltage channels are independently selectable.
+Defaults use current CH2, voltage CH1, and a positive CH4 trigger. Set voltage
+channel to 0 to omit it. Probe ratios default to 50:1 and 10:1; resistance
+defaults to 1000 ohm. These ratios describe the wiring. The separate waveform
+scale factors describe conversion of exported volts: leave scale at 1 when
+the scope already applies probe attenuation, or use the external attenuation
+factor for digitizers reporting connector volts. Never multiply an already
+compensated scope waveform by its probe ratio a second time.
+
+Raw instrument voltages are saved unchanged. The optional analysis helper
+uses `I = current_sign * current_waveform_scale * Vdiff / sense_resistance_ohm`.
+The default sign is −1 for the SOP wiring (red differential lead on the SMU
+side, black on the probe side), giving positive collected ion current for a
+negative resistor drop. Verify the actual leads; changing the sign affects
+derived current, not raw waveforms. Acquisition timebase, pretrigger, trigger
+level/slope, and timeout are editable. Configure vertical scales, coupling,
+and probe recognition on the instrument before running; their readbacks are
+included in scope waveform metadata.
+
+### Acquisition services
+
+Update both `ipi-ecs` and `ipi-euv-acquisition` along with chamber-ctl. Generic
+finite-waveform transport, instrument adapters, and artifact storage live in
+the acquisition package (`C:\euvl\pitaya` in this checkout). The Langmuir
+controller does not use the acquisition GUI's publishers. Its protected DDS
+bridge uses the acquisition controller's existing TCP client when the selected
+endpoint matches; otherwise it connects to the explicitly selected service.
+
+For these local checkouts, install the three updated packages together in the
+Python environment used by the process computer:
+
+```powershell
+python -m pip install -e C:\euvl\ecs -e 'C:\euvl\pitaya[storage,visa]' -e C:\euvl\chamber-ctl
+```
+
+This change requires ipi-ecs 0.1.8 and ipi-euv-acquisition 0.1.8; the chamber
+package is 0.1.3. VISA also needs a working backend for the actual instrument
+connection, such as the installed NI-VISA runtime.
+
+For an MXO connected to the process computer, run the new service using the
+instrument's actual VISA resource and a persistent spool directory:
+
+```powershell
+python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-langmuir --visa-resource '<actual VISA resource>' --spool C:\euvl\langmuir-spool --control-port 11762 --artifact-port 11763
+```
+
+Select `mxo` in the Langmuir tab, enter that host/ports, optionally require the
+same source ID, and enter the Keithley's VISA resource. The scope and Keithley
+must be accessible to their respective processes through VISA. The standalone
+service defaults to 11762/11763, separate from the existing dose service.
+Restart the acquisition subsystem after updating it so the new protected
+waveform command is registered. Existing Windows DDS/logger services are reused.
+
+Siglent and Red Pitaya are selectable through their finite-waveform capable
+services. MXO and Siglent use segmented/sequence acquisitions and transfer each
+individual channel waveform. Red Pitaya reads both selected ADC channels from
+each trigger; it supports channels 1/2 and an external or ADC trigger, with
+hardware-supported decimation and buffer sizes. For example, 125 MS/s and a
+100 us window fit its 16384-sample buffer. The MXO default 100 MS/s is not a
+Red Pitaya rate. Invalid requested capabilities fail instead of resampling or
+silently dropping channels. The software adapters do not replace the external
+probes/amplifiers needed for that hardware.
+
+Use one acquisition daemon per instrument. For a Siglent already served by the
+existing daemon, use that daemon's new finite interface and stop/release the
+observer client before handing its control connection to Langmuir. The daemon
+rejects simultaneous continuous and finite capture and retains unacknowledged
+waveforms. Running two independent daemons against the same VISA instrument
+bypasses that transport ownership boundary.
+
+### Data and simulation
+
+Each run is an ordinary library record under `EUVL_PATH/datasets`, tagged
+`experiment=langmuir`. It contains `run.json`, the ECS lifecycle timeline,
+`langmuir_captures.jsonl`, `langmuir_result.json`, and uncompressed HDF5 resources
+of type `langmuir_waveforms`. Captures over 500 shots are transferred in batches
+while the bias remains fixed. No averaging, waveform decimation, or lossy
+compression is applied. Each file contains the full time axis, per-shot
+timestamps (with the adapter's timestamp basis documented in metadata), every
+selected channel, bias index/value/readback, current limit, probe configuration,
+and acquisition source/configuration. Partial completed shots are retained on
+timeout or cancellation. The remote spool is acknowledged only after durable
+local waveform and index writes.
+
+Existing generic experiment export includes these resources. A Python reader:
+
+```python
+from uuid import UUID
+from ipi_ecs.subsystems.experiment_controller import ExperimentReader
+from chamber_ctl.data.langmuir import iter_langmuir_waveforms
+from chamber_ctl.langmuir import probe_current_a
+
+reader = ExperimentReader(r'C:\path\to\datasets', 'langmuir', read_only=True)
+record = reader.get_run(UUID('your-run-uuid'))
+for batch in iter_langmuir_waveforms(record.get_record()):
+    times = batch.time_seconds
+    current = probe_current_a(batch, batch.metadata['probe_configuration'])
+    bias = batch.metadata['bias_v']
+reader.close()
+```
+
+The existing simulation workflow registers Langmuir with simulated bias and
+waveform providers and keeps the separate simulation library. It never falls
+back from a failed hardware connection into simulation. Short sweeps are useful
+for local tests; the default full sweep deliberately retains 105500 shots.
+Presets saved from the Langmuir tab also use the selected library.
+
+Hardware adapters have fake-instrument protocol tests and the complete workflow
+has simulator tests. Actual MXO/Keithley operation still needs a chamber test.
+An abrupt controller/process power loss cannot establish that the SMU received
+OFF; software cleanup confirmation only applies while its instrument connection
+is functioning. Retained remote artifacts survive client loss and require
+explicit recovery rather than automatic disposal.
+
+Each hardware capture also gets a durable entry in
+`langmuir_capture_intents.jsonl` **before** acquisition is requested. After a
+process interruption, identify the run UUID and capture UUID from that file and
+use the explicit import command below. It adopts that exact retained capture,
+checks its recorded bias association, saves its waveforms into the original run,
+then acknowledges the remote artifact. It never starts another acquisition or
+changes the original failed run into a successful one:
+
+```powershell
+python -m chamber_ctl.cli.langmuir_recovery --run-id <run-uuid> --capture-id <capture-uuid>
+```
+
+The acquisition controller and the original waveform service/spool must be
+available. Stop active acquisition first. Without a matching persisted intent,
+the import refuses to guess which bias produced the retained waveforms.

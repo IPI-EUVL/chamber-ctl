@@ -17,6 +17,7 @@ from chamber_ctl.gui.batch_controller import BatchControllerGUI
 from chamber_ctl.gui.laser_sync import LaserSyncTestGUI
 from chamber_ctl.gui.source_control import SourceControlGUI
 from chamber_ctl.gui.vacuum import VacuumControlGUI
+from chamber_ctl.gui.langmuir import LangmuirControllerGUI
 from chamber_ctl.gui.settings_presets import SettingsPresetsGUI
 from chamber_ctl.gui.sample_motion_gui import SampleMotionDDSClient, SampleStageControl
 from chamber_ctl.gui.target_motion import TargetControlGUI
@@ -357,6 +358,7 @@ class CentralGUI:
 		self.__build_experiments_tab()
 		self.__build_acquisition_tab()
 		self.__build_source_tab()
+		self.__build_langmuir_tab()
 		self.__build_batch_tab()
 		self.__build_settings_presets_tab()
 		self.__build_laser_sync_tab()
@@ -798,6 +800,15 @@ class CentralGUI:
 			self.__register_component("Source", comp, "close")
 		except Exception as exc:
 			self.__add_error_content(tab, "Source", exc)
+
+	def __build_langmuir_tab(self):
+		tab = ttk.Frame(self.__notebook)
+		self.__notebook.add(tab, text="Langmuir")
+		try:
+			component = LangmuirControllerGUI(tab, own_window=False, data_path=DEFAULT_DATA_PATH)
+			self.__register_component("Langmuir", component, "close")
+		except Exception as exc:
+			self.__add_error_content(tab, "Langmuir", exc)
 
 	def __build_laser_sync_tab(self):
 		tab = ttk.Frame(self.__notebook)

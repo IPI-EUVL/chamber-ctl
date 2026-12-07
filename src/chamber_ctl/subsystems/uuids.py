@@ -2,6 +2,7 @@ import uuid
 
 UUID_LIFECYCLE_MANAGER = uuid.uuid3(uuid.NAMESPACE_OID, "Lifecycle Manager")
 UUID_EXPOSURE_CONTROLLER = uuid.uuid3(uuid.NAMESPACE_OID, "Exposure Controller")
+UUID_LANGMUIR_CONTROLLER = uuid.uuid3(uuid.NAMESPACE_OID, "Langmuir Controller")
 UUID_OSCILLOSCOPE_CONTROLLER = uuid.uuid3(uuid.NAMESPACE_OID, "Oscilloscope Controller")
 UUID_EUV_ACQUISITION_CONTROLLER = uuid.uuid3(uuid.NAMESPACE_OID, "EUV Acquisition Controller")
 UUID_SAMPLE_MOTION_CONTROLLER = uuid.uuid3(uuid.NAMESPACE_OID, "Sample Motion Controller")

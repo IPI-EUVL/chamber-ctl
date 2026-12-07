@@ -1545,6 +1545,7 @@ def test_status_publisher_runs_while_control_worker_is_blocked(monkeypatch, tmp_
 
     subsystem._maintain_capture_connection = block_control_worker
     subsystem._process_ownership_cleanup = lambda: None
+    subsystem._waveforms = SimpleNamespace(process=lambda: None)
     subsystem._complete_pending_lifecycle_events = lambda: None
     subsystem._process_recovery_requests = lambda: None
     subsystem._process_control_requests = lambda: None

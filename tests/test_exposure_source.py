@@ -255,7 +255,7 @@ def test_old_run_cleanup_cannot_withdraw_new_run_permission(source_fixture):
     wait(f.source.prepare(second))
     wait(f.source.start(second))
     commands = len(f.commands)
-    wait(f.source.cleanup(first), error="earlier exposure run")
+    wait(f.source.cleanup(first), error="earlier source run")
     assert len(f.commands) == commands
     assert f.source._permit_run == str(second.get_uuid()) and f.state["beam_permitted"]
 

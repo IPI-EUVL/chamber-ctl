@@ -1,0 +1,269 @@
+import json
+import threading
+import time
+import uuid
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from euv_acquisition.waveforms import SimulatedWaveformSource, WaveformCaptureError
+from ipi_ecs.dds.magics import EVENT_OK
+from ipi_ecs.db.db_library import Library
+from ipi_ecs.subsystems.experiment_controller import ExperimentReader
+from chamber_ctl.langmuir import LangmuirSettings, probe_current_a, probe_voltage_v
+from chamber_ctl.langmuir_bias import SimulatedBiasProvider
+from chamber_ctl.langmuir_runtime import LangmuirSweep
+from chamber_ctl.data.langmuir import LangmuirRecorder, iter_langmuir_waveforms
+
+
+def settings(**kwargs):
+    value = LangmuirSettings()
+    value.data.update(source_kind="simulated", bias_start_v=-1., bias_stop_v=1., bias_step_v=1.,
+                      captures_per_bias=3, settle_seconds=0., sample_rate_hz=10000.,
+                      window_seconds=.01, pretrigger_seconds=.001)
+    value.data.update(kwargs)
+    return value
+
+
+def run(value):
+    return SimpleNamespace(get_uuid=lambda: uuid.UUID(int=2), get_settings=lambda: value)
+
+
+def wait(operation, *, error=None):
+    deadline = time.monotonic() + 3
+    while operation.is_in_progress() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert not operation.is_in_progress()
+    if error:
+        assert error in operation.get_reason().decode()
+    else:
+        assert operation.get_event_state() == EVENT_OK, operation.get_reason()
+
+
+class Recorder:
+    def __init__(self, *_args):
+        self.batches = []
+        self.closed = False
+        self.fail = False
+
+    def append(self, batch, **metadata):
+        if self.fail:
+            raise OSError("disk full")
+        self.batches.append((batch, metadata))
+
+    def finish(self, *args):
+        self.result = args
+
+    def close(self):
+        self.closed = True
+
+
+def fixture(value=None, capture_factory=None, bias=None):
+    value = value or settings()
+    recorder = Recorder()
+    bias = bias or SimulatedBiasProvider()
+    sweep = LangmuirSweep("unused", lambda: bias,
+        capture_factory or (lambda config: SimulatedWaveformSource(config.capture_config())),
+        simulated=True, recorder_factory=lambda *_a: recorder)
+    state = run(value)
+    return sweep, state, recorder, bias
+
+
+def test_inclusive_default_and_descending_bias():
+    value = LangmuirSettings()
+    biases = value.bias_voltages()
+    assert len(biases) == 211 and biases[0] == -150 and biases[-1] == 60
+    assert settings(bias_start_v=.3, bias_stop_v=-.3, bias_step_v=-.1).bias_voltages() == (.3, .2, .1, 0., -.1, -.2, -.3)
+    assert value.current_limit_a is None
+
+
+@pytest.mark.parametrize("changes", [dict(bias_step_v=0), dict(bias_step_v=-1),
+    dict(bias_start_v=-201), dict(current_channel=1, voltage_channel=1),
+    dict(sense_resistance_ohm=0), dict(current_sign=0), dict(captures_per_bias=0),
+    dict(settle_seconds=float('nan')), dict(current_limit_a="nan"), dict(bias_step_v=.3)])
+def test_invalid_settings_rejected_before_hardware(changes):
+    with pytest.raises(ValueError):
+        settings(**changes).validate(simulated=True)
+
+
+def test_hardware_and_simulation_are_explicit():
+    with pytest.raises(ValueError, match="backend"):
+        settings().validate(simulated=False)
+    with pytest.raises(ValueError, match="VISA"):
+        settings(source_kind="mxo").validate(simulated=False)
+
+
+def test_complete_sweep_preserves_every_channel_and_shot():
+    sweep, state, recorder, bias = fixture()
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    assert sweep.completed_run(state)[0]
+    assert sweep.snapshot()["captured"] == 9
+    assert [(meta["bias_v"], batch.count) for batch, meta in recorder.batches] == [(-1,3),(0,3),(1,3)]
+    assert all(set(batch.channels) == {1,2} for batch, _ in recorder.batches)
+    assert sweep.snapshot()["output_off_confirmed"]
+    wait(sweep.cleanup(state))
+    assert recorder.closed and recorder.result[0] == "completed"
+
+
+def test_cancel_while_settling_turns_bias_off_without_capture():
+    sweep, state, recorder, _bias = fixture(settings(settle_seconds=30))
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep.request_stop()
+    wait(sweep.stop(state))
+    wait(sweep.cleanup(state))
+    assert not recorder.batches
+    assert recorder.result[0] == "cancelled"
+    assert sweep.snapshot()["output_off_confirmed"]
+
+
+def test_partial_capture_is_saved_before_failure_and_acknowledgement():
+    ordering = []
+    class Partial(SimulatedWaveformSource):
+        def capture(self, count, cancel_event):
+            batch = super().capture(2, cancel_event)
+            raise WaveformCaptureError("trigger timeout", batch)
+        def acknowledge(self):
+            ordering.append("ack")
+    sweep, state, recorder, _bias = fixture(capture_factory=lambda s: Partial(s.capture_config()))
+    original = recorder.append
+    def append(*a, **kw):
+        ordering.append("save")
+        original(*a, **kw)
+    recorder.append = append
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    assert "trigger timeout" in sweep.error
+    assert sweep.snapshot()["captured"] == 2
+    assert ordering == ["save", "ack"]
+    wait(sweep.cleanup(state))
+    assert recorder.result[0] == "failed"
+
+
+def test_failed_persistence_retains_batch_until_recovery():
+    acknowledged = []
+    class Capture(SimulatedWaveformSource):
+        def acknowledge(self): acknowledged.append(True)
+    sweep, state, recorder, _bias = fixture(capture_factory=lambda s: Capture(s.capture_config()))
+    recorder.fail = True
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    assert "disk full" in sweep.error and not acknowledged
+    wait(sweep.cleanup(state), error="disk full")
+    assert sweep.snapshot()["recovery_required"] and sweep._pending is not None
+    recorder.fail = False
+    wait(sweep.cleanup(state))
+    assert acknowledged == [True] and len(recorder.batches) == 1
+
+
+def test_bias_off_failure_latches_recovery():
+    class Bias(SimulatedBiasProvider):
+        fail_off = False
+        def output_off(self):
+            if self.fail_off: raise RuntimeError("OFF timeout")
+            super().output_off()
+    bias = Bias()
+    sweep, state, recorder, _bias = fixture(bias=bias)
+    wait(sweep.prepare(state))
+    bias.fail_off = True
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    assert sweep.snapshot()["recovery_required"]
+    wait(sweep.cleanup(state), error="OFF timeout")
+    bias.fail_off = False
+    wait(sweep.cleanup(state))
+    assert sweep.snapshot()["output_off_confirmed"]
+
+
+def test_reporting_failure_cannot_prevent_saving_or_bias_off():
+    sweep, state, recorder, _bias = fixture()
+    def failed(*_a, **_kw):
+        raise ConnectionError("reporting unavailable")
+    sweep.publish = sweep.log = failed
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    wait(sweep.cleanup(state))
+    assert sweep.snapshot()["output_off_confirmed"]
+    assert len(recorder.batches) == 3
+
+
+def test_configurable_polarity_and_scaling_leave_raw_unchanged():
+    config = settings()
+    source = SimulatedWaveformSource(config.capture_config())
+    source.open()
+    batch = source.capture(2, threading.Event())
+    original = batch.channels[2].copy()
+    np.testing.assert_allclose(probe_current_a(batch, config), -original / 1000)
+    config.data.update(current_sign=1, current_waveform_scale=50., voltage_waveform_scale=10.)
+    np.testing.assert_allclose(probe_current_a(batch, config), original * 50 / 1000)
+    np.testing.assert_allclose(probe_voltage_v(batch, config), batch.channels[1] * 10)
+    np.testing.assert_array_equal(batch.channels[2], original)
+
+
+def test_library_waveforms_round_trip_without_compression(tmp_path):
+    import h5py
+    config = settings()
+    library = Library(str(tmp_path))
+    entry = library.create_entry("Probe test", "")
+    entry.set_tag("experiment", "langmuir")
+    entry.set_tag("run", uuid.UUID(int=2).hex)
+    from ipi_ecs.subsystems.experiment_controller import RunState
+    with entry.resource("run.json", "run_state", "w") as output:
+        output.write(RunState("langmuir", config, uuid.UUID(int=2)).encode())
+    with entry.resource("metadata.json", "metadata", "w") as output:
+        json.dump(dict(version=1, created_at=time.time(), event_uuid=str(uuid.uuid4())), output)
+    library.close()
+    source = SimulatedWaveformSource(config.capture_config())
+    source.open()
+    batch = source.capture(3, threading.Event())
+    recorder = LangmuirRecorder(tmp_path, uuid.UUID(int=2), config)
+    filename = recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
+                               requested_count=3, bias_readback={"current_limit_a":.001})
+    assert recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
+                           requested_count=3, bias_readback={"current_limit_a":.001}) == filename
+    assert len((recorder.directory / "langmuir_captures.jsonl").read_text().splitlines()) == 1
+    saved = list(iter_langmuir_waveforms(recorder.entry))
+    assert len(saved) == 1 and saved[0].count == 3
+    for channel in batch.channels:
+        np.testing.assert_array_equal(saved[0].channels[channel], batch.channels[channel])
+    assert saved[0].metadata["probe_configuration"]["sense_resistance_ohm"] == 1000
+    with h5py.File(recorder.directory / filename, "r") as data:
+        assert data["channels/2"].compression is None
+    capture_id = uuid.uuid4()
+    metadata = dict(bias_index=1, bias_v=0., shot_start=0, requested_count=3,
+                    bias_readback={"current_limit_a": .001})
+    recorder.record_intent(capture_id, **metadata)
+    recorder.close()
+
+    from chamber_ctl.cli.langmuir_recovery import recovery_context, recover_capture
+    recovered_settings, intent = recovery_context(tmp_path, uuid.UUID(int=2), capture_id)
+    assert recovered_settings.data == config.data and intent == metadata
+    with pytest.raises(ValueError, match="intent"):
+        recovery_context(tmp_path, uuid.UUID(int=2), uuid.uuid4())
+    from dataclasses import replace
+    retained = replace(batch, metadata=dict(batch.metadata, capture_id=str(capture_id)))
+    calls = []
+    class Recovery:
+        recovery_status = {"state": "failed", "error": "controller disconnected"}
+        def open(self, **kwargs):
+            assert kwargs["recovery_capture_id"] == capture_id
+            calls.append("adopt")
+        def fetch_recovery(self): return retained
+        def recover(self): calls.append("recover")
+        def acknowledge(self):
+            reader = ExperimentReader(str(tmp_path), "langmuir")
+            try:
+                saved = list(iter_langmuir_waveforms(reader.get_run(uuid.UUID(int=2)).get_record()))
+                assert len(saved) == 2
+            finally:
+                reader.close()
+            calls.append("ack")
+        def close(self): calls.append("close")
+    assert recover_capture(tmp_path, uuid.UUID(int=2), capture_id, lambda _s: Recovery()) == 3
+    assert calls == ["adopt", "recover", "ack", "close"]
