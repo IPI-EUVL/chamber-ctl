@@ -4,17 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ipi-chamber-ctl"
-version = "0.1.3"
+version = "0.1.4"
 description = "IPI EUVL chamber control system"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "pyserial>=3.5,<4",
-  "ipi-ecs>=0.1.8",
+  "ipi-ecs>=0.1.9",
   "prompt_toolkit>=3.0",
   "numpy>=2.4.0",
   "h5py>=3.11",
-  "ipi-euv-acquisition>=0.1.8",
+  "ipi-euv-acquisition>=0.1.9",
   "matplotlib>=3.8",
   "plotly>=5.24",
   "portalocker>=4.1,<5",

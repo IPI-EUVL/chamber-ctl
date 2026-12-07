@@ -925,20 +925,34 @@ Python environment used by the process computer:
 python -m pip install -e C:\euvl\ecs -e 'C:\euvl\pitaya[storage,visa]' -e C:\euvl\chamber-ctl
 ```
 
-This change requires ipi-ecs 0.1.8 and ipi-euv-acquisition 0.1.8; the chamber
-package is 0.1.3. VISA also needs a working backend for the actual instrument
+This change requires ipi-ecs 0.1.9 and ipi-euv-acquisition 0.1.9; the chamber
+package is 0.1.4. VISA also needs a working backend for the actual instrument
 connection, such as the installed NI-VISA runtime.
 
-For an MXO connected to the process computer, run the new service using the
-instrument's actual VISA resource and a persistent spool directory:
+For an MXO connected to the process computer, run the waveform service with a
+persistent spool directory. The instrument can be selected from the GUI:
 
 ```powershell
-python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-langmuir --visa-resource '<actual VISA resource>' --spool C:\euvl\langmuir-spool --control-port 11762 --artifact-port 11763
+python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-langmuir --spool C:\euvl\langmuir-spool --control-port 11762 --artifact-port 11763
 ```
 
-Select `mxo` in the Langmuir tab, enter that host/ports, optionally require the
-same source ID, and enter the Keithley's VISA resource. The scope and Keithley
-must be accessible to their respective processes through VISA. The standalone
+Select `mxo` in the Langmuir tab, enter that host/ports, and optionally require
+the same source ID. Click **Discover** beside the Keithley and scope fields,
+then select the intended instruments from their dropdowns. Keithley discovery
+runs on the Langmuir controller's computer; scope discovery runs on the selected
+acquisition server. Discovery enumerates VISA resources without querying or
+changing instrument settings. It runs asynchronously, reports its host and
+errors, and is unavailable during acquisition or instrument cleanup. Manual
+entry remains available for resources the installed VISA backend cannot discover.
+
+Selecting a scope in the form takes effect when the run acquires acquisition
+ownership. A blank scope field preserves the service's existing selection;
+`--visa-resource` remains an optional way to configure it at startup. Standalone
+scope services remember selection in their spool directory. A fixed Siglent
+pulse service continues to use its startup instrument for both capture modes.
+Retained captures must be recovered before selecting another scope.
+
+The scope and Keithley must be accessible to their respective processes through VISA. The standalone
 service defaults to 11762/11763, separate from the existing dose service.
 Restart the acquisition subsystem after updating it so the new protected
 waveform command is registered. Existing Windows DDS/logger services are reused.

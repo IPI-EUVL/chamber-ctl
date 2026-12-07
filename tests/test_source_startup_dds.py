@@ -198,3 +198,24 @@ def test_stop_during_inflight_on_waits_for_drain_and_allows_explicit_retry(start
     assert devices.on_count == 2
     assert Outcome(interface.stop()).wait().error is None
     assert_released(bus, interface)
+
+
+def test_completed_manual_source_run_can_start_again_in_same_panel(startup_stack):
+    bus, devices, source, interface = startup_stack
+    devices.finite_seconds, devices.settle_seconds = None, 0.0
+    sessions = []
+    for expected_count in (1, 2):
+        started = Outcome(interface.start()).wait()
+        assert started.error is None, started.error
+        sessions.append(interface.snapshot()["session_id"])
+        assert devices.on_count == expected_count
+        assert source.get_status()["state"] == "ready"
+        stopped = Outcome(interface.stop()).wait()
+        assert stopped.error is None, stopped.error
+        assert_released(bus, interface)
+        if expected_count == 1:
+            # The GUI stays connected while idle. Its requester-only resource
+            # client must not declare DDS lost merely because no claims need
+            # renewing between source runs.
+            time.sleep(26)
+    assert sessions[0] != sessions[1]

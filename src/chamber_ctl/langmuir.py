@@ -18,6 +18,7 @@ class LangmuirSettings(RunSettings):
             smu_resource="", current_limit_a="",
             source_kind="mxo", source_id="", acquisition_host="127.0.0.1",
             acquisition_control_port=11762, acquisition_artifact_port=11763,
+            acquisition_visa_resource="",
             current_channel=2, voltage_channel=1, trigger_channel="4",
             current_probe_ratio=50.0, voltage_probe_ratio=10.0,
             current_waveform_scale=1.0, voltage_waveform_scale=1.0,

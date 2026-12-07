@@ -16,6 +16,7 @@ from chamber_ctl.gui.langmuir import (
     waveform_storage_text,
 )
 from chamber_ctl.langmuir import LangmuirSettings
+from chamber_ctl.subsystems.uuids import UUID_EUV_ACQUISITION_CONTROLLER, UUID_LANGMUIR_CONTROLLER
 
 
 class Transaction:
@@ -32,6 +33,7 @@ class Transaction:
 class Event:
     def __init__(self, state=magics.EVENT_OK, result=b"", pending=False):
         self.state, self.result, self.pending = state, result, pending
+        self.cancelled = False
 
     def is_in_progress(self):
         return self.pending
@@ -41,6 +43,9 @@ class Event:
 
     def get_result(self, _target):
         return self.result
+
+    def cancel(self, _reason):
+        self.cancelled = True
 
 
 class Interface:
@@ -85,6 +90,8 @@ class Status:
         self.value = dict(connected=True, backend="simulation", state="idle")
         self.closed = False
         self.recovered = 0
+        self.discoveries = []
+        self.discovery_result = Event(pending=True)
 
     def snapshot(self):
         return dict(self.value)
@@ -95,6 +102,10 @@ class Status:
 
     def close(self):
         self.closed = True
+
+    def discover_instruments(self, kind, settings):
+        self.discoveries.append((kind, dict(settings.data)))
+        return self.discovery_result
 
 
 @pytest.fixture(scope="module")
@@ -294,3 +305,169 @@ def test_status_interface_ignores_bad_payload_and_marks_old_data_stale():
     assert interface.snapshot()["connected"]
     interface._received -= 6
     assert not interface.snapshot()["connected"]
+
+
+def hardware_discovery(gui, kind="scope"):
+    app, _, interface, status = gui
+    status.value.update(backend="hardware")
+    app._values["source_kind"].set("mxo")
+    app._tick()
+    app._discover(kind)
+    return app, interface, status
+
+
+def discovery_response(resources, *, selected=None, supported=True, host="PROCESS-PC"):
+    return json.dumps(dict(resources=resources, selected_resource=selected,
+                           selection_supported=supported, host=host)).encode()
+
+
+@pytest.mark.parametrize("kind,field", [("smu", "smu_resource"), ("scope", "acquisition_visa_resource")])
+def test_discovery_populates_editable_choices_without_selecting_an_instrument(gui, kind, field):
+    app, interface, status = hardware_discovery(gui, kind)
+    resources = ["USB0::KEITHLEY::2450::INSTR", "TCPIP0::scope::INSTR"]
+    status.discovery_result.result = discovery_response(resources)
+    status.discovery_result.pending = False
+    app._tick()
+    assert tuple(app._visa_choices[kind]["values"]) == tuple(resources)
+    assert str(app._visa_choices[kind]["state"]) == "normal"
+    assert app._values[field].get() == ""
+    assert "PROCESS-PC" in app._feedback_text
+    assert "Select the intended instrument" in app._feedback_text
+    assert not interface.writes and not interface.starts
+    app._values[field].set(resources[0])
+    assert app._settings().data[field] == resources[0]
+
+
+def test_scope_discovery_retains_fixed_service_selection_without_overwriting_form(gui):
+    app, _, status = hardware_discovery(gui)
+    status.discovery_result.result = discovery_response([], selected="TCPIP0::configured::INSTR", supported=False)
+    status.discovery_result.pending = False
+    app._poll_discovery()
+    assert tuple(app._visa_choices["scope"]["values"]) == ("TCPIP0::configured::INSTR",)
+    assert app._values["acquisition_visa_resource"].get() == ""
+    assert "No VISA instruments" in app._feedback_text
+    assert "uses its configured scope" in app._feedback_text
+
+
+def test_discovery_keeps_pending_scan_responsive_and_blocks_start_or_preset_load(gui):
+    app, interface, status = hardware_discovery(gui)
+    app._tick()
+    assert str(app._start_button["state"]) == "disabled"
+    assert str(app._stop_button["state"]) == "normal"
+    assert all(str(button["state"]) == "disabled" for button in app._discovery_buttons.values())
+    assert all(str(entry["state"]) == "disabled" for entry, _ in app._entries)
+    app._start()
+    assert "request is already in progress" in app._feedback_text
+    called = []
+    app._preset_job("Load", lambda: called.append(True))
+    assert not called and not app._preset_busy
+    app._stop()
+    assert interface.stops == 1 and not interface.starts
+    assert len(status.discoveries) == 1
+
+
+def test_discovery_error_and_empty_reply_are_visible_without_changing_manual_selection(gui):
+    app, _, _, status = gui
+    app._values["smu_resource"].set("USB0::previous::INSTR")
+    app, _, status = hardware_discovery(gui, "smu")
+    status.discovery_result.pending = False
+    status.discovery_result.state = magics.EVENT_REJ
+    status.discovery_result.result = b"VISA library is unavailable on PROCESS-PC"
+    app._poll_discovery()
+    assert "VISA library is unavailable" in app._feedback_text
+    assert app._values["smu_resource"].get() == "USB0::previous::INSTR"
+    status.discovery_result = Event(result=discovery_response([]))
+    app._discover("smu")
+    app._poll_discovery()
+    assert "No VISA instruments" in app._feedback_text
+    assert app._values["smu_resource"].get() == "USB0::previous::INSTR"
+    assert not app._visa_choices["smu"]["values"]
+
+
+def test_discovery_timeout_cancels_request_and_ignores_a_late_success(gui):
+    app, _, status = hardware_discovery(gui)
+    kind, handle, target, _, context = app._discovery
+    app._discovery = (kind, handle, target, time.monotonic() - 26, context)
+    app._poll_discovery()
+    assert status.discovery_result.cancelled
+    assert app._discovery is None and "timed out" in app._feedback_text
+    status.discovery_result.pending = False
+    status.discovery_result.result = discovery_response(["USB0::late::INSTR"])
+    app._poll_discovery()
+    assert not app._visa_choices["scope"]["values"]
+
+
+def test_changing_acquisition_endpoint_discards_inflight_discovery(gui):
+    app, _, status = hardware_discovery(gui)
+    app._values["acquisition_host"].set("another-server")
+    status.discovery_result.pending = False
+    status.discovery_result.result = discovery_response(["USB0::old-server::INSTR"])
+    app._poll_discovery()
+    assert status.discovery_result.cancelled and app._discovery is None
+    assert not app._visa_choices["scope"]["values"]
+    assert "discover again" in app._feedback_text
+
+
+def test_close_cancels_discovery_without_waiting_for_service(gui):
+    app, _, status = hardware_discovery(gui, "smu")
+    app.close()
+    assert status.discovery_result.cancelled and app._discovery is None
+    status.discovery_result.pending = False
+    status.discovery_result.result = discovery_response(["USB0::late::INSTR"])
+    app._poll_discovery()
+    assert not app._visa_choices["smu"]["values"]
+
+
+@pytest.mark.parametrize("condition", ["simulation", "active", "recovery", "automation", "disconnected"])
+def test_discovery_does_not_dispatch_when_hardware_controls_are_unavailable(gui, condition):
+    app, _, interface, status = gui
+    status.value["backend"] = "simulation" if condition == "simulation" else "hardware"
+    interface.active = condition == "active"
+    interface.owner = "Other activity" if condition == "automation" else None
+    status.value["recovery_required"] = condition == "recovery"
+    status.value["connected"] = condition != "disconnected"
+    app._values["source_kind"].set("mxo")
+    app._tick()
+    app._discover("smu")
+    assert not status.discoveries
+    assert str(app._discovery_buttons["smu"]["state"]) == "disabled"
+
+
+def test_discovery_uses_dedicated_publishers_and_targets_instrument_hosts():
+    class Provider:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, payload, targets):
+            self.calls.append((json.loads(payload), targets))
+            return "event"
+
+    interface = object.__new__(LangmuirStatusInterface)
+    smu, scope = Provider(), Provider()
+    interface._discovery_providers = {"smu": smu, "scope": scope}
+    settings = LangmuirSettings()
+    settings.data.update(acquisition_host="scope-pc", acquisition_control_port=12345,
+                         acquisition_artifact_port=12346)
+    assert interface.discover_instruments("smu", settings) == "event"
+    assert smu.calls == [({}, [UUID_LANGMUIR_CONTROLLER])]
+    assert interface.discover_instruments("scope", settings) == "event"
+    assert scope.calls == [(dict(host="scope-pc", control_port=12345, artifact_port=12346,
+                                source_kind="mxo"), [UUID_EUV_ACQUISITION_CONTROLLER])]
+
+
+@pytest.mark.parametrize("response", [b"not json", b"[]", b'{"resources": "USB0::wrong::INSTR"}'])
+def test_malformed_discovery_reply_is_visible_and_does_not_change_choices(gui, response):
+    app, _, status = hardware_discovery(gui)
+    status.discovery_result.pending = False
+    status.discovery_result.result = response
+    app._poll_discovery()
+    assert app._discovery is None
+    assert "VISA discovery failed" in app._feedback_text
+    assert not app._visa_choices["scope"]["values"]
+
+
+def test_smu_discovery_does_not_require_a_complete_sweep_form(gui):
+    app, _, _, status = gui
+    app._values["bias_start_v"].set("-")
+    app, _, status = hardware_discovery(gui, "smu")
+    assert len(status.discoveries) == 1

@@ -51,6 +51,7 @@ class OwnedWaveformSource:
         self._command("open", host=value["acquisition_host"],
             control_port=value["acquisition_control_port"], artifact_port=value["acquisition_artifact_port"],
             source_kind=value["source_kind"], source_id=value["source_id"],
+            visa_resource=value["acquisition_visa_resource"],
             recovery_capture_id=recovery_capture_id)
         self.capture_id = None if recovery_capture_id is None else str(uuid.UUID(str(recovery_capture_id)))
         self._opened = True

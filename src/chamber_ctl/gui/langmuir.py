@@ -18,7 +18,7 @@ from ipi_ecs.gui.experiment_controller_gui import ExperimentInterface
 
 from chamber_ctl import ECS_IP
 from chamber_ctl.langmuir import LangmuirSettings
-from chamber_ctl.subsystems.uuids import UUID_LANGMUIR_CONTROLLER
+from chamber_ctl.subsystems.uuids import UUID_EUV_ACQUISITION_CONTROLLER, UUID_LANGMUIR_CONTROLLER
 
 
 FIELD_GROUPS = (
@@ -35,6 +35,7 @@ FIELD_GROUPS = (
         ("source_kind", "Acquisition source"), ("source_id", "Expected source ID (optional)"),
         ("acquisition_host", "Acquisition server host"),
         ("acquisition_control_port", "Control port"), ("acquisition_artifact_port", "Waveform port"),
+        ("acquisition_visa_resource", "Scope VISA resource (blank keeps service selection)"),
         ("capture_timeout_seconds", "Capture timeout (s)"),
     )),
     ("Probe channels and conversion", (
@@ -100,6 +101,7 @@ class LangmuirStatusInterface:
         self._snapshot = {}
         self._received = 0.0
         self._recovery = None
+        self._discovery_providers = {}
         self._registered = False
         self._client = client.DDSClient(uuid.uuid4(), ip=ECS_IP)
         self._client.when_ready().then(self._ready)
@@ -117,6 +119,10 @@ class LangmuirStatusInterface:
         if initial is not None:
             initial.then(self._receive).catch(lambda *_args, **_kwargs: None)
         self._recovery = handle.add_event_provider(b"recover_langmuir")
+        self._discovery_providers = {
+            "smu": handle.add_event_provider(b"discover_langmuir_instruments"),
+            "scope": handle.add_event_provider(b"discover_waveform_instruments"),
+        }
 
     def _receive(self, value):
         try:
@@ -136,6 +142,19 @@ class LangmuirStatusInterface:
 
     def recover(self):
         return None if self._recovery is None else self._recovery.call(b"", [UUID_LANGMUIR_CONTROLLER])
+
+    def discover_instruments(self, kind, settings):
+        if kind not in ("smu", "scope"):
+            raise ValueError("Select Keithley or scope discovery.")
+        provider = self._discovery_providers.get(kind)
+        if provider is None:
+            return None
+        value = settings.data
+        payload = {} if kind == "smu" else dict(host=value["acquisition_host"],
+            control_port=value["acquisition_control_port"], artifact_port=value["acquisition_artifact_port"],
+            source_kind=value["source_kind"])
+        target = UUID_LANGMUIR_CONTROLLER if kind == "smu" else UUID_EUV_ACQUISITION_CONTROLLER
+        return provider.call(json.dumps(payload).encode(), [target])
 
     def close(self):
         self._client.close()
@@ -199,6 +218,9 @@ class LangmuirControllerGUI:
         self._backend_initialized = False
         self._values = {}
         self._entries = []
+        self._visa_choices = {}
+        self._discovery_buttons = {}
+        self._discovery = None
         self._apply_queue = deque()
         self._setting_handle = None
         self._setting_key = None
@@ -263,12 +285,20 @@ class LangmuirControllerGUI:
                     "trigger_slope": ("positive", "negative"), "current_sign": ("-1", "1"),
                     "trigger_channel": ("1", "2", "3", "4", "external"),
                 }.get(key)
-                entry = (ttk.Combobox(group, textvariable=variable, values=choices, state="readonly")
-                         if choices else ttk.Entry(group, textvariable=variable))
+                discovery_kind = {"smu_resource": "smu", "acquisition_visa_resource": "scope"}.get(key)
+                if discovery_kind:
+                    entry = ttk.Combobox(group, textvariable=variable, values=(), state=tk.NORMAL)
+                    self._visa_choices[discovery_kind] = entry
+                    button = ttk.Button(group, text="Discover", command=lambda kind=discovery_kind: self._discover(kind))
+                    button.grid(row=row, column=2, padx=(8, 0), pady=3)
+                    self._discovery_buttons[discovery_kind] = button
+                else:
+                    entry = (ttk.Combobox(group, textvariable=variable, values=choices, state="readonly")
+                             if choices else ttk.Entry(group, textvariable=variable))
                 entry.grid(row=row, column=1, sticky="ew", pady=3)
                 entry.bind("<MouseWheel>", self._wheel)
                 entry.bind("<FocusIn>", self._focus_field)
-                variable.trace_add("write", lambda *_args: self._edited())
+                variable.trace_add("write", lambda *_args, key=key: self._edited(key))
                 self._entries.append((entry, choices is not None))
             if title == "Probe channels and conversion":
                 ttk.Label(group, text=("All instrument voltage waveforms are saved unchanged. Probe ratios describe the wiring. "
@@ -279,7 +309,7 @@ class LangmuirControllerGUI:
                 self._estimate_label = ttk.Label(group, text=waveform_storage_text(settings), wraplength=780)
                 self._estimate_label.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
             if title == "Acquisition source":
-                ttk.Label(group, text="Host and ports select the waveform acquisition server. Its backend selects the physical instrument.",
+                ttk.Label(group, text="Discover lists VISA instruments on the selected acquisition server. Select a scope before starting, or leave its resource blank to keep the service's current instrument.",
                           wraplength=780).grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
         presets = ttk.LabelFrame(body, text="Library presets", padding=10)
         presets.grid(row=len(FIELD_GROUPS), column=0, sticky="ew")
@@ -299,8 +329,12 @@ class LangmuirControllerGUI:
         outer.bind("<Configure>", lambda event: [label.configure(wraplength=max(300, event.width - 24))
                    for label in (self._status_label, self._feedback, self._run_label)])
 
-    def _edited(self):
+    def _edited(self, key=None):
         self._form_edited = True
+        if key in ("source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port"):
+            choice = self._visa_choices.get("scope")
+            if choice is not None:
+                choice.configure(values=())
         if hasattr(self, "_estimate_label"):
             try:
                 text = waveform_storage_text(self._settings())
@@ -335,7 +369,7 @@ class LangmuirControllerGUI:
 
     def _start(self):
         try:
-            if self._apply_queue or self._setting_handle is not None or self._events or self._preset_busy:
+            if self._apply_queue or self._setting_handle is not None or self._events or self._preset_busy or self._discovery:
                 raise ValueError("A request is already in progress.")
             if not self._snapshot.get("connected"):
                 raise ValueError("Langmuir controller status is unavailable or stale.")
@@ -363,6 +397,89 @@ class LangmuirControllerGUI:
 
     def _recover(self):
         self._event("Recovery", self._status_interface.recover)
+
+    def _discovery_context(self, kind):
+        keys = ("smu_resource",) if kind == "smu" else (
+            "source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port",
+            "acquisition_visa_resource")
+        return tuple(self._values[key].get() for key in keys)
+
+    def _discover(self, kind):
+        try:
+            if self._closed:
+                return
+            if (self._discovery or self._apply_queue or self._setting_handle is not None or self._events
+                    or self._preset_busy or self._interface.get_experiment_uuid() is not None):
+                raise ValueError("Finish the current request or run before discovering instruments.")
+            if not self._snapshot.get("connected"):
+                raise ValueError("Langmuir controller is unavailable or stale.")
+            if self._snapshot.get("backend") != "hardware":
+                raise ValueError("VISA discovery is available in hardware mode.")
+            if self._snapshot.get("recovery_required") or self._interface.get_automation_owner() is not None:
+                raise ValueError("Finish recovery or release automation before discovering instruments.")
+            if kind not in ("smu", "scope"):
+                raise ValueError("Select Keithley or scope discovery.")
+            if kind == "scope" and self._values["source_kind"].get() not in ("mxo", "siglent"):
+                raise ValueError("VISA scope discovery is available for MXO and Siglent.")
+            keys = () if kind == "smu" else (
+                "source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port")
+            settings = settings_from_fields({key: self._values[key].get() for key in keys})
+            handle = self._status_interface.discover_instruments(kind, settings)
+            if handle is None:
+                raise ValueError("Controller is not connected; discovery was not sent.")
+            target = UUID_LANGMUIR_CONTROLLER if kind == "smu" else UUID_EUV_ACQUISITION_CONTROLLER
+            self._discovery = (kind, handle, target, time.monotonic(), self._discovery_context(kind))
+            location = "the Langmuir controller" if kind == "smu" else settings.data["acquisition_host"]
+            self._show_message(f"Discovering VISA instruments on {location}...")
+        except Exception as exc:
+            self._show_error(f"VISA discovery failed: {exc}")
+
+    def _cancel_discovery(self):
+        request, self._discovery = self._discovery, None
+        if request is not None:
+            try:
+                request[1].cancel(b"VISA discovery cancelled.")
+            except Exception:
+                pass
+
+    def _poll_discovery(self):
+        if self._closed or self._discovery is None:
+            return
+        kind, handle, target, started, context = self._discovery
+        if context != self._discovery_context(kind):
+            self._cancel_discovery()
+            self._show_message("Discovery selection changed; discover again for the current settings.")
+            return
+        if time.monotonic() - started >= 25:
+            self._cancel_discovery()
+            self._show_error("VISA discovery timed out. Check the controller/service connection and VISA installation, then retry.")
+            return
+        if handle.is_in_progress():
+            return
+        self._discovery = None
+        try:
+            value = handle.get_result(target)
+            if handle.get_state(target) != magics.EVENT_OK:
+                reason = value.decode(errors="replace") if isinstance(value, bytes) else str(value or "No discovery response.")
+                raise ValueError(reason)
+            result = json.loads(bytes(value) if isinstance(value, list) else value)
+            resources = result.get("resources")
+            selected, host = result.get("selected_resource"), result.get("host")
+            if (not isinstance(resources, list) or any(not isinstance(item, str) or not item for item in resources)
+                    or (selected is not None and not isinstance(selected, str)) or not isinstance(host, str)
+                    or not isinstance(result.get("selection_supported"), bool)):
+                raise ValueError("Controller returned an invalid VISA discovery response.")
+            options = list(dict.fromkeys(resources + ([selected] if selected else [])))
+            self._visa_choices[kind].configure(values=tuple(options))
+            text = (f"Found {len(resources)} VISA instruments on {host}. Select the intended instrument from the list."
+                    if resources else f"No VISA instruments discovered on {host}. Check the connection and VISA backend; manual entry remains available.")
+            if selected:
+                text += f" Service instrument: {selected}."
+            if kind == "scope" and not result["selection_supported"]:
+                text += " This service uses its configured scope; select that resource or leave the field blank."
+            self._show_message(text)
+        except (TypeError, ValueError, AttributeError) as exc:
+            self._show_error(f"VISA discovery failed: {exc}")
 
     def _poll_requests(self):
         if self._setting_handle is not None:
@@ -416,7 +533,7 @@ class LangmuirControllerGUI:
             self._show_message(" ".join(accepted))
 
     def _preset_job(self, name, operation):
-        if self._preset_busy:
+        if self._preset_busy or self._discovery:
             return
         self._preset_busy = True
         def run():
@@ -473,6 +590,7 @@ class LangmuirControllerGUI:
                 if not self._form_edited and self._snapshot["backend"] == "simulation":
                     self._values["source_kind"].set("simulated")
             self._poll_requests()
+            self._poll_discovery()
             self._poll_presets()
             stopped = self._interface.get_stopped_run()
             if stopped is not None:
@@ -483,7 +601,7 @@ class LangmuirControllerGUI:
             run_id = self._snapshot.get("run_id")
             self._run_label.configure(text=(f"Run: {run_id or 'None'}" + (f"\n{reason}" if reason else "")))
             active = self._interface.get_experiment_uuid() is not None
-            busy = bool(self._apply_queue or self._setting_handle is not None or self._events or active)
+            busy = bool(self._apply_queue or self._setting_handle is not None or self._events or active or self._discovery)
             available = self._snapshot.get("connected", False)
             owner = self._interface.get_automation_owner()
             if owner:
@@ -495,6 +613,10 @@ class LangmuirControllerGUI:
                 entry.configure(state=tk.DISABLED if busy else "readonly" if readonly else tk.NORMAL)
             for button in self._preset_buttons:
                 button.configure(state=tk.DISABLED if busy or self._preset_busy else tk.NORMAL)
+            for kind, button in self._discovery_buttons.items():
+                supported = self._snapshot.get("backend") == "hardware" and (
+                    kind == "smu" or self._values["source_kind"].get() in ("mxo", "siglent"))
+                button.configure(state=tk.NORMAL if available and supported and not blocked else tk.DISABLED)
         except Exception as exc:
             self._show_error(f"Langmuir display update failed: {exc}")
         finally:
@@ -505,6 +627,7 @@ class LangmuirControllerGUI:
         if self._close_result is not None:
             return self._close_result
         self._closed = True
+        self._cancel_discovery()
         if self._job is not None:
             self._root.after_cancel(self._job)
         result = self._close_result = Completion()

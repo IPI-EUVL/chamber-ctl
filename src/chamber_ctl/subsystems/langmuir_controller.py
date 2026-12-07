@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import socket
 import time
 
 from ipi_ecs.subsystems.experiment_controller import ExperimentController
@@ -85,6 +86,7 @@ class LangmuirController(ExperimentController):
         self._progress = handle.get_kv_property(b"langmuir_status", False, True, True)
         self._progress.set_type(types.ByteTypeSpecifier())
         handle.add_event_handler(b"recover_langmuir").on_called(lambda _sender, _payload, request: self._recover(request))
+        handle.add_event_handler(b"discover_langmuir_instruments").on_called(self._discover_instruments)
         self._binding = True
         def registered(*_args, **_kwargs):
             self._binding = False
@@ -102,6 +104,34 @@ class LangmuirController(ExperimentController):
             handle.fail(b"Langmuir cleanup requires recovery before another run.")
         else:
             handle.ret(b"Langmuir procedure admitted.")
+
+    def _discover_instruments(self, _sender, payload, request):
+        try:
+            if json.loads(payload) != {}:
+                raise ValueError("Keithley discovery does not accept instrument commands.")
+            if self.backend == Backend.SIMULATION:
+                raise ValueError("The simulated Langmuir controller does not use VISA instruments.")
+            if not self.sweep._operations.acquire(blocking=False):
+                raise RuntimeError("Langmuir instrument work is already in progress.")
+        except Exception as exc:
+            request.fail(str(exc).encode())
+            return
+        # PyVISA resource managers share a session. Serialize enumeration and
+        # manager closure with bias preparation so discovery cannot close a
+        # live SMU connection, even if Start arrives while enumeration runs.
+        def discover():
+            try:
+                if (self._ExperimentController__current_run is not None or self._recovering
+                        or self.sweep.bias is not None or self.sweep.capture is not None):
+                    raise RuntimeError("Stop the Langmuir run and finish cleanup before VISA discovery.")
+                from euv_acquisition.visa import discover_visa_resources
+                request.ret(json.dumps(dict(resources=discover_visa_resources(),
+                    selected_resource=None, selection_supported=True, host=socket.gethostname())).encode())
+            except Exception as exc:
+                request.fail(str(exc).encode())
+            finally:
+                self.sweep._operations.release()
+        threading.Thread(target=discover, name="Langmuir VISA discovery", daemon=True).start()
 
     def _release(self, _claim, _reason, handle):
         if (self.sweep.bias is None and self.sweep.capture is None

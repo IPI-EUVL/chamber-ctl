@@ -31,6 +31,17 @@ class WaveformBridge:
         endpoint = handle.add_event_handler(b"waveform_command")
         endpoint.set_resources([ResourceRequirement(b"control", (b"activity",))])
         endpoint.on_called(self._called)
+        handle.add_event_handler(b"discover_waveform_instruments").on_called(self._called_discovery)
+
+    def _called_discovery(self, _sender, payload, handle):
+        try:
+            request = json.loads(payload)
+            if not isinstance(request, dict) or set(request) != {"host", "control_port", "artifact_port", "source_kind"}:
+                raise ValueError("Instrument discovery requires the acquisition host, ports, and source kind.")
+            self.requests.put((dict(request, action="discover"), handle))
+            handle.feedback(b"Discovering instruments on the acquisition server.")
+        except Exception as exc:
+            handle.fail(str(exc).encode())
 
     def _called(self, _sender, payload, handle):
         try:
@@ -61,7 +72,8 @@ class WaveformBridge:
         except queue.Empty:
             return
         try:
-            self.owner._check_control_request(handle)
+            if request["action"] != "discover":
+                self.owner._check_control_request(handle)
             last_feedback = time.monotonic()
             def progress(received, total):
                 nonlocal last_feedback
@@ -77,6 +89,8 @@ class WaveformBridge:
 
     def command(self, request, *, progress=None):
         action = request["action"]
+        if action == "discover":
+            return self._discover(request)
         if action == "open":
             # Preserve this through close until the provider releases the claim.
             # Cleanup belongs to this selected endpoint, which may differ from
@@ -111,6 +125,11 @@ class WaveformBridge:
                         raise ValueError("The selected service has no retained capture with that recovery ID.")
                 if status.get("capture_active") or status.get("session") is not None or (retained and recovery_id is None):
                     raise RuntimeError("Selected acquisition service has an active or retained capture; complete its recovery before starting a new run.")
+                selected = request.get("visa_resource", "").strip()
+                if selected and recovery_id is None:
+                    if not status.get("capabilities", {}).get("visa_discovery"):
+                        raise ValueError("Selected acquisition service cannot select a VISA instrument; update its acquisition package or leave the scope field blank to keep its configured instrument.")
+                    candidate.command("waveform_select_instrument", {"resource": selected})
                 self.client = candidate
                 self.capture_id = recovery_id
                 self.directory = Path(tempfile.mkdtemp(prefix="langmuir-waveforms-"))
@@ -159,6 +178,34 @@ class WaveformBridge:
             for path in self.directory.glob("wave_*.h5"):
                 path.unlink()
         return result
+
+    def _discover(self, request):
+        # Discovery is read-only and uses the same service connection when one
+        # exists. It never takes an activity claim or creates a capture session.
+        if self.client is not None or self.owner._run is not None or self.owner._diagnostic is not None:
+            raise RuntimeError("Stop acquisition and finish cleanup before discovering scope instruments.")
+        host = str(request["host"]).strip()
+        ports = [int(request[key]) for key in ("control_port", "artifact_port")]
+        if not host or any(not 1 <= port <= 65535 for port in ports):
+            raise ValueError("Enter an acquisition host and valid TCP ports before discovery.")
+        address, artifact = (host, ports[0]), (host, ports[1])
+        existing = self.owner._capture_client
+        borrowed = existing is not None and existing.control_address == address
+        if borrowed and existing.artifact_address != artifact:
+            raise ValueError("The selected waveform port differs from the connected acquisition service.")
+        candidate = existing if borrowed else self.client_factory(address, artifact)
+        try:
+            if not borrowed:
+                candidate.connect()
+            status = candidate.command("status", {})
+            if status.get("source_kind") != request["source_kind"]:
+                raise ValueError(f"Acquisition source mismatch: selected {request['source_kind']}, service reports {status.get('source_kind')}.")
+            if not status.get("capabilities", {}).get("visa_discovery"):
+                raise ValueError("This service does not support VISA discovery. Update its acquisition package; Red Pitaya and simulation do not use VISA.")
+            return candidate.command("waveform_instruments", {})
+        finally:
+            if not borrowed:
+                candidate.close()
 
     def cleanup(self, *, allow_retained=False):
         if self.client is None:
