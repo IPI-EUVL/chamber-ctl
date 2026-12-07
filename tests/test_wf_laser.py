@@ -389,17 +389,55 @@ def test_high_precision_blade_compares_selected_slot_frequencies(blade, inner_sl
     assert status.chopper_error is None
     assert status.target_chopper_frequency_hz == target
     # Acquisition timing must retain the actual selected output, not the
-    # converted internal reference used only for the readiness comparison.
+    # controller reference used to derive the expected output for readiness.
+    assert status.expected_output_frequency_hz == measured
+    assert status.output_frequency_tolerance_hz == 2.0
     assert status.measured_chopper_frequency_hz == measured
     assert provider.get_chopper_frequency_hz() == measured
     assert all(command.endswith("?") for command in device.writes)
 
 
-@pytest.mark.parametrize("measured,ready", [(950, True), (950.2, True), (950.21, False), (0, False)])
-def test_cross_slot_tolerance_remains_in_internal_reference_hz(measured, ready):
-    device = _FakeSerial(measured, target=9500, enabled=True, blade=6, reference=0, output=2)
+@pytest.mark.parametrize("blade,expected", [(0, 190), (6, 950), (7, 190)])
+@pytest.mark.parametrize("delta,ready", [(0, True), (-2, True), (2, True), (-2.01, False), (2.01, False)])
+def test_cross_slot_tolerance_uses_selected_output_hz(blade, expected, delta, ready):
+    device = _FakeSerial(expected + delta, target=9500, enabled=True,
+                         blade=blade, reference=0, output=2)
     status = _provider(_Clock(), device).refresh_hardware_status()
     assert status.chopper_at_target is ready
+    assert status.target_chopper_frequency_hz == 9500
+    assert status.expected_output_frequency_hz == expected
+    assert status.measured_chopper_frequency_hz == expected + delta
+    assert status.output_frequency_tolerance_hz == 2
+
+
+def test_output_tolerance_configuration_rechecks_readiness_without_hardware_write():
+    clock = _Clock()
+    device = _FakeSerial(191, target=9500, enabled=True, blade=7, reference=0, output=2)
+    provider = _provider(clock, device, chopper_settling_time=1)
+    provider.refresh_hardware_status()
+    clock.value = 1
+    assert provider.refresh_hardware_status().chopper_settled
+    device.writes.clear()
+    assert provider.set_chopper_output_tolerance_hz(0.5)[0]
+    status = provider.get_hardware_status()
+    assert not status.chopper_at_target
+    assert not status.chopper_settled
+    assert status.output_frequency_tolerance_hz == 0.5
+    assert provider.get_chopper_output_tolerance_hz() == 0.5
+    assert provider.set_chopper_output_tolerance_hz(2)[0]
+    assert not provider.get_hardware_status().chopper_settled
+    assert device.writes == []
+    clock.value = 2
+    assert not provider.refresh_hardware_status().chopper_settled
+    clock.value = 3
+    assert provider.refresh_hardware_status().chopper_settled
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_output_tolerance_is_rejected(value):
+    provider = _provider(_Clock(), _FakeSerial())
+    assert not provider.set_chopper_output_tolerance_hz(value)[0]
+    assert provider.get_chopper_output_tolerance_hz() == 2
 
 
 def test_slot_configuration_change_restarts_settling_dwell():

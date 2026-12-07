@@ -32,7 +32,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
         chopper_settling_time: float = 5.0,
         chopper_port: str = CHOPPER_PORT,
         waveform_resource: str = WAVEFORM_RESOURCE,
-        frequency_tolerance_hz: float = 2.0,
+        frequency_tolerance_hz: float = 2.0,  # Selected REF OUT frequency, in Hz.
         recovery_max_attempts: int = 5,
         recovery_window_seconds: float = 120.0,
         recovery_delay_seconds: float = 5.0,
@@ -294,6 +294,19 @@ class WFLaserSyncProvider(LaserSyncProvider):
         with self.__lock:
             return self.__chopper_settling_time
 
+    def set_chopper_output_tolerance_hz(self, tolerance_hz: float) -> tuple[bool, str]:
+        if not self.__is_finite_number(tolerance_hz) or tolerance_hz <= 0:
+            return False, "Chopper output tolerance must be finite and positive."
+        with self.__lock:
+            self.__frequency_tolerance_hz = float(tolerance_hz)
+            if not self.__chopper_is_at_target_locked():
+                self.__chopper_stable_since = None
+        return True, f"Chopper output tolerance set to {tolerance_hz:g} Hz."
+
+    def get_chopper_output_tolerance_hz(self) -> float:
+        with self.__lock:
+            return self.__frequency_tolerance_hz
+
     def get_chopper_settled(self) -> bool:
         with self.__lock:
             return self.__chopper_is_settled_locked()
@@ -494,8 +507,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
         # MC2000B manual TTN102010-D02, sections 5.3/5.4, 6.5 and 8.1-8.4:
         # freq? is the internal reference; refoutfreq? is the selected output.
         # High-precision blades normally lock the outer slots and output INNER.
-        # Convert only the comparison, preserving the measured output used by
-        # laser timing. TARGET is synthesized and never proves wheel motion.
+        # Convert the expected target to the selected output ring. Readiness
+        # tolerance and laser timing use the measured REF OUT frequency.
+        # TARGET is synthesized and never proves wheel motion.
         if not self.__chopper_uses_internal_reference_locked():
             return None
         if self.__chopper_blade in (0, 6, 7):
@@ -591,18 +605,22 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
 
     def __chopper_is_at_target_locked(self) -> bool:
-        output_to_reference = self.__chopper_output_to_reference_ratio_locked()
+        expected_output = self.__expected_output_frequency_locked()
         return (
             self.__chopper_readback_is_fresh_locked()
             and self.__chopper_enabled is True
-            and output_to_reference is not None
-            and self.__target_chopper_frequency_hz is not None
+            and expected_output is not None
             and self.__measured_chopper_frequency_hz is not None
             and self.__measured_chopper_frequency_hz > 0
-            and abs(self.__measured_chopper_frequency_hz * output_to_reference
-                    - self.__target_chopper_frequency_hz)
+            and abs(self.__measured_chopper_frequency_hz - expected_output)
             <= self.__frequency_tolerance_hz
         )
+
+    def __expected_output_frequency_locked(self) -> float | None:
+        ratio = self.__chopper_output_to_reference_ratio_locked()
+        if ratio is None or self.__target_chopper_frequency_hz is None:
+            return None
+        return self.__target_chopper_frequency_hz / ratio
 
     def __chopper_readback_is_fresh_locked(self) -> bool:
         return (
@@ -656,6 +674,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
             chopper_enabled=enabled,
             chopper_at_target=at_target,
             frequency_tolerance_hz=self.__frequency_tolerance_hz,
+            expected_output_frequency_hz=self.__expected_output_frequency_locked() if fresh else None,
+            output_frequency_tolerance_hz=self.__frequency_tolerance_hz,
             requested_chopper_frequency_hz=self.__requested_chopper_frequency_hz,
             chopper_settled=settled,
             chopper_settling_remaining=remaining,

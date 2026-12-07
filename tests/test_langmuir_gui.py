@@ -165,6 +165,33 @@ def test_simulation_status_selects_simulated_backend_without_touching_hardware(g
     assert not interface.starts
 
 
+def test_local_acquisition_disables_remote_address_fields_and_explains_managed_startup(gui):
+    app, _, _, _ = gui
+    assert app._values["acquisition_deployment"].get() == "local"
+    for key in ("acquisition_host", "acquisition_control_port", "acquisition_artifact_port"):
+        assert str(app._field_entries[key]["state"]) == "disabled"
+    assert "starts automatically" in app._acquisition_note["text"]
+    app._values["acquisition_deployment"].set("remote")
+    app._tick()
+    for key in ("acquisition_host", "acquisition_control_port", "acquisition_artifact_port"):
+        assert str(app._field_entries[key]["state"]) == "normal"
+    assert "existing service" in app._acquisition_note["text"]
+
+
+def test_selecting_red_pitaya_selects_remote_deployment(gui):
+    app, _, _, _ = gui
+    app._values["source_kind"].set("red_pitaya")
+    assert app._values["acquisition_deployment"].get() == "remote"
+    app._values["acquisition_deployment"].set("local")
+    assert app._values["acquisition_deployment"].get() == "remote"
+
+
+def test_local_discovery_identifies_the_subsystem_host_and_carries_source_identity(gui):
+    app, _, status = hardware_discovery(gui)
+    assert "acquisition subsystem's computer" in app._feedback_text
+    assert status.discoveries[0][1]["acquisition_deployment"] == "local"
+
+
 def test_start_waits_for_every_setting_acknowledgement(gui):
     app, _, interface, _ = gui
     app._start()
@@ -446,13 +473,27 @@ def test_discovery_uses_dedicated_publishers_and_targets_instrument_hosts():
     smu, scope = Provider(), Provider()
     interface._discovery_providers = {"smu": smu, "scope": scope}
     settings = LangmuirSettings()
-    settings.data.update(acquisition_host="scope-pc", acquisition_control_port=12345,
+    settings.data.update(acquisition_deployment="remote", acquisition_host="scope-pc", acquisition_control_port=12345,
                          acquisition_artifact_port=12346)
     assert interface.discover_instruments("smu", settings) == "event"
     assert smu.calls == [({}, [UUID_LANGMUIR_CONTROLLER])]
     assert interface.discover_instruments("scope", settings) == "event"
     assert scope.calls == [(dict(host="scope-pc", control_port=12345, artifact_port=12346,
-                                source_kind="mxo"), [UUID_EUV_ACQUISITION_CONTROLLER])]
+                                source_kind="mxo", source_id="", deployment="remote"), [UUID_EUV_ACQUISITION_CONTROLLER])]
+
+
+def test_local_discovery_payload_selects_managed_worker_without_changing_source_id():
+    calls = []
+    class Provider:
+        def call(self, payload, targets):
+            calls.append((json.loads(payload), targets))
+    interface = object.__new__(LangmuirStatusInterface)
+    interface._discovery_providers = {"scope": Provider()}
+    value = LangmuirSettings()
+    value.data["source_id"] = "probe-scope"
+    interface.discover_instruments("scope", value)
+    assert calls[0][0]["deployment"] == "local"
+    assert calls[0][0]["source_id"] == "probe-scope"
 
 
 @pytest.mark.parametrize("response", [b"not json", b"[]", b'{"resources": "USB0::wrong::INSTR"}'])

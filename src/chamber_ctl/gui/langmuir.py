@@ -33,6 +33,7 @@ FIELD_GROUPS = (
     )),
     ("Acquisition source", (
         ("source_kind", "Acquisition source"), ("source_id", "Expected source ID (optional)"),
+        ("acquisition_deployment", "Acquisition location"),
         ("acquisition_host", "Acquisition server host"),
         ("acquisition_control_port", "Control port"), ("acquisition_artifact_port", "Waveform port"),
         ("acquisition_visa_resource", "Scope VISA resource (blank keeps service selection)"),
@@ -152,7 +153,8 @@ class LangmuirStatusInterface:
         value = settings.data
         payload = {} if kind == "smu" else dict(host=value["acquisition_host"],
             control_port=value["acquisition_control_port"], artifact_port=value["acquisition_artifact_port"],
-            source_kind=value["source_kind"])
+            source_kind=value["source_kind"], source_id=value["source_id"],
+            deployment=value["acquisition_deployment"])
         target = UUID_LANGMUIR_CONTROLLER if kind == "smu" else UUID_EUV_ACQUISITION_CONTROLLER
         return provider.call(json.dumps(payload).encode(), [target])
 
@@ -218,6 +220,7 @@ class LangmuirControllerGUI:
         self._backend_initialized = False
         self._values = {}
         self._entries = []
+        self._field_entries = {}
         self._visa_choices = {}
         self._discovery_buttons = {}
         self._discovery = None
@@ -282,6 +285,7 @@ class LangmuirControllerGUI:
                 variable = self._values[key] = tk.StringVar(self._root, value=str(settings.data[key]))
                 choices = {
                     "source_kind": ("mxo", "siglent", "red_pitaya", "simulated"),
+                    "acquisition_deployment": ("local", "remote"),
                     "trigger_slope": ("positive", "negative"), "current_sign": ("-1", "1"),
                     "trigger_channel": ("1", "2", "3", "4", "external"),
                 }.get(key)
@@ -300,6 +304,7 @@ class LangmuirControllerGUI:
                 entry.bind("<FocusIn>", self._focus_field)
                 variable.trace_add("write", lambda *_args, key=key: self._edited(key))
                 self._entries.append((entry, choices is not None))
+                self._field_entries[key] = entry
             if title == "Probe channels and conversion":
                 ttk.Label(group, text=("All instrument voltage waveforms are saved unchanged. Probe ratios describe the wiring. "
                     "Use waveform scale 1 when the scope already applies the probe ratio; otherwise enter the missing voltage factor. "
@@ -309,8 +314,8 @@ class LangmuirControllerGUI:
                 self._estimate_label = ttk.Label(group, text=waveform_storage_text(settings), wraplength=780)
                 self._estimate_label.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
             if title == "Acquisition source":
-                ttk.Label(group, text="Discover lists VISA instruments on the selected acquisition server. Select a scope before starting, or leave its resource blank to keep the service's current instrument.",
-                          wraplength=780).grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
+                self._acquisition_note = ttk.Label(group, wraplength=780)
+                self._acquisition_note.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
         presets = ttk.LabelFrame(body, text="Library presets", padding=10)
         presets.grid(row=len(FIELD_GROUPS), column=0, sticky="ew")
         presets.columnconfigure(0, weight=1)
@@ -331,16 +336,39 @@ class LangmuirControllerGUI:
 
     def _edited(self, key=None):
         self._form_edited = True
-        if key in ("source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port"):
+        if key in ("source_kind", "acquisition_deployment") and self._values["source_kind"].get() == "red_pitaya":
+            deployment = self._values.get("acquisition_deployment")
+            if deployment is not None and deployment.get() != "remote":
+                deployment.set("remote")
+        if key in ("source_kind", "source_id", "acquisition_deployment", "acquisition_host",
+                   "acquisition_control_port", "acquisition_artifact_port"):
             choice = self._visa_choices.get("scope")
             if choice is not None:
                 choice.configure(values=())
+        self._update_acquisition_fields()
         if hasattr(self, "_estimate_label"):
             try:
                 text = waveform_storage_text(self._settings())
             except (TypeError, ValueError):
                 text = "Complete the sweep and capture settings to estimate waveform storage."
             self._estimate_label.configure(text=text)
+
+    def _update_acquisition_fields(self, *, busy=False):
+        deployment = self._values.get("acquisition_deployment")
+        if deployment is None:
+            return
+        local = deployment.get() == "local"
+        for key in ("acquisition_host", "acquisition_control_port", "acquisition_artifact_port"):
+            entry = self._field_entries.get(key)
+            if entry is not None:
+                entry.configure(state=tk.DISABLED if busy or local else tk.NORMAL)
+        if hasattr(self, "_acquisition_note"):
+            text = ("Local acquisition runs on the acquisition subsystem's computer. Its scope worker starts automatically; "
+                    "no separate service launch is needed. Discover lists instruments on that computer."
+                    if local else "Remote acquisition connects to an existing service at the host and ports above. "
+                    "Use this for Red Pitaya or a scope already owned by another acquisition service. "
+                    "Discover lists instruments on that server.")
+            self._acquisition_note.configure(text=text + " Select a scope before starting, or leave its resource blank to keep the saved selection.")
 
     def _wheel(self, event):
         if event.delta:
@@ -400,7 +428,7 @@ class LangmuirControllerGUI:
 
     def _discovery_context(self, kind):
         keys = ("smu_resource",) if kind == "smu" else (
-            "source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port",
+            "source_kind", "source_id", "acquisition_deployment", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port",
             "acquisition_visa_resource")
         return tuple(self._values[key].get() for key in keys)
 
@@ -422,14 +450,16 @@ class LangmuirControllerGUI:
             if kind == "scope" and self._values["source_kind"].get() not in ("mxo", "siglent"):
                 raise ValueError("VISA scope discovery is available for MXO and Siglent.")
             keys = () if kind == "smu" else (
-                "source_kind", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port")
+                "source_kind", "source_id", "acquisition_deployment", "acquisition_host", "acquisition_control_port", "acquisition_artifact_port")
             settings = settings_from_fields({key: self._values[key].get() for key in keys})
             handle = self._status_interface.discover_instruments(kind, settings)
             if handle is None:
                 raise ValueError("Controller is not connected; discovery was not sent.")
             target = UUID_LANGMUIR_CONTROLLER if kind == "smu" else UUID_EUV_ACQUISITION_CONTROLLER
             self._discovery = (kind, handle, target, time.monotonic(), self._discovery_context(kind))
-            location = "the Langmuir controller" if kind == "smu" else settings.data["acquisition_host"]
+            location = ("the Langmuir controller" if kind == "smu" else
+                        "the acquisition subsystem's computer" if settings.data["acquisition_deployment"] == "local"
+                        else settings.data["acquisition_host"])
             self._show_message(f"Discovering VISA instruments on {location}...")
         except Exception as exc:
             self._show_error(f"VISA discovery failed: {exc}")
@@ -611,6 +641,7 @@ class LangmuirControllerGUI:
             self._recovery_button.configure(state=tk.NORMAL if available and self._snapshot.get("recovery_required") and not busy else tk.DISABLED)
             for entry, readonly in self._entries:
                 entry.configure(state=tk.DISABLED if busy else "readonly" if readonly else tk.NORMAL)
+            self._update_acquisition_fields(busy=busy)
             for button in self._preset_buttons:
                 button.configure(state=tk.DISABLED if busy or self._preset_busy else tk.NORMAL)
             for kind, button in self._discovery_buttons.items():

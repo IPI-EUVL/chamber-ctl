@@ -2554,6 +2554,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             source_key = getattr(self, "_source_key", DEFAULT_CAPTURE_SOURCE)
             status["configured_source_kind"] = source_key.source_kind
             status["configured_source_id"] = source_key.source_id
+            bridge = getattr(self, "_waveforms", None)
+            status["local_waveform_worker"] = getattr(bridge, "worker_status", None)
             status["accumulated_dose_mj_cm2"] = dose
             status["transmitting_runtime_seconds"] = runtime
             status["dose_rate_mj_cm2_s"] = dose_rate

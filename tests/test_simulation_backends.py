@@ -293,6 +293,7 @@ def test_saved_laser_configuration_wins_over_simulation_defaults(isolated_provid
     source._LaserSyncSubsystem__laser_warmup_time = 7.0
     source._LaserSyncSubsystem__chopper_startup_time = 8.0
     source._LaserSyncSubsystem__chopper_settling_time = 2.5
+    source._LaserSyncSubsystem__chopper_output_tolerance_hz = 0.75
     source._LaserSyncSubsystem__save_config()
     restored = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider, defaults=SIMULATION_DEFAULTS)
     assert restored._LaserSyncSubsystem__target_phase == 24.0
@@ -301,6 +302,8 @@ def test_saved_laser_configuration_wins_over_simulation_defaults(isolated_provid
     assert restored._LaserSyncSubsystem__laser_warmup_time == 7.0
     assert restored._LaserSyncSubsystem__chopper_startup_time == 8.0
     assert restored._LaserSyncSubsystem__chopper_settling_time == 2.5
+    assert restored._LaserSyncSubsystem__chopper_output_tolerance_hz == 0.75
+    assert restored._LaserSyncSubsystem__sync.get_chopper_output_tolerance_hz() == 0.75
 
 
 def test_older_laser_config_preserves_existing_fields_and_uses_profile_settling_default(isolated_provider_constructors):
@@ -321,6 +324,7 @@ def test_older_laser_config_preserves_existing_fields_and_uses_profile_settling_
     restored = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider, defaults=SIMULATION_DEFAULTS)
     assert restored._LaserSyncSubsystem__target_phase == 24.0
     assert restored._LaserSyncSubsystem__chopper_settling_time == 0.5
+    assert restored._LaserSyncSubsystem__chopper_output_tolerance_hz == 2.0
 
 
 def test_physical_laser_defaults_remain_unchanged_without_profile(isolated_provider_constructors):
@@ -358,3 +362,16 @@ def test_simulated_settling_rejects_invalid_times(inert_backends, value):
     assert not provider.set_chopper_settling_time(value)[0]
     with pytest.raises(ValueError):
         laser.DummyLaserSyncProvider(chopper_settling_time=value)
+
+
+def test_chopper_output_tolerance_kv_updates_provider_and_saved_setting(isolated_provider_constructors):
+    source = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider)
+    state, _ = source._LaserSyncSubsystem__on_chopper_output_tolerance_write(None, None, 0.5)
+    assert state == laser.magics.TRANSOP_STATE_OK
+    assert source._LaserSyncSubsystem__sync.get_chopper_output_tolerance_hz() == 0.5
+    assert source._LaserSyncSubsystem__on_chopper_output_tolerance_read(None) == (laser.magics.TRANSOP_STATE_OK, 0.5)
+    state, _ = source._LaserSyncSubsystem__on_chopper_output_tolerance_write(None, None, 0)
+    assert state == laser.magics.TRANSOP_STATE_REJ
+    source._LaserSyncSubsystem__save_config()
+    restored = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider)
+    assert restored._LaserSyncSubsystem__sync.get_chopper_output_tolerance_hz() == 0.5

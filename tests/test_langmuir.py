@@ -94,6 +94,57 @@ def test_hardware_and_simulation_are_explicit():
         settings(source_kind="mxo").validate(simulated=False)
 
 
+def test_new_settings_use_local_acquisition_but_old_records_keep_their_remote_endpoint():
+    value = LangmuirSettings()
+    assert value.data["acquisition_deployment"] == "local"
+    encoded = json.dumps(value.data)
+    assert LangmuirSettings.decode(encoded).data == value.data
+    previous = dict(value.data, acquisition_host="scope-computer", acquisition_control_port=12345)
+    del previous["acquisition_deployment"]
+    restored = LangmuirSettings.decode(json.dumps(previous))
+    assert restored.data["acquisition_deployment"] == "remote"
+    assert restored.data["acquisition_host"] == "scope-computer"
+    assert restored.data["acquisition_control_port"] == 12345
+
+
+def test_local_acquisition_does_not_require_a_manually_configured_endpoint():
+    value = settings(acquisition_host="", acquisition_control_port=0, acquisition_artifact_port=0)
+    value.validate(simulated=True)
+    value.data["acquisition_deployment"] = "remote"
+    with pytest.raises(ValueError, match="TCP port"):
+        value.validate(simulated=True)
+
+
+def test_red_pitaya_requires_its_remote_service():
+    value = settings(source_kind="red_pitaya", smu_resource="USB0::KEITHLEY::INSTR",
+                     sample_rate_hz=10000., trigger_channel="external")
+    with pytest.raises(ValueError, match="remote service"):
+        value.validate(simulated=False)
+    value.data["acquisition_deployment"] = "remote"
+    assert value.validate(simulated=False) is value
+
+
+def test_unknown_acquisition_deployment_is_rejected():
+    with pytest.raises(ValueError, match="local acquisition"):
+        settings(acquisition_deployment="automatic").validate(simulated=True)
+
+
+@pytest.mark.parametrize("deployment", ["local", "remote"])
+def test_owned_capture_open_carries_the_selected_deployment(monkeypatch, deployment):
+    from chamber_ctl.interfaces.waveform_capture import OwnedWaveformSource, SourceSession
+    source = object.__new__(OwnedWaveformSource)
+    source.settings = settings(acquisition_deployment=deployment, source_id="probe-scope")
+    source.scope = SimpleNamespace(acquire=lambda: None)
+    monkeypatch.setattr(SourceSession, "_await", lambda *_args: None)
+    calls = []
+    source._command = lambda action, **payload: calls.append((action, payload))
+    source.open()
+    assert calls[0][0] == "open"
+    assert calls[0][1]["deployment"] == deployment
+    assert calls[0][1]["source_id"] == "probe-scope"
+    assert source._opened
+
+
 def test_complete_sweep_preserves_every_channel_and_shot():
     sweep, state, recorder, bias = fixture()
     wait(sweep.prepare(state))

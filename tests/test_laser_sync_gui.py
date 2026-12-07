@@ -536,3 +536,44 @@ def test_panel_wheel_and_keyboard_focus_do_not_install_global_bindings():
         root.update_idletasks()
         assert canvas.winfo_rooty() <= entry.winfo_rooty()
         assert entry.winfo_rooty() + entry.winfo_height() <= canvas.winfo_rooty() + canvas.winfo_height()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+def test_invalid_chopper_output_tolerance_is_not_sent(value):
+    gui = _gui()
+    gui._LaserSyncTestGUI__chopper_output_tolerance_entry = _Entry(value)
+    gui._LaserSyncTestGUI__on_set_chopper_output_tolerance()
+    assert gui._LaserSyncTestGUI__cmd_queue.empty()
+
+
+def test_chopper_output_tolerance_editor_uses_existing_control_command_queue():
+    gui = _gui()
+    gui._LaserSyncTestGUI__chopper_output_tolerance_entry = _Entry("0.5")
+    gui._LaserSyncTestGUI__on_set_chopper_output_tolerance()
+    assert gui._LaserSyncTestGUI__cmd_queue.get_nowait() == ("set_chopper_output_tolerance", 0.5)
+
+
+def test_chopper_status_distinguishes_inner_output_and_outer_reference():
+    text = format_chopper_status(_status(
+        chopper_frequency_hz=191, target_chopper_frequency_hz=9500,
+        expected_output_frequency_hz=190, output_frequency_tolerance_hz=2))
+    assert "measured 191.00 Hz" in text
+    assert "expected output 190 Hz +/- 2 Hz" in text
+    assert "controller target 9500 Hz" in text
+
+
+def test_output_tolerance_readback_preserves_unsent_edit_then_follows_acknowledged_value():
+    gui = _gui()
+    entry = gui._LaserSyncTestGUI__chopper_output_tolerance_entry = _Entry("0.5")
+    gui._LaserSyncTestGUI__chopper_output_tolerance_displayed_text = "2"
+    gui._LaserSyncTestGUI__timing_label = _Label()
+    gui._LaserSyncTestGUI__ui_queue.put(("timing", (1, 5, 5, 5, 2)))
+    gui._LaserSyncTestGUI__ui_tick()
+    assert entry.get() == "0.5"
+    gui._LaserSyncTestGUI__ui_queue.put(("chopper_output_tolerance_applied", 0.5))
+    gui._LaserSyncTestGUI__ui_queue.put(("timing", (1, 5, 5, 5, 0.5)))
+    gui._LaserSyncTestGUI__ui_tick()
+    assert gui._LaserSyncTestGUI__chopper_output_tolerance_displayed_text == "0.5"
+    gui._LaserSyncTestGUI__ui_queue.put(("timing", (1, 5, 5, 5, 1)))
+    gui._LaserSyncTestGUI__ui_tick()
+    assert entry.get() == "1"

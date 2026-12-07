@@ -16,7 +16,8 @@ class LangmuirSettings(RunSettings):
             bias_start_v=-150.0, bias_stop_v=60.0, bias_step_v=1.0,
             captures_per_bias=500, settle_seconds=2.0,
             smu_resource="", current_limit_a="",
-            source_kind="mxo", source_id="", acquisition_host="127.0.0.1",
+            source_kind="mxo", source_id="", acquisition_deployment="local",
+            acquisition_host="127.0.0.1",
             acquisition_control_port=11762, acquisition_artifact_port=11763,
             acquisition_visa_resource="",
             current_channel=2, voltage_channel=1, trigger_channel="4",
@@ -35,6 +36,10 @@ class LangmuirSettings(RunSettings):
         if not isinstance(value, dict):
             raise ValueError("Langmuir settings must be an object.")
         result = cls()
+        # Existing runs and presets refer to an externally hosted service. Keep
+        # their endpoint, especially when reopening a retained capture.
+        if "acquisition_deployment" not in value:
+            result.data["acquisition_deployment"] = "remote"
         unknown = set(value) - set(result.data)
         if unknown:
             raise ValueError(f"Unknown Langmuir settings: {sorted(unknown)}")
@@ -95,6 +100,11 @@ class LangmuirSettings(RunSettings):
         config = self.capture_config()
         if self.data["source_kind"] not in ("mxo", "siglent", "red_pitaya", "simulated"):
             raise ValueError("Select MXO, Siglent, Red Pitaya, or simulated acquisition.")
+        deployment = self.data["acquisition_deployment"]
+        if deployment not in ("local", "remote"):
+            raise ValueError("Select local acquisition or a remote acquisition service.")
+        if deployment == "local" and self.data["source_kind"] == "red_pitaya":
+            raise ValueError("Red Pitaya acquisition uses a remote service on the board.")
         if simulated != (self.data["source_kind"] == "simulated"):
             raise ValueError("The acquisition selection must match the controller's hardware/simulation backend.")
         if not simulated and not self.data["smu_resource"].strip():
@@ -117,11 +127,12 @@ class LangmuirSettings(RunSettings):
         frequency = self.get_chopper_frequency_hz()
         if frequency is not None and (not math.isfinite(frequency) or frequency <= 0):
             raise ValueError("Chopper frequency must be positive, or blank to use the source setting.")
-        for key in ("acquisition_control_port", "acquisition_artifact_port"):
-            if not 1 <= self.data[key] <= 65535:
-                raise ValueError(f"{key} must be a valid TCP port.")
-        if not self.data["acquisition_host"].strip():
-            raise ValueError("Acquisition host cannot be blank.")
+        if deployment == "remote":
+            for key in ("acquisition_control_port", "acquisition_artifact_port"):
+                if not 1 <= self.data[key] <= 65535:
+                    raise ValueError(f"{key} must be a valid TCP port.")
+            if not self.data["acquisition_host"].strip():
+                raise ValueError("Acquisition host cannot be blank.")
         return self
 
 

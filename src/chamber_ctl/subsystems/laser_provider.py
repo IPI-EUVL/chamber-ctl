@@ -25,6 +25,10 @@ class LaserSyncProviderStatus:
     requested_chopper_frequency_hz: int | None = None
     chopper_settled: bool | None = None
     chopper_settling_remaining: float | None = None
+    # All output fields use the selected REF OUT ring, including INNER on the
+    # high-precision blades. The controller target above remains in REF IN Hz.
+    expected_output_frequency_hz: float | None = None
+    output_frequency_tolerance_hz: float | None = None
 
 
 class LaserSyncProvider(abc.ABC):
@@ -122,6 +126,14 @@ class LaserSyncProvider(abc.ABC):
 
     @abc.abstractmethod
     def get_chopper_settling_time(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def set_chopper_output_tolerance_hz(self, tolerance_hz: float) -> tuple[bool, str]:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_output_tolerance_hz(self) -> float:
         pass
 
     @abc.abstractmethod

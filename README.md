@@ -440,9 +440,16 @@ mode this is a synthesized signal, so the application reports measured wheel
 frequency and readiness as unavailable. External-reference mode cannot accept an
 internal speed target. For the high-precision 2/100 and 10/100 blades, readiness
 accounts for the selected input/output slot ratio. For example, a 9500 Hz outer
-reference corresponds to a 950 Hz inner output on the 10/100 blade. The tolerance
-is applied in internal-reference Hz; published output frequency remains the
-measured REF OUT value used by laser/acquisition timing. Changing the blade or
+reference corresponds to a 950 Hz inner output on the 10/100 blade, or a 190 Hz
+inner output on the 2/100 blade. The controller target is converted to the selected
+REF OUT ring before comparison. **Output Tolerance (+/- Hz)** in Laser Sync uses
+measured output-frequency units (2 Hz by default), so the 2/100 example accepts
+188 through 192 Hz. This setting is saved with the other laser settings through
+the protected `chopper_output_tolerance_hz` KV; older saved configurations use
+the 2 Hz default. The reference-target editor continues to use controller REF IN
+units. Status reports measured output, expected output, output tolerance, and
+controller target explicitly. Published laser/acquisition timing retains the raw
+measured REF OUT value. Changing the blade or
 reference/output selection restarts settling. Unsupported dual-frequency output
 combinations remain unavailable. The application does not change reference or
 output modes.
@@ -925,22 +932,44 @@ Python environment used by the process computer:
 python -m pip install -e C:\euvl\ecs -e 'C:\euvl\pitaya[storage,visa]' -e C:\euvl\chamber-ctl
 ```
 
-This change requires ipi-ecs 0.1.9 and ipi-euv-acquisition 0.1.9; the chamber
-package is 0.1.4. VISA also needs a working backend for the actual instrument
+This change requires ipi-ecs 0.1.9 and ipi-euv-acquisition 0.1.10; the chamber
+package is 0.1.5. VISA also needs a working backend for the actual instrument
 connection, such as the installed NI-VISA runtime.
 
-For an MXO connected to the process computer, run the waveform service with a
-persistent spool directory. The instrument can be selected from the GUI:
+For an MXO or dedicated Siglent connected to the process computer, select
+**local** under **Acquisition location** in the Langmuir tab. The acquisition
+subsystem starts its own child worker when discovery or a run first needs it.
+There is no separate service command to run. The child owns VISA connections;
+the subsystem supervises it and reports startup, failure, and shutdown in its
+status and shared logs. Local host/port fields are disabled because the worker
+uses automatically allocated loopback ports on the acquisition subsystem's
+computer, which can differ from the GUI's computer.
+
+The worker persists across sweeps and stops with the acquisition subsystem.
+Its spool is under `EUVL_PATH/acquisition-spool/<backend>/<identity hash>`,
+beside the data library, so simulation's separate data root also separates its
+spool. A blank local source ID uses `<backend>-local`; a supplied ID is stable
+across worker restarts. Worker failure never resumes a capture automatically.
+Explicit cleanup/recovery can restart a failed or unresponsive worker against
+the same spool and instrument selection. Unacknowledged artifacts remain
+available for import and prevent switching sources or instruments. Shutdown
+first requests cleanup, then terminates an unresponsive worker after a bounded
+wait; the child also exits if its owning subsystem dies.
+
+For Red Pitaya, or an already running service on another computer, select
+**remote** and enter its host/ports. Older saved settings without an acquisition
+location continue to use their remote endpoint. The standalone scope command
+remains available for such deployments:
 
 ```powershell
 python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-langmuir --spool C:\euvl\langmuir-spool --control-port 11762 --artifact-port 11763
 ```
 
-Select `mxo` in the Langmuir tab, enter that host/ports, and optionally require
-the same source ID. Click **Discover** beside the Keithley and scope fields,
+Select the source kind and optionally require the same source ID.
+Click **Discover** beside the Keithley and scope fields,
 then select the intended instruments from their dropdowns. Keithley discovery
 runs on the Langmuir controller's computer; scope discovery runs on the selected
-acquisition server. Discovery enumerates VISA resources without querying or
+local worker or remote acquisition server. Discovery enumerates VISA resources without querying or
 changing instrument settings. It runs asynchronously, reports its host and
 errors, and is unavailable during acquisition or instrument cleanup. Manual
 entry remains available for resources the installed VISA backend cannot discover.
@@ -952,13 +981,13 @@ scope services remember selection in their spool directory. A fixed Siglent
 pulse service continues to use its startup instrument for both capture modes.
 Retained captures must be recovered before selecting another scope.
 
-The scope and Keithley must be accessible to their respective processes through VISA. The standalone
+The scope and Keithley must be accessible to their respective processes through VISA. The optional standalone
 service defaults to 11762/11763, separate from the existing dose service.
 Restart the acquisition subsystem after updating it so the new protected
 waveform command is registered. Existing Windows DDS/logger services are reused.
 
-Siglent and Red Pitaya are selectable through their finite-waveform capable
-services. MXO and Siglent use segmented/sequence acquisitions and transfer each
+Siglent is selectable locally or through an existing finite-waveform capable
+service; Red Pitaya uses its remote service. MXO and Siglent use segmented/sequence acquisitions and transfer each
 individual channel waveform. Red Pitaya reads both selected ADC channels from
 each trigger; it supports channels 1/2 and an external or ADC trigger, with
 hardware-supported decimation and buffer sizes. For example, 125 MS/s and a
@@ -967,8 +996,8 @@ Red Pitaya rate. Invalid requested capabilities fail instead of resampling or
 silently dropping channels. The software adapters do not replace the external
 probes/amplifiers needed for that hardware.
 
-Use one acquisition daemon per instrument. For a Siglent already served by the
-existing daemon, use that daemon's new finite interface and stop/release the
+Use one acquisition owner per instrument. For a Siglent already served by the
+existing pulse daemon, select **remote**, use that daemon's finite interface and stop/release the
 observer client before handing its control connection to Langmuir. The daemon
 rejects simultaneous continuous and finite capture and retains unacknowledged
 waveforms. Running two independent daemons against the same VISA instrument

@@ -54,3 +54,17 @@ def test_manual_chopper_target_does_not_apply_exposure_policy() -> None:
 
     assert state == magics.TRANSOP_STATE_OK
     assert provider.targets == [190.0, 192.0]
+
+
+def test_laser_status_preserves_output_units_and_reads_legacy_status():
+    status = LaserSyncStatus(False, False, True, False, 0, 0,
+                            chopper_frequency_hz=191, target_chopper_frequency_hz=9500,
+                            expected_output_frequency_hz=190, output_frequency_tolerance_hz=2)
+    restored = LaserSyncStatus.decode(status.encode())
+    assert restored.expected_output_frequency_hz == 190
+    assert restored.output_frequency_tolerance_hz == 2
+    del status.expected_output_frequency_hz
+    del status.output_frequency_tolerance_hz
+    restored = LaserSyncStatus.decode(status.encode())
+    assert restored.expected_output_frequency_hz is None
+    assert restored.output_frequency_tolerance_hz is None

@@ -97,6 +97,25 @@ def test_startup_orders_off_block_motion_settled_chopper_then_laser():
     assert f.core.status()["phase_at_blocked"]
 
 
+def test_chopper_fault_retains_output_frequency_evidence_after_shutdown():
+    f = SourceFixture()
+    f.ready()
+    f.laser.update(chopper_at_target=False, chopper_settled=False,
+                   chopper_frequency_hz=193.5, expected_output_frequency_hz=190.0,
+                   output_frequency_tolerance_hz=2.0)
+    f.tick()
+    assert f.core.reason == "Chopper output frequency 193.5 Hz is outside 190 +/- 2 Hz."
+    f.until(lambda: not f.core._stopping)
+    snapshot = f.core.status()["fault_observation"]
+    assert snapshot["laser"]["chopper_frequency_hz"] == 193.5
+    assert snapshot["target"]["is_running"] is True
+    assert f.target["is_running"] is False
+    f.laser.update(chopper_at_target=True, chopper_settled=True)
+    f.refresh()
+    f.core.start(f.owner)
+    assert f.core.status()["fault_observation"] is None
+
+
 def test_requested_frequency_is_applied_after_off_before_chopper_and_laser():
     f = SourceFixture()
     f.core.start(f.owner, frequency_hz=180.0)

@@ -38,6 +38,7 @@ class SourceStateMachine:
         self.claims_held = False
         self.cleanup_failed = False
         self.fault_latched = False
+        self.fault_observation = None
         self.laser = None
         self.target = None
         self.laser_at = self.target_at = float("-inf")
@@ -105,6 +106,23 @@ class SourceStateMachine:
                     and not self.target.get("is_homing", False)
                     and not self.target.get("is_jogging", False))
 
+    def _readiness_loss_reason(self):
+        if not self._target_ready():
+            return "Target motion profile is no longer running (homing and jogging do not qualify)."
+        laser = self.laser or {}
+        if laser.get("chopper_on") is not True:
+            return "Chopper reported OFF while the laser was enabled."
+        if laser.get("chopper_at_target") is not True:
+            measured = laser.get("chopper_frequency_hz")
+            expected = laser.get("expected_output_frequency_hz")
+            tolerance = laser.get("output_frequency_tolerance_hz")
+            if all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   and math.isfinite(value) for value in (measured, expected, tolerance)):
+                return (f"Chopper output frequency {measured:g} Hz is outside "
+                        f"{expected:g} +/- {tolerance:g} Hz.")
+            return "Chopper output frequency readiness was lost; measured/expected output frequency is unavailable."
+        return "Chopper settling readiness was lost while the laser was enabled."
+
     def _phase_is(self, key):
         if not self.laser:
             return False
@@ -130,6 +148,7 @@ class SourceStateMachine:
         self.owner_claim = owner_claim
         self.run_id = self.permit_until = None
         self.fault_latched = False
+        self.fault_observation = None
         self.cleanup_failed = False
         self.reason = ""
         self.cleanup_reason = ""
@@ -182,6 +201,12 @@ class SourceStateMachine:
         if fault:
             if not self.fault_latched or not self.reason:
                 self.reason = reason
+                now = self.clock()
+                self.fault_observation = dict(
+                    laser=None if self.laser is None else dict(self.laser),
+                    target=None if self.target is None else dict(self.target),
+                    laser_age_seconds=now - self.laser_at if math.isfinite(self.laser_at) else None,
+                    target_age_seconds=now - self.target_at if math.isfinite(self.target_at) else None)
             self.fault_latched = True
         elif not self.fault_latched:
             self.reason = reason
@@ -364,7 +389,7 @@ class SourceStateMachine:
             elif self.laser is not None and not self._connected():
                 self.stop("Laser waveform or chopper connection is unavailable.", fault=True)
             elif self._laser_expected and (not self._target_ready() or not self._chopper_ready()):
-                self.stop("Target motion or settled chopper readiness was lost.", fault=True)
+                self.stop(self._readiness_loss_reason(), fault=True)
             elif self._laser_expected and self._laser_on_seen and self.laser is not None and not self.laser.get("laser_on"):
                 self.stop("Laser output unexpectedly reported OFF.", fault=True)
             elif self.state in ("starting", "warming") and now - self._started >= self.startup_seconds:
@@ -543,6 +568,7 @@ class SourceStateMachine:
             "beam_permitted": self.permit_until is not None and self.clock() < self.permit_until,
             "permit_remaining_seconds": max(0.0, self.permit_until - self.clock()) if self.permit_until else 0.0,
             "fault_latched": self.fault_latched, "cleanup_failed": self.cleanup_failed,
+            "fault_observation": self.fault_observation,
             "device_claims_held": self.claims_held,
             "laser_status_fresh": self._fresh(self.laser_at), "target_status_fresh": self._fresh(self.target_at),
             "target_running": self._target_ready(), "chopper_ready": self._chopper_ready(),

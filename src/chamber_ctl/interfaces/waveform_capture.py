@@ -48,7 +48,7 @@ class OwnedWaveformSource:
         task = _Task("Acquire waveform ownership", None)
         SourceSession._await(self.scope.acquire(), task, time.monotonic() + 15.0, "Waveform ownership")
         value = self.settings.data
-        self._command("open", host=value["acquisition_host"],
+        self._command("open", deployment=value["acquisition_deployment"], host=value["acquisition_host"],
             control_port=value["acquisition_control_port"], artifact_port=value["acquisition_artifact_port"],
             source_kind=value["source_kind"], source_id=value["source_id"],
             visa_resource=value["acquisition_visa_resource"],

@@ -2,18 +2,30 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from functools import wraps
 import queue
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
 from ipi_ecs.dds.resources import ResourceRequirement
+from ipi_ecs.dds.subsystem import StatusItem
 from euv_acquisition.service import AcquisitionClient
 
 
+def _serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._operations:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class WaveformBridge:
-    def __init__(self, owner, *, client_factory=AcquisitionClient):
+    def __init__(self, owner, *, client_factory=AcquisitionClient, worker_factory=None):
         self.owner, self.client_factory = owner, client_factory
         self.requests = queue.Queue()
         self.client = None
@@ -22,6 +34,122 @@ class WaveformBridge:
         self.directory = None
         self.activity_used = False
         self._heartbeat_error = None
+        self._worker_factory = worker_factory
+        self._local_worker = None
+        self._local_key = None
+        self._local_connection = False
+        self.worker_status = None
+        self._last_worker_status = None
+        self._local_client = None
+        self._local_transport_error = None
+        self._operations = threading.RLock()
+        self._closing = threading.Event()
+
+    def _report_worker(self, status):
+        self.worker_status = dict(status)
+        key = (status.get("state"), status.get("pid"), status.get("error"))
+        if key == self._last_worker_status:
+            return
+        self._last_worker_status = key
+        detail = f"Local waveform worker {status['state']}"
+        if self._local_key:
+            detail += f": {self._local_key[0]}/{self._local_key[1]}"
+        if status.get("error"):
+            detail += f"; {status['error']}"
+        failed = status["state"] == "failed" or bool(status.get("error"))
+        self.owner._log(detail, level="ERROR" if failed else "INFO",
+                        event="waveform_worker_state", worker=self.worker_status)
+        handle = getattr(self.owner, "_subsystem", None)
+        if handle is not None:
+            handle.put_status_item(StatusItem(
+                StatusItem.STATE_ALARM if failed else StatusItem.STATE_INFO, 20, detail))
+
+    def _start_local_worker(self, key):
+        if self._closing.is_set():
+            raise RuntimeError("Acquisition subsystem is shutting down.")
+        if self._local_client is not None:
+            self._local_client.close()
+            self._local_client = None
+        if self._worker_factory is None:
+            from euv_acquisition.managed_worker import ManagedWaveformWorker
+            self._worker_factory = ManagedWaveformWorker
+        # Spools are durable and belong to this data library, including in simulation.
+        # Hash the identity instead of interpreting user-entered IDs as filesystem paths.
+        identity = hashlib.sha256(key[1].encode()).hexdigest()[:24]
+        spool = Path(self.owner._data_path).parent / "acquisition-spool" / key[0] / identity
+        self._local_key = key
+        self._report_worker(dict(state="starting", pid=None, error=None))
+        try:
+            self._local_worker = self._worker_factory(
+                backend=key[0], spool=spool, source_id=key[1], log=self.owner._log)
+            addresses = self._local_worker.start()
+        except Exception as exc:
+            self._report_worker(dict(state="failed", pid=None, error=str(exc)))
+            raise
+        self._local_transport_error = None
+        self._report_worker(self._local_worker.status())
+        return addresses
+
+    def _connect_local(self, address, artifact):
+        if self._local_client is None:
+            candidate = self.client_factory(address, artifact)
+            try:
+                candidate.connect()
+                candidate.command("status", {})
+            except Exception:
+                candidate.close()
+                raise
+            self._local_client = candidate
+        return self._local_client
+
+    def _resolve_endpoint(self, request):
+        deployment = request.get("deployment", "remote")
+        if deployment not in ("local", "remote"):
+            raise ValueError("Select local or remote acquisition deployment.")
+        if deployment == "remote":
+            return request
+        kind = request["source_kind"]
+        if kind not in ("mxo", "siglent", "simulated"):
+            raise ValueError("Local acquisition supports MXO, Siglent, or simulation; use remote for Red Pitaya.")
+        source_id = str(request.get("source_id") or "").strip() or f"{kind}-local"
+        key = (kind, source_id)
+        primary = getattr(self.owner, "_source_key", None)
+        if (primary is not None and primary.source_kind == kind and kind in ("mxo", "siglent")
+                and (not request.get("source_id") or primary.source_id == source_id)):
+            raise ValueError("This scope is already configured as the primary acquisition service; select remote to share its existing owner.")
+        worker = self._local_worker
+        if worker is not None and key != self._local_key:
+            if worker.status()["state"] != "running":
+                raise RuntimeError("Recover the previous local waveform worker before switching sources.")
+            probe = self._connect_local(worker.control_address, worker.artifact_address)
+            status = probe.command("status", {})
+            if (status.get("capture_active") or status.get("session") is not None
+                    or status.get("waveform_capture", {}).get("captures")):
+                raise RuntimeError("The local scope has active or retained captures; complete recovery before switching sources.")
+            probe.close()
+            self._local_client = None
+            worker.close()
+            self._local_worker = worker = None
+        if worker is None or worker.status()["state"] != "running" or self._local_transport_error is not None:
+            if worker is not None:
+                worker.close()
+            address, artifact = self._start_local_worker(key)
+        else:
+            address, artifact = worker.control_address, worker.artifact_address
+        self._connect_local(address, artifact)
+        return dict(request, host=address[0], control_port=address[1], artifact_port=artifact[1], source_id=source_id)
+
+    def _recover_local_connection(self):
+        """Explicitly replace a failed device process, using its original spool/selection."""
+        worker = self._local_worker
+        if (not self._local_connection or worker is None
+                or (worker.status()["state"] == "running" and self._local_transport_error is None)):
+            return
+        if self.client is not None:
+            self.client.close()
+        worker.close()
+        address, artifact = self._start_local_worker(self._local_key)
+        self.client = self._connect_local(address, artifact)
 
     @property
     def has_activity(self):
@@ -36,7 +164,9 @@ class WaveformBridge:
     def _called_discovery(self, _sender, payload, handle):
         try:
             request = json.loads(payload)
-            if not isinstance(request, dict) or set(request) != {"host", "control_port", "artifact_port", "source_kind"}:
+            required = {"host", "control_port", "artifact_port", "source_kind"}
+            if (not isinstance(request, dict) or not required <= set(request)
+                    or set(request) - required - {"deployment", "source_id"}):
                 raise ValueError("Instrument discovery requires the acquisition host, ports, and source kind.")
             self.requests.put((dict(request, action="discover"), handle))
             handle.feedback(b"Discovering instruments on the acquisition server.")
@@ -55,13 +185,21 @@ class WaveformBridge:
         except Exception as exc:
             handle.fail(str(exc).encode())
 
+    @_serialized
     def process(self):
-        if self.client is not None:
+        if self._closing.is_set():
+            return
+        if self._local_worker is not None:
+            self._report_worker(self._local_worker.status())
+        heartbeat_client = self.client or self._local_client
+        if heartbeat_client is not None:
             try:
-                self.client.heartbeat_if_due()
+                heartbeat_client.heartbeat_if_due()
                 self._heartbeat_error = None
             except Exception as exc:
                 detail = str(exc)
+                if heartbeat_client is self._local_client:
+                    self._local_transport_error = detail
                 if detail != self._heartbeat_error:
                     self.owner._log(f"Waveform service heartbeat failed: {detail}", level="ERROR")
                     self._heartbeat_error = detail
@@ -87,7 +225,18 @@ class WaveformBridge:
             self.owner._log(f"Finite waveform {request['action']} failed: {exc}", level="ERROR")
             handle.fail(str(exc).encode())
 
+    @_serialized
     def command(self, request, *, progress=None):
+        if self._closing.is_set():
+            raise RuntimeError("Acquisition subsystem is shutting down.")
+        try:
+            return self._command(request, progress=progress)
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            if self._local_connection or request.get("deployment") == "local":
+                self._local_transport_error = str(exc)
+            raise
+
+    def _command(self, request, *, progress=None):
         action = request["action"]
         if action == "discover":
             return self._discover(request)
@@ -100,9 +249,10 @@ class WaveformBridge:
                 raise RuntimeError("A waveform session is already open; finish cleanup first.")
             if self.owner._run is not None or self.owner._diagnostic is not None:
                 raise RuntimeError("Exposure or diagnostic acquisition is already active.")
+            request = self._resolve_endpoint(request)
             address = str(request["host"]), int(request["control_port"])
             artifact = str(request["host"]), int(request["artifact_port"])
-            existing = self.owner._capture_client
+            existing = self._local_client if request.get("deployment") == "local" else self.owner._capture_client
             self.borrowed = (existing is not None and existing.control_address == address
                              and existing.artifact_address == artifact)
             if existing is not None and existing.control_address == address and not self.borrowed:
@@ -131,6 +281,7 @@ class WaveformBridge:
                         raise ValueError("Selected acquisition service cannot select a VISA instrument; update its acquisition package or leave the scope field blank to keep its configured instrument.")
                     candidate.command("waveform_select_instrument", {"resource": selected})
                 self.client = candidate
+                self._local_connection = request.get("deployment") == "local"
                 self.capture_id = recovery_id
                 self.directory = Path(tempfile.mkdtemp(prefix="langmuir-waveforms-"))
                 return status
@@ -138,6 +289,8 @@ class WaveformBridge:
                 if not self.borrowed:
                     candidate.close()
                 raise
+        if action == "recover":
+            self._recover_local_connection()
         if self.client is None:
             if action == "close":
                 return {"closed": True}
@@ -170,7 +323,12 @@ class WaveformBridge:
         if self.capture_id != capture_id:
             raise ValueError("Waveform command belongs to another capture.")
         if action == "fetch":
-            manifest = self.client.fetch_waveform(uuid.UUID(capture_id), self.directory, progress=progress)
+            def downloading(received, total):
+                if self._closing.is_set():
+                    raise RuntimeError("Waveform download interrupted by subsystem shutdown; artifact remains retained.")
+                if progress is not None:
+                    progress(received, total)
+            manifest = self.client.fetch_waveform(uuid.UUID(capture_id), self.directory, progress=downloading)
             return {"manifest": manifest.to_dict(), "path": str(self.directory / manifest.filename)}
         result = self.client.command("waveform_" + action, {"capture_id": capture_id})
         if action == "acknowledge":
@@ -184,12 +342,13 @@ class WaveformBridge:
         # exists. It never takes an activity claim or creates a capture session.
         if self.client is not None or self.owner._run is not None or self.owner._diagnostic is not None:
             raise RuntimeError("Stop acquisition and finish cleanup before discovering scope instruments.")
+        request = self._resolve_endpoint(request)
         host = str(request["host"]).strip()
         ports = [int(request[key]) for key in ("control_port", "artifact_port")]
         if not host or any(not 1 <= port <= 65535 for port in ports):
             raise ValueError("Enter an acquisition host and valid TCP ports before discovery.")
         address, artifact = (host, ports[0]), (host, ports[1])
-        existing = self.owner._capture_client
+        existing = self._local_client if request.get("deployment") == "local" else self.owner._capture_client
         borrowed = existing is not None and existing.control_address == address
         if borrowed and existing.artifact_address != artifact:
             raise ValueError("The selected waveform port differs from the connected acquisition service.")
@@ -207,7 +366,18 @@ class WaveformBridge:
             if not borrowed:
                 candidate.close()
 
+    @_serialized
     def cleanup(self, *, allow_retained=False):
+        try:
+            return self._cleanup(allow_retained=allow_retained)
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            if self._local_connection:
+                self._local_transport_error = str(exc)
+            raise
+
+    def _cleanup(self, *, allow_retained=False):
+        if allow_retained:
+            self._recover_local_connection()
         if self.client is None:
             return
         if self.capture_id is not None:
@@ -254,13 +424,23 @@ class WaveformBridge:
 
     def shutdown(self):
         """Stop acquisition on service exit without discarding raw artifacts."""
-        if self.client is None:
-            return
+        self._closing.set()
+        with self._operations:
+            self._shutdown()
+
+    def _shutdown(self):
         try:
-            self.cleanup()
+            if self.client is not None:
+                self.cleanup()
         except Exception as exc:
             self.owner._log(f"Waveform artifacts retained during shutdown: {exc}", level="ERROR")
         finally:
             if self.client is not None and not self.borrowed:
                 self.client.close()
             self.client = None
+            if self._local_client is not None:
+                self._local_client.close()
+                self._local_client = None
+            if self._local_worker is not None:
+                self._local_worker.close()
+                self._report_worker(self._local_worker.status())

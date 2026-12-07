@@ -71,7 +71,15 @@ def format_chopper_status(status: LaserSyncStatus) -> str:
             text += " (requested ON)" if desired else " (shutdown requested)"
     measured_text = "N/A" if measured is None else f"{float(measured):.2f} Hz"
     target_text = "N/A" if target is None else f"{float(target):g} Hz"
-    text += f" [measured {measured_text}, controller target {target_text}]"
+    expected = getattr(status, "expected_output_frequency_hz", None)
+    tolerance = getattr(status, "output_frequency_tolerance_hz", None)
+    if connected is False:
+        expected = None
+    if expected is not None and tolerance is not None:
+        text += (f" [measured {measured_text}, expected output {expected:g} Hz"
+                 f" +/- {tolerance:g} Hz, controller target {target_text}]")
+    else:
+        text += f" [measured {measured_text}, controller target {target_text}]"
     requested = getattr(status, "requested_chopper_frequency_hz", None)
     if requested is not None and requested != target:
         text += f" (requested target {requested:g} Hz)"
@@ -113,6 +121,7 @@ class LaserSyncTestGUI:
         self.__laser_warmup_time_kv = None
         self.__chopper_startup_time_kv = None
         self.__chopper_settling_time_kv = None
+        self.__chopper_output_tolerance_kv = None
         self.__chopper_frequency_kv = None
         self.__status_kv = None
         self.__source_status_kv = None
@@ -138,6 +147,8 @@ class LaserSyncTestGUI:
         self.__laser_warmup_time_value = 5.0
         self.__chopper_startup_time_value = 5.0
         self.__chopper_settling_time_value = 5.0
+        self.__chopper_output_tolerance_value = 2.0
+        self.__chopper_output_tolerance_displayed_text = "2.0"
         self.__chopper_frequency_value = None
         self.__chopper_frequency_displayed_text = ""
 
@@ -268,7 +279,7 @@ class LaserSyncTestGUI:
         self.__chopper_startup_entry.grid(row=2, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Startup", command=self.__on_set_chopper_startup_time).grid(row=2, column=2, padx=8, pady=8)
 
-        tk.Label(tuning_frame, text="Chopper Target (Hz)", font=("Arial", 11)).grid(row=3, column=0, padx=8, pady=8, sticky="w")
+        tk.Label(tuning_frame, text="Chopper Reference Target (Hz)", font=("Arial", 11)).grid(row=3, column=0, padx=8, pady=8, sticky="w")
         self.__chopper_frequency_entry = tk.Entry(tuning_frame, width=16)
         self.__chopper_frequency_entry.grid(row=3, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Target", command=self.__on_set_chopper_frequency).grid(row=3, column=2, padx=8, pady=8)
@@ -277,6 +288,12 @@ class LaserSyncTestGUI:
         self.__chopper_settling_entry.insert(0, "5.0")
         self.__chopper_settling_entry.grid(row=4, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Settling", command=self.__on_set_chopper_settling_time).grid(row=4, column=2, padx=8, pady=8)
+
+        tk.Label(tuning_frame, text="Output Tolerance (+/- Hz)").grid(row=5, column=0, padx=8, pady=8, sticky="w")
+        self.__chopper_output_tolerance_entry = tk.Entry(tuning_frame, width=16)
+        self.__chopper_output_tolerance_entry.insert(0, "2.0")
+        self.__chopper_output_tolerance_entry.grid(row=5, column=1, padx=8, pady=8, sticky="w")
+        tk.Button(tuning_frame, text="Set Output Tolerance", command=self.__on_set_chopper_output_tolerance).grid(row=5, column=2, padx=8, pady=8)
 
         manual_frame = tk.LabelFrame(frame, text="Manual Device Controls")
         manual_frame.pack(fill=tk.X, pady=(0, 8))
@@ -320,6 +337,11 @@ class LaserSyncTestGUI:
 
         self.__timing_label = tk.Label(status_frame, text="Timing: skew=1.000 warmup=5.000 startup=5.000 settling=5.000", font=("Arial", 12))
         self.__timing_label.pack(anchor="w", padx=8, pady=(4, 0))
+
+        def resize_status(event):
+            for label in (self.__chopper_label, self.__timing_label):
+                label.configure(wraplength=max(100, event.width - 16), justify="left")
+        status_frame.bind("<Configure>", resize_status)
 
         # Bind only this panel's widgets: bind_all would steal wheel events
         # from other central-GUI tabs and leave bindings behind on close.
@@ -423,6 +445,10 @@ class LaserSyncTestGUI:
             uuids.UUID_LASER_CONTROLLER,
             subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_settling_time", False, True, True),
         )
+        self.__chopper_output_tolerance_kv = handle.add_remote_kv(
+            uuids.UUID_LASER_CONTROLLER,
+            subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_output_tolerance_hz", False, True, True),
+        )
         self.__chopper_frequency_kv = handle.add_remote_kv(
             uuids.UUID_LASER_CONTROLLER,
             subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_frequency_hz", False, True, True),
@@ -487,6 +513,8 @@ class LaserSyncTestGUI:
                     self.__set_tuning_kv(self.__chopper_startup_time_kv, payload, "chopper_startup_time")
                 elif cmd == "set_chopper_settling_time":
                     self.__set_tuning_kv(self.__chopper_settling_time_kv, payload, "chopper_settling_time")
+                elif cmd == "set_chopper_output_tolerance":
+                    self.__set_tuning_kv(self.__chopper_output_tolerance_kv, payload, "chopper_output_tolerance")
                 elif cmd == "set_chopper_frequency":
                     self.__set_chopper_frequency(payload)
                 elif cmd == "preinit":
@@ -557,11 +585,15 @@ class LaserSyncTestGUI:
         elif label == "chopper_startup_time":
             self.__chopper_startup_time_value = float(value)
             msg = f"Set chopper startup time to {value:.3f}"
+        elif label == "chopper_output_tolerance":
+            self.__chopper_output_tolerance_value = float(value)
+            self.__ui_queue.put(("chopper_output_tolerance_applied", float(value)))
+            msg = f"Set chopper output tolerance to +/- {value:g} Hz"
         else:
             self.__chopper_settling_time_value = float(value)
             msg = f"Set chopper settling time to {value:.3f}"
 
-        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value)))
+        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value, self.__chopper_output_tolerance_value)))
         self.__ui_queue.put(("result", msg))
 
     def __set_chopper_frequency(self, value: float):
@@ -863,8 +895,13 @@ class LaserSyncTestGUI:
             if settling is not None:
                 self.__chopper_settling_time_value = settling
 
+        if self.__chopper_output_tolerance_kv is not None:
+            tolerance, _, _ = wait_for(self.__chopper_output_tolerance_kv.try_get(), timeout=5.0)
+            if tolerance is not None:
+                self.__chopper_output_tolerance_value = tolerance
+
         self.__ui_queue.put(("configured", (self.__preinit_phase_value, self.__target_phase_value, self.__initial_phase_value)))
-        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value)))
+        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value, self.__chopper_output_tolerance_value)))
 
     def __ui_tick(self):
         while not self.__ui_queue.empty():
@@ -879,17 +916,24 @@ class LaserSyncTestGUI:
                 p_val, t_val, i_val = payload
                 self.__configured_label.config(text=f"Configured: preinit={p_val:.3f} target={t_val:.3f} initial={i_val:.3f}")
             elif msg == "timing":
-                skew, warmup, startup, settling = payload
-                self.__timing_label.config(text=f"Timing: skew={skew:.3f} warmup={warmup:.3f} startup={startup:.3f} settling={settling:.3f}")
+                skew, warmup, startup, settling, tolerance = payload
+                self.__chopper_output_tolerance_displayed_text = self.__update_following_entry(
+                    self.__chopper_output_tolerance_entry, tolerance, self.__chopper_output_tolerance_displayed_text)
+                self.__timing_label.config(text=f"Timing: skew={skew:.3f} warmup={warmup:.3f} startup={startup:.3f} settling={settling:.3f}, output tolerance=+/- {tolerance:g} Hz")
             elif msg == "result":
                 self.__result_label.config(text=f"Last action: {payload}")
-            elif msg == "chopper_target_applied":
+            elif msg in ("chopper_target_applied", "chopper_output_tolerance_applied"):
                 # Resume following readback only if the user has not started a
                 # different edit while this request was in flight.
-                text = self.__chopper_frequency_entry.get().strip()
+                entry = (self.__chopper_frequency_entry if msg == "chopper_target_applied"
+                         else self.__chopper_output_tolerance_entry)
+                text = entry.get().strip()
                 try:
                     if float(text) == payload:
-                        self.__chopper_frequency_displayed_text = text
+                        if msg == "chopper_target_applied":
+                            self.__chopper_frequency_displayed_text = text
+                        else:
+                            self.__chopper_output_tolerance_displayed_text = text
                 except ValueError:
                     pass
             elif msg == "source_status":
@@ -926,7 +970,11 @@ class LaserSyncTestGUI:
 
     def __update_chopper_frequency_entry(self, frequency):
         self.__chopper_frequency_value = frequency
-        entry = self.__chopper_frequency_entry
+        self.__chopper_frequency_displayed_text = self.__update_following_entry(
+            self.__chopper_frequency_entry, frequency, self.__chopper_frequency_displayed_text)
+
+    @staticmethod
+    def __update_following_entry(entry, frequency, displayed_text):
         # Polling must not erase a focused or unsent edit, even after focus moves
         # to the Set button. The status line always shows the latest readback.
         try:
@@ -935,14 +983,14 @@ class LaserSyncTestGUI:
             # A ttk dropdown has Tcl-only widgets (such as "popdown") that
             # tkinter cannot resolve to Python widgets. Preserve the edit for
             # this tick while allowing the status display and timer to update.
-            return
-        if focused or entry.get().strip() != self.__chopper_frequency_displayed_text:
-            return
+            return displayed_text
+        if focused or entry.get().strip() != displayed_text:
+            return displayed_text
         text = "" if frequency is None else f"{float(frequency):g}"
         if entry.get() != text:
             entry.delete(0, tk.END)
             entry.insert(0, text)
-        self.__chopper_frequency_displayed_text = text
+        return text
 
     def __periodic_refresh(self):
         if self.__run and self.__connected:
@@ -1027,6 +1075,16 @@ class LaserSyncTestGUI:
             self.__result_label.config(text="Last action: invalid chopper settling time")
             return
         self.__cmd_queue.put(("set_chopper_settling_time", value))
+
+    def __on_set_chopper_output_tolerance(self):
+        try:
+            value = float(self.__chopper_output_tolerance_entry.get().strip())
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError()
+        except ValueError:
+            self.__result_label.config(text="Last action: output tolerance must be finite and positive")
+            return
+        self.__cmd_queue.put(("set_chopper_output_tolerance", value))
 
     def __on_preinit(self):
         self.__cmd_queue.put(("preinit", None))

@@ -36,6 +36,7 @@ class DummyLaserSyncProvider:
         self.__laser_warmup_time = laser_warmup_time
         self.__chopper_startup_time = chopper_startup_time
         self.__chopper_settling_time = chopper_settling_time
+        self.__chopper_output_tolerance_hz = 2.0
 
         self.__target_phase = 0
         self.__laser_on = False
@@ -77,7 +78,9 @@ class DummyLaserSyncProvider:
             waveform_connected=True,
             chopper_enabled=chopper_on,
             chopper_at_target=chopper_on,
-            frequency_tolerance_hz=2.0,
+            frequency_tolerance_hz=self.__chopper_output_tolerance_hz,
+            expected_output_frequency_hz=self.__chopper_frequency_hz,
+            output_frequency_tolerance_hz=self.__chopper_output_tolerance_hz,
             chopper_settled=settled,
             chopper_settling_remaining=self.__settling_remaining(),
         )
@@ -117,6 +120,15 @@ class DummyLaserSyncProvider:
 
     def get_chopper_settling_time(self):
         return self.__chopper_settling_time
+
+    def set_chopper_output_tolerance_hz(self, tolerance_hz: float):
+        if isinstance(tolerance_hz, bool) or not math.isfinite(tolerance_hz) or tolerance_hz <= 0:
+            return False, "Chopper output tolerance must be finite and positive."
+        self.__chopper_output_tolerance_hz = float(tolerance_hz)
+        return True, f"Chopper output tolerance set to {tolerance_hz:g} Hz."
+
+    def get_chopper_output_tolerance_hz(self):
+        return self.__chopper_output_tolerance_hz
 
     def __settling_remaining(self):
         if not self.__chopper_on or self.__chopper_started_time is None:
@@ -255,7 +267,7 @@ class DummyLaserSyncProvider:
         self.__daemon.stop()
 
 class LaserSyncStatus:
-    def __init__(self, laser_on: bool, laser_warming_up: bool, chopper_on: bool, chopper_starting_up: bool, current_phase: float, target_phase: float, preinit_phase=None, configured_target_phase=None, chopper_frequency_hz=None, desired_laser_on=None, desired_chopper_on=None, chopper_spinning=None, target_chopper_frequency_hz=None, chopper_connected=None, waveform_connected=None, chopper_recovery_exhausted=False, chopper_error=None, waveform_error=None, chopper_enabled=None, chopper_at_target=None, frequency_tolerance_hz=None, requested_chopper_frequency_hz=None, chopper_settled=None, chopper_settling_remaining=None, target_motion_ready=None):
+    def __init__(self, laser_on: bool, laser_warming_up: bool, chopper_on: bool, chopper_starting_up: bool, current_phase: float, target_phase: float, preinit_phase=None, configured_target_phase=None, chopper_frequency_hz=None, desired_laser_on=None, desired_chopper_on=None, chopper_spinning=None, target_chopper_frequency_hz=None, chopper_connected=None, waveform_connected=None, chopper_recovery_exhausted=False, chopper_error=None, waveform_error=None, chopper_enabled=None, chopper_at_target=None, frequency_tolerance_hz=None, requested_chopper_frequency_hz=None, chopper_settled=None, chopper_settling_remaining=None, target_motion_ready=None, expected_output_frequency_hz=None, output_frequency_tolerance_hz=None):
         self.laser_on = laser_on
         self.laser_warming_up = laser_warming_up
         self.chopper_on = chopper_on
@@ -281,6 +293,8 @@ class LaserSyncStatus:
         self.chopper_settled = chopper_settled
         self.chopper_settling_remaining = chopper_settling_remaining
         self.target_motion_ready = target_motion_ready
+        self.expected_output_frequency_hz = expected_output_frequency_hz
+        self.output_frequency_tolerance_hz = output_frequency_tolerance_hz
 
     def encode(self) -> bytes:
         return pickle.dumps(self)
@@ -305,6 +319,8 @@ class LaserSyncStatus:
             ("chopper_settled", None),
             ("chopper_settling_remaining", None),
             ("target_motion_ready", None),
+            ("expected_output_frequency_hz", None),
+            ("output_frequency_tolerance_hz", None),
         ):
             if not hasattr(status, name):
                 setattr(status, name, default)
@@ -326,6 +342,7 @@ class LaserDefaults:
     laser_warmup_time: float = 5.0
     chopper_startup_time: float = 5.0
     chopper_settling_time: float = 5.0
+    chopper_output_tolerance_hz: float = 2.0
 
 class LaserSyncSubsystem:
     PHASE_EPSILON = 1e-2
@@ -370,6 +387,7 @@ class LaserSyncSubsystem:
         self.__laser_warmup_time = defaults.laser_warmup_time
         self.__chopper_startup_time = defaults.chopper_startup_time
         self.__chopper_settling_time = defaults.chopper_settling_time
+        self.__chopper_output_tolerance_hz = defaults.chopper_output_tolerance_hz
         self.__requested_chopper_frequency_hz = None
         self.__status_publisher = None
         self.__timing_status_publisher = None
@@ -399,6 +417,9 @@ class LaserSyncSubsystem:
         ok, status = self.__sync.set_chopper_settling_time(self.__chopper_settling_time)
         if not ok:
             raise RuntimeError(f"Failed to set chopper settling time during startup: {status}")
+        ok, status = self.__sync.set_chopper_output_tolerance_hz(self.__chopper_output_tolerance_hz)
+        if not ok:
+            raise RuntimeError(f"Failed to set chopper output tolerance during startup: {status}")
         ok, status = self.__sync.set_target_phase(self.__initial_phase)
         if not ok:
             raise RuntimeError(f"Failed to set target phase during startup: {status}")
@@ -472,6 +493,8 @@ class LaserSyncSubsystem:
                 self.__chopper_startup_time = 5.0
             if len(values) >= 7:
                 self.__chopper_settling_time = float(pickle.loads(values[6]))
+            if len(values) >= 8:
+                self.__chopper_output_tolerance_hz = float(pickle.loads(values[7]))
 
             self.__logger.log(
                 f"Loaded laser config preinit_phase={self.__preinit_phase}, target_phase={self.__target_phase}, initial_phase={self.__initial_phase}, skew_rate={self.__skew_rate}, laser_warmup_time={self.__laser_warmup_time}, chopper_startup_time={self.__chopper_startup_time}",
@@ -503,6 +526,7 @@ class LaserSyncSubsystem:
                 pickle.dumps(self.__laser_warmup_time),
                 pickle.dumps(self.__chopper_startup_time),
                 pickle.dumps(self.__chopper_settling_time),
+                pickle.dumps(self.__chopper_output_tolerance_hz),
             ])
             res.write(bdata)
             res.close()
@@ -543,6 +567,7 @@ class LaserSyncSubsystem:
                 pickle.dumps(self.__laser_warmup_time),
                 pickle.dumps(self.__chopper_startup_time),
                 pickle.dumps(self.__chopper_settling_time),
+                pickle.dumps(self.__chopper_output_tolerance_hz),
             ])
             res.write(bdata)
             res.close()
@@ -636,7 +661,7 @@ class LaserSyncSubsystem:
 
         return bool(ok), b_status
 
-    def __put_status_item_if_changed(self, code: int, severity: int, message: str):
+    def __put_status_item_if_changed(self, code: int, severity: int, message: str, **data):
         if self.__subsystem is None:
             return
 
@@ -647,9 +672,9 @@ class LaserSyncSubsystem:
         self.__subsystem.put_status_item(StatusItem(severity, code, message))
         self.__status_item_cache[code] = status
         if severity == StatusItem.STATE_ALARM:
-            self.__log(message, level="ERROR", event="laser_status_alarm", status_code=code)
+            self.__log(message, level="ERROR", event="laser_status_alarm", status_code=code, **data)
         elif severity == StatusItem.STATE_WARN:
-            self.__log(message, level="WARNING", event="laser_status_warning", status_code=code)
+            self.__log(message, level="WARNING", event="laser_status_warning", status_code=code, **data)
 
     def __clear_status_item_if_exists(self, code: int):
         if self.__subsystem is None:
@@ -719,7 +744,15 @@ class LaserSyncSubsystem:
         elif laser_on and chopper_ready:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Ready")
         elif chopper_on and not chopper_ready:
-            self.__put_status_item_if_changed(0, StatusItem.STATE_WARN, "Chopper not at target frequency")
+            if getattr(provider_status, "chopper_at_target", None) is True:
+                self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Chopper settling")
+            else:
+                self.__put_status_item_if_changed(
+                    0, StatusItem.STATE_WARN, "Chopper not at target frequency",
+                    measured_output_frequency_hz=getattr(provider_status, "measured_chopper_frequency_hz", None),
+                    expected_output_frequency_hz=getattr(provider_status, "expected_output_frequency_hz", None),
+                    output_frequency_tolerance_hz=getattr(provider_status, "output_frequency_tolerance_hz", None),
+                    controller_target_frequency_hz=getattr(provider_status, "target_chopper_frequency_hz", None))
         elif provider_status is not None and not chopper_on and provider_status.chopper_spinning:
             self.__put_status_item_if_changed(0, StatusItem.STATE_INFO, "Chopper disabled; still spinning")
         elif laser_on:
@@ -1140,6 +1173,8 @@ class LaserSyncSubsystem:
             chopper_enabled=getattr(provider_status, "chopper_enabled", None),
             chopper_at_target=getattr(provider_status, "chopper_at_target", None),
             frequency_tolerance_hz=getattr(provider_status, "frequency_tolerance_hz", None),
+            expected_output_frequency_hz=getattr(provider_status, "expected_output_frequency_hz", None),
+            output_frequency_tolerance_hz=getattr(provider_status, "output_frequency_tolerance_hz", None),
             requested_chopper_frequency_hz=getattr(provider_status, "requested_chopper_frequency_hz", None),
             chopper_settled=getattr(provider_status, "chopper_settled", None),
             chopper_settling_remaining=getattr(provider_status, "chopper_settling_remaining", None),
@@ -1379,6 +1414,19 @@ class LaserSyncSubsystem:
     def __on_chopper_settling_time_read(self, _requester):
         return (magics.TRANSOP_STATE_OK, self.__chopper_settling_time)
 
+    def __on_chopper_output_tolerance_write(self, _h, _requester, value: float):
+        ok, status = self.__sync.set_chopper_output_tolerance_hz(value)
+        if not ok:
+            return (magics.TRANSOP_STATE_REJ, self.__to_bytes(status))
+        self.__chopper_output_tolerance_hz = float(value)
+        self.__request_config_save()
+        self.__log(f"Chopper output tolerance set to {value:g} Hz.",
+                   event="set_chopper_output_tolerance", output_frequency_tolerance_hz=value)
+        return (magics.TRANSOP_STATE_OK, OP_OK)
+
+    def __on_chopper_output_tolerance_read(self, _requester):
+        return (magics.TRANSOP_STATE_OK, self.__chopper_output_tolerance_hz)
+
     def __on_chopper_frequency_write(self, _h, _requester, value: float):
         ok, status = self.__sync.set_chopper_frequency_hz(value)
         if not ok:
@@ -1468,6 +1516,12 @@ class LaserSyncSubsystem:
         chopper_settling_kv.on_set(self.__on_chopper_settling_time_write)
         chopper_settling_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_chopper_settling_time_write))
         chopper_settling_kv.on_get(self.__on_chopper_settling_time_read)
+
+        chopper_tolerance_kv = handle.add_kv_handler(b"chopper_output_tolerance_hz")
+        chopper_tolerance_kv.set_type(types.FloatTypeSpecifier())
+        chopper_tolerance_kv.on_set(self.__on_chopper_output_tolerance_write)
+        chopper_tolerance_kv.set_write_resources(ordinary).on_set_request(self.__control_kv(self.__on_chopper_output_tolerance_write))
+        chopper_tolerance_kv.on_get(self.__on_chopper_output_tolerance_read)
 
         chopper_frequency_kv = handle.add_kv_handler(b"chopper_frequency_hz")
         chopper_frequency_kv.set_type(types.FloatTypeSpecifier())
