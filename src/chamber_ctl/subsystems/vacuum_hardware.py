@@ -534,9 +534,14 @@ class HardwareVacuumProvider(VacuumProvider):
     @staticmethod
     def _same_setpoint(left: float, right: float, config: MFCConfig,
                        left_resolution=0.0, right_resolution=0.0) -> bool:
-        # Each reported value represents a rounding interval of half its last
-        # digit. An unrounded requested value contributes no uncertainty.
-        tolerance = max(config.full_scale * 1e-5, (left_resolution + right_resolution) / 2)
+        # Captured LS replies differ from the exact command by more than half
+        # the last printed digit in either direction. Allow one printed digit
+        # for that comparison, without inferring actuator resolution or changing
+        # the command. Comparisons between two reports keep their existing bound.
+        resolution = (left_resolution + right_resolution) / 2
+        if not left_resolution or not right_resolution:
+            resolution = max(left_resolution, right_resolution)
+        tolerance = max(config.full_scale * 1e-5, resolution)
         tolerance += 4 * max(math.ulp(left), math.ulp(right), math.ulp(tolerance))
         return math.isclose(left, right, rel_tol=1e-6, abs_tol=tolerance)
 
@@ -601,7 +606,13 @@ class HardwareVacuumProvider(VacuumProvider):
                     raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
                         f"Alicat acknowledgement does not match the requested setpoint: "
                         f"sent {value:.12g} {config.units}, acknowledged request {requested:.12g} {config.units}")
-                if not self._same_setpoint(actual, value, config, actual_resolution):
+                # Actual and requested in the same ACK describe the accepted
+                # demand. A whole displayed step between them still signals a
+                # limit, even when each is near the full-precision command.
+                ack_resolution = max(actual_resolution, requested_resolution)
+                ack_margin = 4 * max(math.ulp(actual), math.ulp(requested), math.ulp(ack_resolution))
+                ack_disagrees = actual != requested and abs(actual - requested) >= ack_resolution - ack_margin
+                if ack_disagrees or not self._same_setpoint(actual, value, config, actual_resolution):
                     raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
                         f"Alicat limited the setpoint to {actual:.12g} {config.units}; requested {value:.12g} {config.units}")
                 if value > 0 and before.pid_ready:

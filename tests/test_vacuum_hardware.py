@@ -376,19 +376,90 @@ def test_fractional_pid_setpoints_accept_rounded_ack_and_independent_readback(
     assert sum(request.startswith(b"ALS ") for request in serial.writes) == 1
 
 
-@pytest.mark.parametrize("offset_field,diagnostic", [
-    ("acknowledged_offset_sccm", "acknowledgement does not match"),
-    ("actual_offset_sccm", "limited the setpoint"),
-    ("readback_offset_sccm", "readback does not confirm"),
+@pytest.mark.parametrize("requested,printed", [
+    (0.0345211130047, "+00.034"),
+    (0.0304987826232, "+00.031"),
+    (0.0325606065747, "+00.032"),
 ])
-def test_rounded_reply_still_rejects_a_changed_setpoint_beyond_its_last_digit(offset_field, diagnostic):
+@pytest.mark.parametrize("commissioned_frame", [False, True])
+def test_captured_process_ack_accepts_full_digit_difference_without_changing_command(
+        requested, printed, commissioned_frame):
+    # Captured process replies differ by more than half a printed digit in both
+    # directions. They do not establish the device's internal control resolution.
+    device = Alicat("N")
+    command = f"NLS {requested:.12g} 7\r".encode()
+    captured_ack = f"N {printed} {printed} 7 SLPM\r".encode()
+
+    def respond(request):
+        if request == command:
+            device.setpoint = float(printed)
+            return captured_ack
+        return device(request)
+
+    frame_units = "SLPM" if commissioned_frame else None
+    config = mfc_config(address="N", measurement_units=frame_units, frame_setpoint_units=frame_units)
+    instance, _, _, _, serial = provider(alicat=respond)
+    instance.config = replace(instance.config, mfcs=(config,))
+    instance.start()
+    instance.refresh_hardware_status()
+    serial.writes.clear()
+    ok, message = instance.set_mfc_setpoint("hydrogen", requested)
+    assert ok, message
+    state = instance.get_hardware_status().mfcs[0]
+    assert state.connected and state.setpoint == float(printed)
+    assert serial.writes.count(command) == 1
+    expected = [command, b"N\r"] if commissioned_frame else [
+        b"NLR\r", b"NLS\r", b"N\r", command, b"NLR\r", b"NLS\r", b"N\r"]
+    assert serial.writes == expected
+
+
+@pytest.mark.parametrize("printed,reply_code", [("+00.035", 7), ("+00035", 12), ("+3.5e-2", 7)])
+@pytest.mark.parametrize("command_code", [7, 12])
+@pytest.mark.parametrize("requested_sccm,accepted", [
+    (33.9999, False), (34.0, True), (34.4987826232, True),
+    (35.9, True), (36.0, True), (36.0001, False),
+])
+def test_printed_digit_allowance_has_unit_converted_bounds(
+        printed, reply_code, command_code, requested_sccm, accepted):
+    command_factor = 1000 if command_code == 7 else 1
+    label = "SLPM" if reply_code == 7 else "SCCM"
+    command = f"ALS {requested_sccm / command_factor:.12g} {command_code}\r".encode()
+    device = Alicat()
+
+    def respond(request):
+        if request == command:
+            device.setpoint = 0.035 if command_code == 7 else 35
+            return f"A {printed} {printed} {reply_code} {label}\r".encode()
+        return device(request)
+
+    units = "SLPM" if command_code == 7 else "SCCM"
+    config = mfc_config(units=units, unit_code=command_code, full_scale=20000 / command_factor,
+                        measurement_units=units, frame_setpoint_units=units)
+    instance, _, _, _, serial = provider(alicat=respond)
+    instance.config = replace(instance.config, mfcs=(config,))
+    instance.start()
+    instance.refresh_hardware_status()
+    serial.writes.clear()
+    ok, message = instance.set_mfc_setpoint("hydrogen", requested_sccm / command_factor)
+    assert ok is accepted, message
+    assert serial.writes == ([command, b"A\r"] if accepted else [command])
+    if not accepted:
+        assert "acknowledgement does not match" in message
+
+
+@pytest.mark.parametrize("offset_field,offset,diagnostic", [
+    ("acknowledged_offset_sccm", 2.0, "acknowledgement does not match"),
+    ("actual_offset_sccm", 1.0, "limited the setpoint"),
+    ("readback_offset_sccm", 2.0, "readback does not confirm"),
+])
+def test_rounded_reply_still_rejects_a_changed_setpoint_beyond_its_last_digit(offset_field, offset, diagnostic):
     device = RoundedAlicat()
     instance, _, _, _, serial = provider(alicat=device)
     instance.config = replace(instance.config, mfcs=(mfc_config(
         measurement_units="SCCM", frame_setpoint_units="SCCM"),))
     instance.start()
     instance.refresh_hardware_status()
-    setattr(device, offset_field, 1.0)
+    setattr(device, offset_field, offset)
     ok, message = instance.set_mfc_setpoint("hydrogen", 0.03525)
     assert not ok and diagnostic in message
     assert "reply b'A " in message
