@@ -151,6 +151,45 @@ def test_finalization_wait_does_not_swallow_other_dds_failures(monkeypatch):
         probe._wait_run_finalized(uuid.uuid4(), time.monotonic() + 1)
 
 
+def test_acquisition_idle_waits_for_publication_after_this_run(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    run_id = uuid.uuid4()
+    observations = iter([
+        {"state": "finalizing", "run_id": str(run_id)},
+        {"state": "idle", "last_run_id": str(uuid.uuid4())},
+        {"state": "idle", "last_run_id": str(run_id)},
+    ])
+    monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline: next(observations))
+    monkeypatch.setattr(probe_module.time, "sleep", lambda _seconds: None)
+    result = probe._wait_acquisition_idle(run_id, time.monotonic() + 1)
+    assert result == {"state": "idle", "last_run_id": str(run_id)}
+
+
+def test_acquisition_idle_wait_has_deadline_and_keeps_last_observed_state(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    clock = [0.0]
+    monkeypatch.setattr(probe_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(probe_module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline: {"state": "finalizing"})
+    with pytest.raises(TimeoutError, match="state finalizing"):
+        probe._wait_acquisition_idle(uuid.uuid4(), 0.2)
+
+
+def test_acquisition_idle_wait_preserves_recovery_failure_and_dds_errors(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline:
+                        {"state": "recovery_required", "finalization_detail": "Spool release failed"})
+    with pytest.raises(RuntimeError, match="Spool release failed"):
+        probe._wait_acquisition_idle(uuid.uuid4(), time.monotonic() + 1)
+
+    def disconnected(_deadline):
+        raise RuntimeError("Provider disconnected")
+
+    monkeypatch.setattr(probe, "_assert_acquisition", disconnected)
+    with pytest.raises(RuntimeError, match="Provider disconnected"):
+        probe._wait_acquisition_idle(uuid.uuid4(), time.monotonic() + 1)
+
+
 @pytest.mark.parametrize("rejection,success", [
     (b"Resource is claimed or cleanup is still pending.", True),
     (b"Provider disconnected", False),
@@ -252,7 +291,14 @@ def test_smoke_runs_twice_only_after_confirmed_cleanup_with_fresh_records_and_wa
     ownership = {"held": False, "finalized": False}
     trace = []
     monkeypatch.setattr(probe_module, "_assert_isolated", lambda _setup: None)
-    monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline: {"state": "idle"})
+    monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline:
+                        {"state": "idle", "last_run_id": run_ids[-1] if run_ids else None})
+    monkeypatch.setattr(probe, "_smoke_vacuum", lambda _deadline: {"returned_to_zero": True})
+    monkeypatch.setattr(probe, "_smoke_source", lambda _deadline: trace.append("source") or {
+        "state": "off", "claims_released": True,
+    })
+    monkeypatch.setattr(probe, "_begin_batch_scope", lambda _deadline: trace.append("batch acquire"))
+    monkeypatch.setattr(probe, "_end_batch_scope", lambda _deadline: trace.append("batch release"))
     monkeypatch.setattr(probe, "_check_claim_policy", lambda _deadline: {
         "activity_conflict_rejected": True, "operator_coexists": True,
     })
@@ -295,7 +341,9 @@ def test_smoke_runs_twice_only_after_confirmed_cleanup_with_fresh_records_and_wa
         assert report["claims_released"]
         assert all(run["status"] == "STOPPED" and run["claims_released"] for run in report["runs"])
         assert report["runs"][0]["hdf5_artifacts"] != report["runs"][1]["hdf5_artifacts"]
-        assert trace == ["idle", "prepare", "finalized", "idle", "prepare", "finalized", "idle"]
+        assert trace == ["idle", "source", "batch acquire", "prepare", "finalized", "idle",
+                         "prepare", "finalized", "idle", "batch release"]
+        assert report["source_control"]["claims_released"]
 
 
 @pytest.mark.parametrize("reuse", ["identity", "artifacts"])
@@ -310,7 +358,309 @@ def test_smoke_rejects_reused_run_or_waveform_identity(tmp_path, monkeypatch, re
     monkeypatch.setattr(probe_module, "_assert_isolated", lambda _setup: None)
     monkeypatch.setattr(probe, "_assert_acquisition", lambda _deadline: {})
     monkeypatch.setattr(probe, "_check_claim_policy", lambda _deadline: {})
+    monkeypatch.setattr(probe, "_smoke_vacuum", lambda _deadline: {"returned_to_zero": True})
+    monkeypatch.setattr(probe, "_smoke_source", lambda _deadline: {"state": "off", "claims_released": True})
+    monkeypatch.setattr(probe, "_begin_batch_scope", lambda _deadline: None)
+    monkeypatch.setattr(probe, "_end_batch_scope", lambda _deadline: None)
     monkeypatch.setattr(probe, "_wait_resources_idle", lambda _deadline: None)
     monkeypatch.setattr(probe, "_smoke_exposure", lambda _deadline: next(reports))
     with pytest.raises(RuntimeError, match="Consecutive exposures reused"):
         probe.smoke_test()
+
+
+def test_vacuum_smoke_refuses_hardware_before_acquiring_or_commanding(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    monkeypatch.setattr(probe, "_get", lambda *_args: b'{"backend":"hardware"}')
+    monkeypatch.setattr(probe_module, "ResourceSession", lambda *_args, **_kwargs: pytest.fail("Claimed hardware"))
+    with pytest.raises(RuntimeError, match="not explicitly simulated"):
+        probe._smoke_vacuum(time.monotonic() + 1)
+
+
+def test_vacuum_smoke_checks_response_and_releases_control(monkeypatch):
+    calls, closed = [], []
+    state = {"backend": "simulation", "control": {"gas_flow_enabled": False, "gas_generation": 1}, "gauges": [
+        {"channel_id": "chamber", "pressure_mbar": 1e-5}], "mfcs": [
+        {"channel_id": "gas_1", "full_scale": 20.0, "units": "SLPM", "setpoint": 0.0,
+         "measured_flow": 0.0}]}
+    target = uuids.UUID_VACUUM_CONTROLLER
+
+    class Session:
+        def __init__(self, _handle, resources, **_kwargs):
+            assert resources == [(target, b"control")]
+
+        def call(self, _event, payload, **kwargs):
+            assert kwargs == {"target": [target]}
+            data = json.loads(payload)
+            if _event == b"pressure_control":
+                calls.append(data["action"])
+                state["control"]["gas_flow_enabled"] = data["action"] == "gas_enable"
+                state["control"]["gas_generation"] += 1
+                if data["action"] == "gas_disable":
+                    state["mfcs"][0].update(setpoint=0, measured_flow=0)
+            else:
+                assert data["gas_generation"] == state["control"]["gas_generation"]
+                assert state["control"]["gas_flow_enabled"]
+                value = data["value"]
+                calls.append(value)
+                state["mfcs"][0].update(setpoint=value, measured_flow=value / 2)
+                state["gauges"][0]["pressure_mbar"] = 0.02
+            return SimpleNamespace(is_in_progress=lambda: False,
+                                   get_state=lambda _target: client.EVENT_OK,
+                                   get_result=lambda _target: probe_module.OP_OK + b'{"ok":true}')
+
+        def close(self):
+            closed.append(True)
+            return complete()
+
+    monkeypatch.setattr(probe_module, "ResourceSession", Session)
+    handle = SimpleNamespace(add_event_provider=lambda name: name)
+    probe = SimulationProbe(None, None, handle)
+    monkeypatch.setattr(probe, "_get", lambda *_args: json.dumps(state).encode())
+    monkeypatch.setattr(probe, "_wait_resources_idle", lambda _deadline: None)
+    report = probe._smoke_vacuum(time.monotonic() + 1)
+    assert calls == ["gas_enable", 0.035, "gas_disable"]
+    assert closed == [True]
+    assert report["confirmed_setpoint"] == 0.035 and report["returned_to_zero"]
+    assert report["pressure_mbar"] > report["initial_pressure_mbar"]
+    assert not state["control"]["gas_flow_enabled"]
+
+
+def test_source_is_in_both_registration_and_cleanup_inventories():
+    assert uuids.UUID_SOURCE_CONTROLLER in probe_module.CONTROL_PROVIDERS
+    assert probe_module.PARTICIPANTS.count(uuids.UUID_SOURCE_CONTROLLER) == 1
+
+
+def test_source_smoke_refuses_hardware_before_claiming_or_commanding(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    monkeypatch.setattr(probe, "_get", lambda *_args: b'{"backend":"hardware","state":"off"}')
+    monkeypatch.setattr(probe_module, "_connect_client", lambda *_args: pytest.fail("Connected an operator"))
+    monkeypatch.setattr(probe_module, "ResourceSession", lambda *_args, **_kwargs: pytest.fail("Claimed hardware"))
+    with pytest.raises(RuntimeError, match="not explicitly simulated"):
+        probe._smoke_source(time.monotonic() + 1)
+
+
+def _source_smoke_fixture(monkeypatch, *, restart_on_revoke=False, expire=True, reject_start=False,
+                          blocked_phase=True, target_phase=True):
+    clock = [0.0]
+    sessions, commands, closes, idle_checks = [], [], [], []
+    source_session = str(uuid.uuid4())
+    target = uuids.UUID_SOURCE_CONTROLLER
+    state = {
+        "backend": "simulation", "state": "off", "session_id": None, "run_id": None,
+        "beam_permitted": False, "laser_on": False, "laser_warming_up": False,
+        "target_running": False, "chopper_ready": False, "laser_status_fresh": True,
+        "target_status_fresh": True, "device_claims_held": False,
+        "phase_at_blocked": blocked_phase, "phase_at_target": target_phase,
+    }
+    expires = [None]
+    own_handle = SimpleNamespace(add_event_provider=lambda name: ("activity", name))
+    other_handle = SimpleNamespace(add_event_provider=lambda name: ("operator", name))
+
+    class Session:
+        def __init__(self, handle, resources, *, mode, purpose):
+            assert resources == [(target, b"control")]
+            assert handle is (other_handle if mode == b"operator" else own_handle)
+            self.mode, self.active = mode, False
+            sessions.append(self)
+
+        def acquire(self):
+            self.active = True
+            return complete(self)
+
+        def is_active(self):
+            return self.active
+
+        def call(self, event, payload, *, target):
+            assert target == [uuids.UUID_SOURCE_CONTROLLER]
+            actor, name = event
+            assert actor == self.mode.decode(), "Protected event must belong to the claim's requester"
+            assert self.active
+            body = json.loads(payload)
+            commands.append((self.mode, name, body))
+            outcome = client.EVENT_OK
+            result = b"{}"
+            if name == b"source_on":
+                if reject_start:
+                    outcome, result = b"rejected", b"Cannot start simulated source"
+                else:
+                    state.update(state="ready", session_id=source_session, laser_on=True,
+                                 laser_warming_up=False, target_running=True, chopper_ready=True,
+                                 device_claims_held=True)
+                    result = json.dumps({"session_id": source_session}).encode()
+            elif name == b"source_permit":
+                assert body["session_id"] == source_session
+                if body["allowed"]:
+                    assert self.mode == b"activity"
+                    state.update(state="transmitting", run_id=body["run_id"], beam_permitted=True)
+                    expires[0] = clock[0] + 2.0
+                else:
+                    state.update(state="ready", beam_permitted=False, laser_warming_up=restart_on_revoke)
+                    expires[0] = None
+            elif name == b"source_off":
+                state.update(state="off", laser_on=False, laser_warming_up=False,
+                             target_running=False, chopper_ready=False, device_claims_held=False,
+                             beam_permitted=False)
+                expires[0] = None
+            else:
+                pytest.fail(f"Unexpected source command {name!r}")
+            return SimpleNamespace(is_in_progress=lambda: False, get_state=lambda _target: outcome,
+                                   get_result=lambda _target: result)
+
+        def release(self, _reason=b""):
+            self.active = False
+            closes.append(self.mode)
+            return complete(self)
+
+        close = release
+
+    monkeypatch.setattr(probe_module, "ResourceSession", Session)
+    monkeypatch.setattr(probe_module, "_connect_client", lambda *_args: (
+        SimpleNamespace(close=lambda: closes.append("connection")), other_handle,
+    ))
+    monkeypatch.setattr(probe_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(probe_module.time, "sleep", lambda duration: clock.__setitem__(0, clock[0] + duration))
+    probe = SimulationProbe(None, None, own_handle)
+
+    def get(provider, key, _deadline):
+        assert (provider, key) == (target, b"status")
+        if expire and expires[0] is not None and clock[0] >= expires[0]:
+            state.update(state="ready", beam_permitted=False)
+            expires[0] = None
+        return json.dumps(state).encode()
+
+    monkeypatch.setattr(probe, "_get", get)
+    monkeypatch.setattr(probe, "_wait_resources_idle", lambda _deadline: idle_checks.append(True))
+    return probe, sessions, commands, closes, idle_checks, state
+
+
+def test_source_smoke_preserves_warm_session_across_runs_and_expires_permission(monkeypatch):
+    probe, sessions, commands, closes, idle_checks, state = _source_smoke_fixture(monkeypatch)
+    report = probe._smoke_source(10.0)
+    assert [name for _mode, name, _payload in commands] == [
+        b"source_on", b"source_permit", b"source_permit", b"source_permit", b"source_off",
+    ]
+    grants = [body for _mode, name, body in commands if name == b"source_permit" and body["allowed"]]
+    assert len({grant["run_id"] for grant in grants}) == 2
+    assert len({grant["session_id"] for grant in grants}) == 1
+    assert commands[2][0] == b"operator" and not commands[2][2]["allowed"]
+    assert report["warm_between_runs"] and report["permit_expiry_blocks"] and report["claims_released"]
+    assert report["operator_coexists"] and report["operator_withdrawal_blocks"]
+    assert report["sampled_states"] == ["ready", "transmitting", "off"]
+    assert all(not session.active for session in sessions)
+    assert state["state"] == "off" and not state["device_claims_held"]
+    assert closes[-1] == "connection" and idle_checks == [True]
+
+
+@pytest.mark.parametrize("failure,message", [
+    ("restart", "Laser restarted"),
+    ("expiry", "source state ready.*timed out"),
+    ("start", "source_on rejected"),
+])
+def test_source_smoke_fails_boundedly_and_cleans_up(monkeypatch, failure, message):
+    probe, sessions, commands, closes, idle_checks, state = _source_smoke_fixture(
+        monkeypatch, restart_on_revoke=failure == "restart", expire=failure != "expiry",
+        reject_start=failure == "start",
+    )
+    with pytest.raises((RuntimeError, TimeoutError), match=message):
+        probe._smoke_source(4.0)
+    assert commands[-1][1] == b"source_off"
+    assert all(not session.active for session in sessions)
+    assert closes[-1] == "connection" and idle_checks == []
+    assert state["state"] == "off"
+
+
+@pytest.mark.parametrize("phase,message", [
+    ("blocked", "without fresh modeled blocked-phase confirmation"),
+    ("target", "without the current run's beam permission"),
+])
+def test_source_smoke_requires_phase_evidence_beyond_permission_flag(monkeypatch, phase, message):
+    probe, sessions, commands, closes, _idle_checks, state = _source_smoke_fixture(
+        monkeypatch, blocked_phase=phase != "blocked", target_phase=phase != "target",
+    )
+    with pytest.raises(RuntimeError, match=message):
+        probe._smoke_source(4.0)
+    assert commands[-1][1] == b"source_off"
+    assert all(not session.active for session in sessions)
+    assert state["state"] == "off" and closes[-1] == "connection"
+
+
+@pytest.mark.parametrize("payload", [b"", b"not json", b"null", b"[]"])
+def test_source_smoke_requires_status_before_claiming(monkeypatch, payload):
+    probe = SimulationProbe(None, None, None)
+    monkeypatch.setattr(probe, "_get", lambda *_args: payload)
+    monkeypatch.setattr(probe_module, "_connect_client", lambda *_args: pytest.fail("Connected an operator"))
+    with pytest.raises(RuntimeError, match="Source provider has not published"):
+        probe._smoke_source(time.monotonic() + 1)
+
+
+def test_warm_batch_checks_stable_session_and_real_blocking(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    state = {"state": "ready", "phase_at_blocked": True, "beam_permitted": False,
+             "laser_on": True, "laser_warming_up": False, "target_running": True,
+             "session_id": str(uuid.uuid4())}
+    monkeypatch.setattr(probe, "_get", lambda *_args: json.dumps(state).encode())
+    identity = probe._assert_warm_source(time.monotonic() + 1)
+    assert probe._assert_warm_source(time.monotonic() + 1) == identity
+    state["phase_at_blocked"] = False
+    with pytest.raises(RuntimeError, match="warm and blocked"):
+        probe._assert_warm_source(time.monotonic() + 1)
+    state.update(phase_at_blocked=True, session_id=str(uuid.uuid4()))
+    with pytest.raises(RuntimeError, match="restarted its source session"):
+        probe._assert_warm_source(time.monotonic() + 1)
+
+
+def test_batch_scope_release_requires_all_claims_gone_and_source_off(monkeypatch):
+    probe = SimulationProbe(None, None, None)
+    calls = []
+    monkeypatch.setattr(probe, "_event", lambda name, _payload, target, _deadline:
+                        calls.append((name, target, probe._automation_scope)))
+    monkeypatch.setattr(probe, "_wait_resources_idle", lambda _deadline:
+                        calls.append(("idle", probe._automation_scope)))
+    monkeypatch.setattr(probe, "_get", lambda *_args: b'{"state":"off","device_claims_held":false}')
+    probe._begin_batch_scope(time.monotonic() + 1)
+    probe._end_batch_scope(time.monotonic() + 1)
+    assert calls == [
+        (b"acquire_exposure_automation", uuids.UUID_EXPOSURE_CONTROLLER, True),
+        (b"release_exposure_automation", uuids.UUID_EXPOSURE_CONTROLLER, True),
+        ("idle", False),
+    ]
+
+
+def test_between_run_cleanup_accepts_only_the_expected_retained_source_owner(monkeypatch):
+    from ipi_ecs.dds.resources import RESOURCE_READY
+    probe = SimulationProbe(None, None, None)
+    probe._automation_scope = True
+    holder = [uuids.UUID_EXPOSURE_CONTROLLER]
+    claim = SimpleNamespace(get_state=lambda: b"active", get_requester_uuid=lambda: holder[0])
+    status = SimpleNamespace(get_claims=lambda: [claim], get_state=lambda: RESOURCE_READY, get_reason=lambda: b"")
+    probe._resources[uuids.UUID_SOURCE_CONTROLLER] = SimpleNamespace(get_status=lambda: complete(status))
+    monkeypatch.setattr(probe_module, "CONTROL_PROVIDERS", (uuids.UUID_SOURCE_CONTROLLER,))
+    probe._wait_resources_idle(time.monotonic() + 1)
+    holder[0] = uuid.uuid4()
+    with pytest.raises(TimeoutError, match="idle resource cleanup"):
+        probe._wait_resources_idle(time.monotonic() + 0.02)
+
+
+@pytest.mark.parametrize("unresponsive_stage", ["discovery", "readiness"])
+def test_resource_readiness_bounds_reads_and_identifies_unresponsive_provider(monkeypatch, unresponsive_stage):
+    provider = uuid.uuid4()
+    clock = [0.0]
+    resource = SimpleNamespace(get_status=lambda: "readiness")
+    handle = SimpleNamespace(get_resource=lambda *_args: "discovery")
+    probe = SimulationProbe(None, None, handle)
+    waits = []
+
+    def await_read(operation, timeout, label):
+        waits.append((operation, timeout, label))
+        if operation == unresponsive_stage:
+            clock[0] = 31.0
+            raise TimeoutError(f"{label} timed out")
+        return resource
+
+    monkeypatch.setattr(probe_module, "CONTROL_PROVIDERS", (provider,))
+    monkeypatch.setattr(probe_module, "_await", await_read)
+    monkeypatch.setattr(probe_module.time, "monotonic", lambda: clock[0])
+    with pytest.raises(TimeoutError, match=str(provider)) as failure:
+        probe._wait_resources_idle(30.0)
+    assert f"control {unresponsive_stage}" in str(failure.value)
+    assert all(timeout == 3.0 and str(provider) in label for _, timeout, label in waits)

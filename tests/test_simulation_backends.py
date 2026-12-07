@@ -12,6 +12,7 @@ import chamber_ctl.subsystems.target_controller as target
 
 SIMULATION_DEFAULTS = laser.LaserDefaults(
     target_phase=10.0, skew_rate=20.0, laser_warmup_time=1.0, chopper_startup_time=0.5,
+    chopper_settling_time=0.5,
 )
 
 
@@ -158,7 +159,6 @@ def isolated_provider_constructors(inert_backends, monkeypatch, tmp_path):
     logger = SimpleNamespace(log=lambda *args, **kwargs: None)
     for module in (laser, sample, target):
         monkeypatch.setattr(module, "LogClient", lambda *args, **kwargs: logger)
-    monkeypatch.setattr(laser, "RunEventEmitter", lambda *args, **kwargs: SimpleNamespace())
     monkeypatch.setattr(laser, "WFLaserSyncProvider", physical)
     monkeypatch.setattr(target, "LJSerialTargetMotion", physical, raising=False)
     monkeypatch.setattr(sample, "PiStageController", physical)
@@ -282,6 +282,7 @@ def test_new_laser_dataset_uses_injected_defaults(isolated_provider_constructors
     assert source._LaserSyncSubsystem__skew_rate == 20.0
     assert source._LaserSyncSubsystem__laser_warmup_time == 1.0
     assert source._LaserSyncSubsystem__chopper_startup_time == 0.5
+    assert source._LaserSyncSubsystem__chopper_settling_time == 0.5
 
 
 def test_saved_laser_configuration_wins_over_simulation_defaults(isolated_provider_constructors):
@@ -291,6 +292,7 @@ def test_saved_laser_configuration_wins_over_simulation_defaults(isolated_provid
     source._LaserSyncSubsystem__skew_rate = 3.0
     source._LaserSyncSubsystem__laser_warmup_time = 7.0
     source._LaserSyncSubsystem__chopper_startup_time = 8.0
+    source._LaserSyncSubsystem__chopper_settling_time = 2.5
     source._LaserSyncSubsystem__save_config()
     restored = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider, defaults=SIMULATION_DEFAULTS)
     assert restored._LaserSyncSubsystem__target_phase == 24.0
@@ -298,6 +300,27 @@ def test_saved_laser_configuration_wins_over_simulation_defaults(isolated_provid
     assert restored._LaserSyncSubsystem__skew_rate == 3.0
     assert restored._LaserSyncSubsystem__laser_warmup_time == 7.0
     assert restored._LaserSyncSubsystem__chopper_startup_time == 8.0
+    assert restored._LaserSyncSubsystem__chopper_settling_time == 2.5
+
+
+def test_older_laser_config_preserves_existing_fields_and_uses_profile_settling_default(isolated_provider_constructors):
+    source = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider, defaults=SIMULATION_DEFAULTS)
+    source._LaserSyncSubsystem__target_phase = 24.0
+    source._LaserSyncSubsystem__save_config()
+    library = laser.db_library.Library(source._LaserSyncSubsystem__SAVE_PATH)
+    try:
+        record = library.query({"name": "Laser Sync Controller Save State", "limit": 1})[0]
+        resource = record.resource("laser_config.bin", "Laser Config", "rb")
+        old_values = laser.segment_bytes.decode(resource.read())[:6]
+        resource.close()
+        resource = record.resource("laser_config.bin", "Laser Config", "wb")
+        resource.write(laser.segment_bytes.encode(old_values))
+        resource.close()
+    finally:
+        library.close()
+    restored = laser.LaserSyncSubsystem(sync_factory=laser.create_simulated_provider, defaults=SIMULATION_DEFAULTS)
+    assert restored._LaserSyncSubsystem__target_phase == 24.0
+    assert restored._LaserSyncSubsystem__chopper_settling_time == 0.5
 
 
 def test_physical_laser_defaults_remain_unchanged_without_profile(isolated_provider_constructors):
@@ -306,3 +329,32 @@ def test_physical_laser_defaults_remain_unchanged_without_profile(isolated_provi
     assert source._LaserSyncSubsystem__skew_rate == 1.0
     assert source._LaserSyncSubsystem__laser_warmup_time == 5.0
     assert source._LaserSyncSubsystem__chopper_startup_time == 5.0
+    assert source._LaserSyncSubsystem__chopper_settling_time == 5.0
+
+
+def test_simulated_chopper_settling_and_laser_warmup_are_distinct(monkeypatch, inert_backends):
+    clock = [0.0]
+    monkeypatch.setattr(laser, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    provider = laser.DummyLaserSyncProvider(laser_warmup_time=3.0, chopper_startup_time=1.0, chopper_settling_time=2.0)
+    provider.set_chopper_on(True)
+    assert provider.set_laser_on(True)[0]
+    clock[0] = 1.0
+    assert not provider.get_chopper_starting_up()
+    assert not provider.get_chopper_settled()
+    clock[0] = 3.0
+    assert provider.get_chopper_settled()
+    assert provider.set_laser_on(True)[0]
+    assert provider.get_laser_warming_up()
+    clock[0] = 6.0
+    assert not provider.get_laser_warming_up()
+    provider.set_chopper_frequency_hz(180)
+    assert provider.get_laser_on()
+    assert not provider.get_chopper_settled()
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
+def test_simulated_settling_rejects_invalid_times(inert_backends, value):
+    provider = laser.DummyLaserSyncProvider()
+    assert not provider.set_chopper_settling_time(value)[0]
+    with pytest.raises(ValueError):
+        laser.DummyLaserSyncProvider(chopper_settling_time=value)

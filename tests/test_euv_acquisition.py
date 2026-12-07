@@ -208,11 +208,10 @@ def test_acquisition_status_publishes_live_dose_and_zero_runtime() -> None:
 
     assert json.loads(subsystem._status_publisher.value)["pulse_loss"] is False
 
-    run.transmitting_started_monotonic = now - 6.0
     subsystem._last_publish = float("-inf")
     subsystem._publish_values()
 
-    assert json.loads(subsystem._status_publisher.value)["pulse_loss"] is True
+    assert json.loads(subsystem._status_publisher.value)["pulse_loss"] is False
 
 
 def test_diagnostic_pulses_publish_calibrated_dose_and_rate_without_transmitting_runtime() -> None:

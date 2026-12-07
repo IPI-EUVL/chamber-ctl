@@ -243,7 +243,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run local simulation backends using the registered DDS and logger services.")
     parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parents[3] / "simulation-data")
     parser.add_argument("--headless", action="store_true", help="Run until Ctrl+C without the central GUI.")
-    parser.add_argument("--smoke-test", action="store_true", help="Check ownership and a timed exposure, then stop all local services.")
+    parser.add_argument("--smoke-test", action="store_true", help="Check source ownership, simulated vacuum controls, and two timed exposures, then stop the simulation processes.")
     parser.add_argument("--check", action="store_true", help="Check simulation wiring, imports, and port availability without constructing device providers or starting services.")
     parser.add_argument("--isolated-services", action="store_true", help="Start private DDS/logger processes instead of reusing the running Windows services; all four ports must be free.")
     args = parser.parse_args(argv)

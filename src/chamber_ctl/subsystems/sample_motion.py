@@ -1103,6 +1103,13 @@ class SampleMotionSubsystem(ExperimentClient):
         if not self.__exp_active or self.__exp_selected_slot is None:
             return False, b"Experiment state is not active."
 
+        if not self.__stage.is_enabled():
+            return False, b"Sample stage is disabled."
+        if not self.__stage.is_linear_homed():
+            return False, b"Sample stage linear axis is not homed."
+        if self.__stage.get_state() != STATE_IDLE:
+            return False, b"Sample stage is not stationary and ready."
+
         current_slot = self.__resolve_current_slot()
         if current_slot == self.__exp_selected_slot:
             return True, self.EXP_IN_PROGRESS

@@ -1,9 +1,13 @@
 import queue
+import threading
+import uuid
 from types import SimpleNamespace
 
 import pytest
 
 from ipi_ecs.dds import magics
+from ipi_ecs.core.completion import Completion
+from ipi_ecs.dds.command_watchdog import CommandHeartbeat
 
 import chamber_ctl.gui.laser_sync as laser_sync_gui
 from chamber_ctl.gui.laser_sync import LaserSyncTestGUI, format_chopper_status
@@ -63,6 +67,18 @@ def _gui():
     gui._LaserSyncTestGUI__run = False
     gui._LaserSyncTestGUI__operator_session = SimpleNamespace(set=lambda kv, value: kv.try_set(value))
     gui._LaserSyncTestGUI__activity_session = None
+    gui._LaserSyncTestGUI__source_interface = None
+    gui._LaserSyncTestGUI__source_lock = threading.RLock()
+    gui._LaserSyncTestGUI__source_closed = False
+    gui._LaserSyncTestGUI__on_open_source = None
+    gui._LaserSyncTestGUI__source_error = None
+    gui._LaserSyncTestGUI__heartbeat_lock = threading.RLock()
+    gui._LaserSyncTestGUI__heartbeat_nonce = None
+    gui._LaserSyncTestGUI__heartbeat_sequence = 0
+    gui._LaserSyncTestGUI__heartbeat_pending = False
+    gui._LaserSyncTestGUI__heartbeat_last = 0.0
+    gui._LaserSyncTestGUI__heartbeat_allowed = False
+    gui._LaserSyncTestGUI__heartbeat_kv = object()
     return gui
 
 
@@ -78,6 +94,25 @@ def test_running_outside_tolerance_is_on_with_separate_readiness():
     text = format_chopper_status(_status(chopper_at_target=False, target_chopper_frequency_hz=200))
 
     assert text.startswith("ON (outside target tolerance)")
+
+
+def test_in_tolerance_chopper_still_displays_pending_settling():
+    assert format_chopper_status(_status(chopper_settled=False)).startswith("ON (settling)")
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "invalid"])
+def test_invalid_chopper_settling_time_is_not_sent(value):
+    gui = _gui()
+    gui._LaserSyncTestGUI__chopper_settling_entry = _Entry(value)
+    gui._LaserSyncTestGUI__on_set_chopper_settling_time()
+    assert gui._LaserSyncTestGUI__cmd_queue.empty()
+
+
+def test_chopper_settling_editor_uses_existing_control_command_queue():
+    gui = _gui()
+    gui._LaserSyncTestGUI__chopper_settling_entry = _Entry("2.5")
+    gui._LaserSyncTestGUI__on_set_chopper_settling_time()
+    assert gui._LaserSyncTestGUI__cmd_queue.get_nowait() == ("set_chopper_settling_time", 2.5)
 
 
 def test_disabled_but_spinning_is_coasting_not_outside_tolerance():
@@ -253,25 +288,180 @@ def test_invalid_target_is_not_sent(value):
     assert gui._LaserSyncTestGUI__result_label.text is not None
 
 
-@pytest.mark.parametrize("state", ["invalid", "released", "failed"])
-def test_new_preinit_retires_failed_activity_before_new_procedure(state):
+def test_central_source_controls_only_navigate_without_creating_another_owner(monkeypatch):
     gui = _gui()
-    closed = []
-    gui._LaserSyncTestGUI__activity_session = SimpleNamespace(get_state=lambda: state, close=lambda: closed.append(True))
-    gui._LaserSyncTestGUI__preinit_event = object()
-    requests = []
-    gui._LaserSyncTestGUI__run_event_with_feedback = lambda *_args, **kwargs: requests.append(kwargs)
+    opened = []
+    gui._LaserSyncTestGUI__on_open_source = lambda: opened.append(True)
+    widgets = []
+
+    def widget(_parent, **kwargs):
+        widgets.append(kwargs)
+        return SimpleNamespace(pack=lambda **_kwargs: None, grid=lambda **_kwargs: None)
+
+    for name in ("LabelFrame", "Label", "Button"):
+        monkeypatch.setattr(laser_sync_gui.tk, name, widget)
+    monkeypatch.setattr(laser_sync_gui, "SourceControlInterface",
+                        lambda: pytest.fail("Navigation must not create a source owner"))
+    gui._LaserSyncTestGUI__build_source_controls(object())
+    commands = [item for item in widgets if "command" in item]
+    assert [item["text"] for item in commands] == ["Open source control"]
+    commands[0]["command"]()
+    assert opened == [True]
+    with pytest.raises(RuntimeError, match="Source tab"):
+        gui._LaserSyncTestGUI__call_preinit()
+
+
+def test_standalone_source_start_is_lazy_shared_and_does_not_block_stop(monkeypatch):
+    gui = _gui()
+    calls = []
+    pending_start = Completion()
+    pending_stop = Completion()
+    interface = SimpleNamespace(
+        snapshot=lambda: {"connected": True},
+        start=lambda: calls.append("start") or pending_start,
+        stop=lambda: calls.append("stop") or pending_stop,
+    )
+    monkeypatch.setattr(laser_sync_gui, "SourceControlInterface", lambda: calls.append("create") or interface)
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert calls == []
     gui._LaserSyncTestGUI__call_preinit()
-    assert closed == [True]
-    assert gui._LaserSyncTestGUI__activity_session is None
-    assert requests[0]["activity"] is True
+    gui._LaserSyncTestGUI__call_stop()
+    assert calls == ["create", "start", "stop"]
+    assert gui._LaserSyncTestGUI__source_interface is interface
+    messages = list(gui._LaserSyncTestGUI__ui_queue.queue)
+    assert messages == [("result", "Source ready requested."), ("result", "Source off requested.")]
+    pending_stop.call({"owned": False})
+    assert gui._LaserSyncTestGUI__ui_queue.get_nowait() == messages[0]
+    assert gui._LaserSyncTestGUI__ui_queue.get_nowait() == messages[1]
+    assert gui._LaserSyncTestGUI__ui_queue.get_nowait() == ("result", "Source off complete.")
 
 
-def test_init_does_not_implicitly_replace_interrupted_activity():
+def test_managed_start_waits_for_manual_laser_release_before_source_start(monkeypatch):
     gui = _gui()
-    session = SimpleNamespace(get_state=lambda: "invalid", close=lambda: pytest.fail("Init must not replace activity"))
-    gui._LaserSyncTestGUI__activity_session = session
-    gui._LaserSyncTestGUI__init_event = object()
-    gui._LaserSyncTestGUI__run_event_with_feedback = lambda *_args, **_kwargs: None
+    calls = []
+    interface = SimpleNamespace(snapshot=lambda: {"connected": True},
+                                start=lambda: calls.append("source start") or _complete({}))
+    gui._LaserSyncTestGUI__source_interface = interface
+    gui._LaserSyncTestGUI__activity_session = SimpleNamespace(
+        release=lambda _reason: calls.append("release manual") or _complete(True))
+    gui._LaserSyncTestGUI__heartbeat_nonce = uuid.uuid4()
+    gui._LaserSyncTestGUI__call_preinit()
+    assert calls == ["release manual", "source start"]
+    assert gui._LaserSyncTestGUI__activity_session is None
+    assert gui._LaserSyncTestGUI__heartbeat_nonce is None
+
+
+def test_failed_manual_cleanup_does_not_start_managed_source():
+    gui = _gui()
+    gui._LaserSyncTestGUI__source_interface = SimpleNamespace(
+        start=lambda: pytest.fail("Cannot start while manual ownership cleanup is unconfirmed"))
+    failed = Completion()
+    failed.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Cleanup unconfirmed")
+    old_session = SimpleNamespace(release=lambda _reason: failed)
+    gui._LaserSyncTestGUI__activity_session = old_session
+    with pytest.raises(RuntimeError, match="Cleanup unconfirmed"):
+        gui._LaserSyncTestGUI__call_preinit()
+    assert gui._LaserSyncTestGUI__activity_session is old_session
+
+
+def test_transmit_uses_shared_validation_and_reports_failure_without_replacing_interface():
+    gui = _gui()
+    failure = Completion()
+    failure.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Wait for source readiness")
+    interface = SimpleNamespace(allow_transmission=lambda: failure)
+    gui._LaserSyncTestGUI__source_interface = interface
     gui._LaserSyncTestGUI__call_init()
-    assert gui._LaserSyncTestGUI__activity_session is session
+    assert gui._LaserSyncTestGUI__source_interface is interface
+    assert gui._LaserSyncTestGUI__ui_queue.get_nowait() == ("result", "Transmit requested.")
+    assert gui._LaserSyncTestGUI__ui_queue.get_nowait() == ("result", "Transmit failed: Wait for source readiness")
+
+
+def _complete(value):
+    result = Completion()
+    result.call(value)
+    return result
+
+
+def test_manual_gui_heartbeat_uses_its_activity_only_and_never_operator_session():
+    gui = _gui()
+    sent = []
+    gui._LaserSyncTestGUI__operator_session = SimpleNamespace(set=lambda *args: pytest.fail("Operator cannot renew"))
+    gui._LaserSyncTestGUI__activity_session = SimpleNamespace(is_active=lambda: True,
+        set=lambda kv, payload: sent.append(CommandHeartbeat.decode(payload)) or _complete(magics.OP_OK))
+    gui._LaserSyncTestGUI__heartbeat_nonce = nonce = uuid.uuid4()
+    gui._LaserSyncTestGUI__heartbeat_allowed = True
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert len(sent) == 1 and sent[0].session_id == nonce and sent[0].sequence == 1
+    assert sent[0].allowed
+    gui._LaserSyncTestGUI__heartbeat_last = 0.0
+    gui._LaserSyncTestGUI__heartbeat_allowed = False
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert sent[-1].session_id == nonce and not sent[-1].allowed
+
+
+def test_manual_gui_failed_heartbeat_does_not_rearm_on_next_tick():
+    gui = _gui()
+    pending = Completion()
+    sent = []
+    gui._LaserSyncTestGUI__activity_session = SimpleNamespace(is_active=lambda: True,
+        set=lambda *args: sent.append(args) or pending)
+    gui._LaserSyncTestGUI__heartbeat_nonce = uuid.uuid4()
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    gui._LaserSyncTestGUI__heartbeat_last = 0.0
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert len(sent) == 1  # Do not pile up queued heartbeat packets.
+    pending.throw(reason=b"expired")
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert len(sent) == 1
+    assert gui._LaserSyncTestGUI__heartbeat_nonce is None
+
+
+def test_manual_gui_initial_authority_is_acknowledged_before_raw_on():
+    gui = _gui()
+    effects = []
+    session = SimpleNamespace()
+    session.acquire = lambda: effects.append("acquire") or _complete(session)
+    session.set = lambda kv, payload: effects.append(CommandHeartbeat.decode(payload)) or _complete(magics.OP_OK)
+    gui._LaserSyncTestGUI__arm_manual_authority(session)
+    assert effects[0] == "acquire"
+    assert effects[1].sequence == 0 and effects[1].allowed
+    assert not gui._LaserSyncTestGUI__heartbeat_pending
+
+
+def test_gui_tick_renews_shared_source_and_reports_permission_error_once():
+    gui = _gui()
+    calls = []
+    gui._LaserSyncTestGUI__source_interface = SimpleNamespace(
+        tick=lambda: calls.append("tick"), snapshot=lambda: {"error": "Source permission expired"})
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    gui._LaserSyncTestGUI__refresh_control_authority()
+    assert calls == ["tick", "tick"]
+    assert list(gui._LaserSyncTestGUI__ui_queue.queue) == [("result", "Source permission expired")]
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_block_uses_shared_source_only_when_owned_otherwise_raw_device_control(owned):
+    gui = _gui()
+    calls = []
+    gui._LaserSyncTestGUI__source_interface = SimpleNamespace(
+        snapshot=lambda: {"owned": owned}, block=lambda: calls.append("managed block") or _complete({}))
+    gui._LaserSyncTestGUI__laser_shut_event = object()
+    gui._LaserSyncTestGUI__run_event_with_feedback = lambda *args, **kwargs: calls.append("raw block")
+    gui._LaserSyncTestGUI__call_laser_shut()
+    assert calls == ["managed block" if owned else "raw block"]
+
+
+def test_close_leaves_shared_interface_to_finish_its_async_shutdown():
+    gui = _gui()
+    calls = []
+    pending = Completion()
+    gui._LaserSyncTestGUI__source_interface = SimpleNamespace(close=lambda: calls.append("source close") or pending)
+    gui._LaserSyncTestGUI__operator_session = SimpleNamespace(close=lambda: calls.append("operator close"))
+    gui._LaserSyncTestGUI__close_progress_dialog = lambda: None
+    gui._LaserSyncTestGUI__daemon = SimpleNamespace(stop=lambda: calls.append("worker stop"))
+    gui._LaserSyncTestGUI__client = SimpleNamespace(close=lambda: calls.append("laser client close"))
+    gui._LaserSyncTestGUI__logger_sock = None
+    gui.close()
+    assert calls == ["source close", "operator close", "worker stop", "laser client close"]
+    with pytest.raises(RuntimeError, match="closing or closed"):
+        gui._LaserSyncTestGUI__call_preinit()

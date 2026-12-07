@@ -8,6 +8,7 @@ from ipi_ecs.subsystems.lifecycle_manager import LifecycleManager
 from chamber_ctl.backends import Backend, SIMULATED_CAPTURE_SOURCE
 from chamber_ctl.subsystems import batch_controller, euv_acquisition_controller, exposure_controller, target_controller, laser, sample_motion, experiment_sequencer, development_metrics_bridge
 import chamber_ctl.subsystems.uuids as uuids
+from chamber_ctl.subsystems import source_controller, vacuum
 
 
 def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
@@ -18,6 +19,8 @@ def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
         uuids.UUID_TARGET_CONTROLLER: target_controller.main,
         uuids.UUID_EUV_ACQUISITION_CONTROLLER: euv_acquisition_controller.main,
         uuids.UUID_LASER_CONTROLLER: laser.main,
+        uuids.UUID_SOURCE_CONTROLLER: source_controller.main,
+        uuids.UUID_VACUUM_CONTROLLER: vacuum.main,
         uuids.UUID_SAMPLE_MOTION_CONTROLLER: sample_motion.main,
         uuids.UUID_EXPERIMENT_QUEUE_CONTROLLER: experiment_sequencer.main,
         uuids.UUID_EXPOSURE_BATCH_CONTROLLER: batch_controller.main,
@@ -25,10 +28,17 @@ def get_subsystem_targets(backend: Backend = Backend.HARDWARE):
     }
     if backend == Backend.SIMULATION:
         targets.update({
+            uuids.UUID_SOURCE_CONTROLLER: partial(
+                source_controller.main, backend=Backend.SIMULATION,
+            ),
+            uuids.UUID_VACUUM_CONTROLLER: partial(
+                vacuum.main, provider_factory=vacuum.create_simulated_provider,
+            ),
             uuids.UUID_LASER_CONTROLLER: partial(
                 laser.main, sync_factory=laser.create_simulated_provider,
                 defaults=laser.LaserDefaults(target_phase=10.0, skew_rate=20.0,
-                                             laser_warmup_time=1.0, chopper_startup_time=0.5),
+                                             laser_warmup_time=1.0, chopper_startup_time=0.5,
+                                             chopper_settling_time=0.5),
             ),
             uuids.UUID_TARGET_CONTROLLER: partial(
                 target_controller.main, motion_factory=target_controller.create_simulated_provider,

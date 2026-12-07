@@ -15,12 +15,15 @@ import segment_bytes
 from euv_acquisition.service import AcquisitionClient
 from ipi_ecs.dds import client, subsystem as dds_subsystem
 from ipi_ecs.dds.resource_session import ResourceSession
+from ipi_ecs.dds.magics import OP_OK
 from ipi_ecs.dds.resources import CLAIM_RELEASED, RESOURCE_READY
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader, encode_prepare_run_tags
 
 from chamber_ctl.backends import SIMULATED_CAPTURE_SOURCE
 from chamber_ctl.simulation_setup import SimulationSetup
 from chamber_ctl.subsystems import uuids
+from chamber_ctl.subsystems.vacuum_provider import convert_flow_units
+from chamber_ctl.subsystems.vacuum_sim import REFERENCE_FLOW_SCCM
 
 
 CONTROL_PROVIDERS = (
@@ -28,6 +31,8 @@ CONTROL_PROVIDERS = (
     uuids.UUID_TARGET_CONTROLLER,
     uuids.UUID_SAMPLE_MOTION_CONTROLLER,
     uuids.UUID_EUV_ACQUISITION_CONTROLLER,
+    uuids.UUID_VACUUM_CONTROLLER,
+    uuids.UUID_SOURCE_CONTROLLER,
 )
 PARTICIPANTS = CONTROL_PROVIDERS + (
     uuids.UUID_EXPOSURE_CONTROLLER,
@@ -134,12 +139,24 @@ class SimulationProbe:
         self._resources = {}
         self._events = {}
         self._closed = False
+        self._automation_scope = False
+        self._warm_source_session = None
 
     def _event(self, name: bytes, payload: bytes, target: uuid.UUID, deadline: float):
         if name not in self._events:
             self._events[name] = self._handle.add_event_provider(name)
         provider = self._events[name]
         operation = provider.call(payload, target=[target])
+        return self._finish_event(operation, name, target, deadline)
+
+    def _protected_event(self, session, name: bytes, payload: bytes, target: uuid.UUID, deadline: float):
+        if name not in self._events:
+            self._events[name] = self._handle.add_event_provider(name)
+        operation = session.call(self._events[name], payload, target=[target])
+        return self._finish_event(operation, name, target, deadline)
+
+    @staticmethod
+    def _finish_event(operation, name: bytes, target: uuid.UUID, deadline: float):
         if operation is None:
             raise RuntimeError(f"{name.decode()}: command was not sent")
         while operation.is_in_progress():
@@ -184,17 +201,26 @@ class SimulationProbe:
                     if provider not in self._resources:
                         self._resources[provider] = _await(
                             self._handle.get_resource(provider, b"control"),
-                            _remaining(deadline, "control discovery"), "control discovery",
+                            _remaining(deadline, f"{provider} control discovery", cap=3.0),
+                            f"{provider} control discovery",
                         )
                     status = _await(self._resources[provider].get_status(),
-                                    _remaining(deadline, "control readiness"), "control readiness")
+                                    _remaining(deadline, f"{provider} control readiness", cap=3.0),
+                                    f"{provider} control readiness")
                     occupied = [claim for claim in status.get_claims() if claim.get_state() != CLAIM_RELEASED]
-                    if status.get_state() != RESOURCE_READY or occupied:
+                    retained = {
+                        uuids.UUID_SOURCE_CONTROLLER: uuids.UUID_EXPOSURE_CONTROLLER,
+                        uuids.UUID_LASER_CONTROLLER: uuids.UUID_SOURCE_CONTROLLER,
+                        uuids.UUID_TARGET_CONTROLLER: uuids.UUID_SOURCE_CONTROLLER,
+                    } if self._automation_scope else {}
+                    claims_ok = (len(occupied) == 1 and occupied[0].get_requester_uuid() == retained[provider]
+                                 and occupied[0].get_state() == b"active") if provider in retained else not occupied
+                    if status.get_state() != RESOURCE_READY or not claims_ok:
                         ready = False
                         last = f"{provider}: {status.get_state()!r}, {len(occupied)} claim(s), {status.get_reason()!r}"
                 except (RuntimeError, TimeoutError) as exc:
                     ready = False
-                    last = str(exc)
+                    last = f"{provider}: {exc}"
             if ready:
                 return
             _remaining(deadline, f"idle resource cleanup ({last})")
@@ -214,6 +240,22 @@ class SimulationProbe:
         ):
             raise RuntimeError("The acquisition controller is configured for a different source.")
         return status
+
+    def _wait_acquisition_idle(self, run_id: uuid.UUID, deadline: float) -> dict:
+        # Ownership cleanup and status publication use separate workers. The
+        # cached KV may still describe finalization after cleanup acknowledged.
+        # Match the completed run so an older idle publication cannot pass.
+        while True:
+            status = self._assert_acquisition(deadline)
+            state = status.get("state")
+            if state == "idle" and status.get("last_run_id") == str(run_id):
+                return status
+            if state not in ("idle", "running", "finalizing"):
+                detail = status.get("finalization_detail") or status.get("diagnostic_error")
+                raise RuntimeError(f"Acquisition did not return idle: {state}; {detail or 'no further detail'}")
+            _remaining(deadline, f"acquisition idle after run {run_id} "
+                       f"(state {state}, last run {status.get('last_run_id')})")
+            time.sleep(0.1)
 
     def _apply_settings(self, deadline: float) -> None:
         settings = self.setup.settings.get_dict()
@@ -285,8 +327,8 @@ class SimulationProbe:
             _remaining(deadline, "timed exposure finalization")
             time.sleep(0.1)
 
-    def smoke_test(self, timeout: float = 90.0) -> dict:
-        """Exercise arbitration and two consecutive timed synthetic exposures."""
+    def smoke_test(self, timeout: float = 150.0) -> dict:
+        """Exercise arbitration, source permission, and a two-run warm batch."""
         _assert_isolated(self.setup)
         if self.setup.settings.get_target_time() <= 0.1 or self.setup.settings.get_target_dose() > 0.1:
             raise ValueError("The automated smoke check requires a timed exposure setting.")
@@ -294,21 +336,288 @@ class SimulationProbe:
         self._assert_acquisition(deadline)
         policy = self._check_claim_policy(deadline)
         self._wait_resources_idle(deadline)
+        vacuum = self._smoke_vacuum(deadline)
+        source_control = self._smoke_source(deadline)
         runs = []
-        for _index in range(2):
-            report = self._smoke_exposure(deadline)
-            if any(report["run_id"] == prior["run_id"] for prior in runs):
-                raise RuntimeError("Consecutive exposures reused the same run identity.")
-            prior_artifacts = {name for prior in runs for name in prior["hdf5_artifacts"]}
-            if prior_artifacts.intersection(report["hdf5_artifacts"]):
-                raise RuntimeError("Consecutive exposures reused raw waveform artifacts.")
-            runs.append(report)
+        try:
+            self._begin_batch_scope(deadline)
+            for _index in range(2):
+                report = self._smoke_exposure(deadline)
+                if any(report["run_id"] == prior["run_id"] for prior in runs):
+                    raise RuntimeError("Consecutive exposures reused the same run identity.")
+                prior_artifacts = {name for prior in runs for name in prior["hdf5_artifacts"]}
+                if prior_artifacts.intersection(report["hdf5_artifacts"]):
+                    raise RuntimeError("Consecutive exposures reused raw waveform artifacts.")
+                runs.append(report)
+        finally:
+            self._end_batch_scope(max(deadline, time.monotonic() + 45.0))
         return policy | {
             "status": "STOPPED", "claims_released": True,
             "source_kind": self.setup.source_key.source_kind,
             "source_id": self.setup.source_key.source_id,
             "run_count": len(runs), "run_ids": [run["run_id"] for run in runs], "runs": runs,
             "raw_waveform_count": sum(run["raw_waveform_count"] for run in runs),
+            "vacuum": vacuum,
+            "source_control": source_control,
+            "batch_source_session_id": self._warm_source_session,
+            "batch_source_off_confirmed": True,
+        }
+
+    def _begin_batch_scope(self, deadline):
+        self._automation_scope = True  # A timed-out request may already own it.
+        self._warm_source_session = None
+        self._event(b"acquire_exposure_automation", b"Simulation warm batch",
+                    uuids.UUID_EXPOSURE_CONTROLLER, deadline)
+
+    def _end_batch_scope(self, deadline):
+        if not self._automation_scope:
+            return
+        self._event(b"release_exposure_automation", b"", uuids.UUID_EXPOSURE_CONTROLLER, deadline)
+        self._automation_scope = False
+        self._wait_resources_idle(deadline)
+        source = json.loads(self._get(uuids.UUID_SOURCE_CONTROLLER, b"status", deadline))
+        if source.get("state") != "off" or source.get("device_claims_held"):
+            raise RuntimeError("Batch automation release did not confirm source OFF and ownership cleanup.")
+
+    def _assert_warm_source(self, deadline):
+        source = json.loads(self._get(uuids.UUID_SOURCE_CONTROLLER, b"status", deadline))
+        if (source.get("state") != "ready" or source.get("phase_at_blocked") is not True
+                or source.get("beam_permitted") is not False or source.get("laser_on") is not True
+                or source.get("laser_warming_up") is not False or source.get("target_running") is not True):
+            raise RuntimeError("Batch source did not remain warm and blocked between exposures.")
+        identity = str(uuid.UUID(source["session_id"]))
+        if self._warm_source_session is not None and identity != self._warm_source_session:
+            raise RuntimeError("Batch restarted its source session between exposures.")
+        self._warm_source_session = identity
+        return identity
+
+    def _smoke_vacuum(self, deadline: float) -> dict:
+        """Exercise the simulated provider through the same protected event as the GUI."""
+        target = uuids.UUID_VACUUM_CONTROLLER
+
+        def read_state():
+            payload = self._get(target, b"state", deadline)
+            state = json.loads(bytes(payload) if isinstance(payload, list) else payload)
+            if state.get("backend") != "simulation":
+                raise RuntimeError("Vacuum provider is not explicitly simulated; no flow command was sent.")
+            return state
+
+        state = read_state()
+        while not state.get("gauges") or not state.get("mfcs") or any(
+            row.get("pressure_mbar") is None for row in state["gauges"]
+        ) or any(row.get("setpoint") is None for row in state["mfcs"]):
+            _remaining(deadline, "simulated vacuum readings")
+            time.sleep(0.1)
+            state = read_state()
+        gauge = state["gauges"][0]
+        mfc = state["mfcs"][0]
+        requested = min(float(mfc["full_scale"]),
+                        convert_flow_units(REFERENCE_FLOW_SCCM, "SCCM", mfc["units"]))
+        initial_pressure = gauge["pressure_mbar"]
+        session = ResourceSession(self._handle, [(target, b"control")], mode=b"operator",
+                                  purpose="Simulated vacuum flow check")
+        event = self._handle.add_event_provider(b"set_mfc_setpoint")
+        gas_event = self._handle.add_event_provider(b"pressure_control")
+
+        def command(value, command_deadline, *, gas_action=None):
+            latest = read_state().get("control", {})
+            if gas_action is None:
+                data = {"channel_id": mfc["channel_id"], "value": value,
+                        "gas_generation": latest.get("gas_generation")}
+            else:
+                data = {"action": gas_action}
+                if gas_action == "gas_enable":
+                    data["gas_generation"] = latest.get("gas_generation")
+            operation = session.call(gas_event if gas_action else event, json.dumps(data).encode(), target=[target])
+            while operation.is_in_progress():
+                if time.monotonic() >= command_deadline:
+                    operation.abort()
+                    raise TimeoutError("Simulated MFC command timed out")
+                time.sleep(0.05)
+            if operation.get_state(target) != client.EVENT_OK:
+                raise RuntimeError(f"Simulated MFC command rejected: {operation.get_result(target)!r}")
+            raw = operation.get_result(target)
+            if isinstance(raw, (list, bytearray)):
+                raw = bytes(raw)
+            if isinstance(raw, bytes) and raw.startswith(OP_OK):
+                raw = raw[len(OP_OK):]
+            result = json.loads(raw)
+            if not result.get("ok"):
+                raise RuntimeError(f"Simulated MFC command failed: {result.get('message')}")
+
+        try:
+            command(None, deadline, gas_action="gas_enable")
+            while read_state().get("control", {}).get("gas_flow_enabled") is not True:
+                _remaining(deadline, "explicit simulated gas-flow permission")
+                time.sleep(.05)
+            command(requested, deadline)
+            while True:
+                state = read_state()
+                actual = next(row for row in state["mfcs"] if row["channel_id"] == mfc["channel_id"])
+                pressure = next(row for row in state["gauges"] if row["channel_id"] == gauge["channel_id"])
+                if (actual.get("setpoint") == requested and (actual.get("measured_flow") or 0) > 0
+                        and pressure.get("pressure_mbar") is not None
+                        and pressure["pressure_mbar"] > initial_pressure):
+                    break
+                _remaining(deadline, "simulated flow and pressure response")
+                time.sleep(0.1)
+            report = {"backend": "simulation", "channel_id": mfc["channel_id"],
+                      "requested_setpoint": requested, "confirmed_setpoint": actual["setpoint"],
+                      "units": mfc["units"], "measured_flow": actual["measured_flow"],
+                      "initial_pressure_mbar": initial_pressure,
+                      "pressure_mbar": pressure["pressure_mbar"]}
+        finally:
+            cleanup_deadline = max(deadline, time.monotonic() + 10.0)
+            try:
+                command(None, cleanup_deadline, gas_action="gas_disable")
+            finally:
+                _await(session.close(), _remaining(cleanup_deadline, "vacuum operator release"),
+                       "vacuum operator release")
+        report["returned_to_zero"] = True
+        self._wait_resources_idle(deadline)
+        return report
+
+    def _smoke_source(self, deadline: float) -> dict:
+        """Check the standalone source before handing devices back to exposure."""
+        target = uuids.UUID_SOURCE_CONTROLLER
+
+        def read_state(read_deadline):
+            payload = self._get(target, b"status", read_deadline)
+            try:
+                state = json.loads(bytes(payload) if isinstance(payload, list) else payload)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("Source provider has not published a valid JSON status.") from exc
+            if not isinstance(state, dict):
+                raise RuntimeError("Source provider has not published a JSON status object.")
+            if state.get("backend") != "simulation":
+                raise RuntimeError("Source provider is not explicitly simulated; no source command was sent.")
+            return state
+
+        initial = read_state(deadline)
+        if initial.get("state") != "off" or initial.get("device_claims_held"):
+            raise RuntimeError("Source must be OFF with no retained device ownership before its smoke check.")
+        other, other_handle = _connect_client(deadline, "__simulation_source_operator")
+        identity = [(target, b"control")]
+        activity = ResourceSession(self._handle, identity, mode=b"activity", purpose="Simulated source check")
+        operator = ResourceSession(other_handle, identity, mode=b"operator", purpose="Simulated source operator")
+        source_started = source_off = False
+        session_id = None
+        sampled_states = []
+        operator_events = {}
+
+        def command(owner, name, payload, command_deadline):
+            if owner is operator:
+                if name not in operator_events:
+                    operator_events[name] = other_handle.add_event_provider(name)
+                operation = owner.call(operator_events[name], json.dumps(payload).encode(), target=[target])
+                return self._finish_event(operation, name, target, command_deadline)
+            return self._protected_event(owner, name, json.dumps(payload).encode(), target, command_deadline)
+
+        def permit(owner, run_id, allowed, command_deadline):
+            return command(owner, b"source_permit", {
+                "session_id": session_id, "run_id": run_id, "allowed": allowed,
+            }, command_deadline)
+
+        def require_warm(state):
+            if any(state.get(key) is not True for key in (
+                "laser_on", "target_running", "chopper_ready", "laser_status_fresh", "target_status_fresh",
+            )):
+                raise RuntimeError("Source lost warm laser, target, or chopper readiness while changing permission.")
+            if state.get("laser_warming_up") is not False:
+                raise RuntimeError("Laser restarted or warmup became unknown while changing permission.")
+
+        def wait_state(expected, wait_deadline, *, warm=False, refresh_run=None):
+            refresh_at = time.monotonic() + 0.5
+            while True:
+                state = read_state(wait_deadline)
+                sampled_states.append(state.get("state"))
+                if state.get("fault_latched") or state.get("cleanup_failed"):
+                    raise RuntimeError(f"Source fault during smoke check: {state.get('reason')}")
+                if session_id is not None and state.get("session_id") != session_id:
+                    raise RuntimeError("Source session changed during the smoke check.")
+                if warm:
+                    require_warm(state)
+                if state.get("state") == expected:
+                    return state
+                _remaining(wait_deadline, f"source state {expected} (last {state.get('state')})")
+                if refresh_run is not None and time.monotonic() >= refresh_at:
+                    permit(activity, refresh_run, True, wait_deadline)
+                    refresh_at = time.monotonic() + 0.5
+                time.sleep(0.05)
+
+        def require_blocked(state):
+            if state.get("beam_permitted") is not False:
+                raise RuntimeError("Source reported ready while beam permission was still granted.")
+            if state.get("phase_at_blocked") is not True:
+                raise RuntimeError("Source reported ready without fresh modeled blocked-phase confirmation.")
+
+        try:
+            _await(activity.acquire(), _remaining(deadline, "source activity"), "source activity")
+            _await(operator.acquire(), _remaining(deadline, "source operator"), "source operator")
+            if not activity.is_active() or not operator.is_active():
+                raise RuntimeError("Source activity and operator did not coexist.")
+            source_started = True  # A timed-out source_on may already be executing.
+            result = command(activity, b"source_on", {}, deadline)
+            if isinstance(result, (list, bytearray)):
+                result = bytes(result)
+            if isinstance(result, bytes) and result.startswith(OP_OK):
+                result = result[len(OP_OK):]
+            session_id = str(uuid.UUID(json.loads(result)["session_id"]))
+            ready = wait_state("ready", deadline)
+            require_warm(ready)
+            require_blocked(ready)
+
+            first_run, next_run = str(uuid.uuid4()), str(uuid.uuid4())
+            permit(activity, first_run, True, deadline)
+            transmitting = wait_state("transmitting", deadline, warm=True, refresh_run=first_run)
+            if (transmitting.get("run_id") != first_run or transmitting.get("beam_permitted") is not True
+                    or transmitting.get("phase_at_target") is not True):
+                raise RuntimeError("Source transmitted without the current run's beam permission.")
+            permit(operator, first_run, False, deadline)
+            require_blocked(wait_state("ready", deadline, warm=True))
+            _await(operator.release(b"Source operator withdrawal checked"),
+                   _remaining(deadline, "source operator release"), "source operator release")
+            if not activity.is_active():
+                raise RuntimeError("Source operator release revoked the independent activity.")
+
+            permit(activity, next_run, True, deadline)
+            transmitting = wait_state("transmitting", deadline, warm=True, refresh_run=next_run)
+            if (transmitting.get("run_id") != next_run or transmitting.get("beam_permitted") is not True
+                    or transmitting.get("phase_at_target") is not True):
+                raise RuntimeError("Source did not accept a fresh run in the same warm session.")
+            # Stop refreshing deliberately: expiry must close the beam while warm.
+            require_blocked(wait_state("ready", deadline, warm=True))
+            command(activity, b"source_off", {}, deadline)
+            stopped = wait_state("off", deadline)
+            if stopped.get("laser_on") is not False or stopped.get("device_claims_held"):
+                raise RuntimeError("Source OFF did not confirm laser disable and device ownership release.")
+            source_off = True
+        finally:
+            cleanup_deadline = max(deadline, time.monotonic() + 15.0)
+            cleanup_errors = []
+            try:
+                if source_started and not source_off:
+                    try:
+                        command(activity, b"source_off", {}, cleanup_deadline)
+                    except (RuntimeError, TimeoutError) as exc:
+                        cleanup_errors.append(str(exc))
+                for owner in (operator, activity):
+                    try:
+                        _await(owner.close(), _remaining(cleanup_deadline, "source claim cleanup"),
+                               "source claim cleanup")
+                    except (RuntimeError, TimeoutError) as exc:
+                        cleanup_errors.append(str(exc))
+            finally:
+                other.close()
+            if cleanup_errors:
+                raise RuntimeError("Source cleanup remains unconfirmed: " + "; ".join(cleanup_errors))
+        self._wait_resources_idle(deadline)
+        return {
+            "backend": "simulation", "state": "off", "session_id": session_id,
+            "run_ids": [first_run, next_run], "operator_coexists": True,
+            "operator_withdrawal_blocks": True, "warm_between_runs": True,
+            "permit_expiry_blocks": True, "claims_released": True,
+            "sampled_states": list(dict.fromkeys(sampled_states)),
         }
 
     def _smoke_exposure(self, deadline: float) -> dict:
@@ -333,11 +642,13 @@ class SimulationProbe:
             self._wait_run_finalized(run_id, deadline)
             finalized = True
             self._wait_resources_idle(deadline)
-            status = self._assert_acquisition(deadline)
-            if status.get("state") != "idle":
-                raise RuntimeError(f"Acquisition did not return idle: {status.get('state')}")
+            self._wait_acquisition_idle(run_id, deadline)
             persisted = self._verify_persisted_run(run_id)
-            return {"run_id": str(run_id), "status": "STOPPED", "claims_released": True} | persisted
+            report = {"run_id": str(run_id), "status": "STOPPED", "claims_released": True} | persisted
+            if self._automation_scope:
+                report["source_session_id"] = self._assert_warm_source(deadline)
+                report["source_scope_retained"] = True
+            return report
         finally:
             if started and not finalized:
                 try:

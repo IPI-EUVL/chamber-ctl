@@ -14,13 +14,16 @@ def test_default_backend_preserves_physical_entry_points(monkeypatch):
     targets = lifecycle_manager.get_subsystem_targets()
     assert targets == lifecycle_manager.get_subsystem_targets(Backend.HARDWARE)
     assert targets[uuids.UUID_LASER_CONTROLLER] is lifecycle_manager.laser.main
+    assert targets[uuids.UUID_SOURCE_CONTROLLER] is lifecycle_manager.source_controller.main
+    assert targets[uuids.UUID_VACUUM_CONTROLLER] is lifecycle_manager.vacuum.main
     assert targets[uuids.UUID_TARGET_CONTROLLER] is lifecycle_manager.target_controller.main
     assert targets[uuids.UUID_SAMPLE_MOTION_CONTROLLER] is lifecycle_manager.sample_motion.main
     assert targets[uuids.UUID_EUV_ACQUISITION_CONTROLLER] is lifecycle_manager.euv_acquisition_controller.main
 
 
 def test_simulation_selects_all_device_factories_without_constructing_them(monkeypatch):
-    for module in (lifecycle_manager.laser, lifecycle_manager.target_controller, lifecycle_manager.sample_motion):
+    for module in (lifecycle_manager.laser, lifecycle_manager.target_controller, lifecycle_manager.sample_motion,
+                   lifecycle_manager.vacuum):
         monkeypatch.setattr(module, "create_hardware_provider", lambda *_args: pytest.fail("Physical factory called"))
     targets = lifecycle_manager.get_subsystem_targets(Backend.SIMULATION)
     laser = targets[uuids.UUID_LASER_CONTROLLER]
@@ -28,6 +31,10 @@ def test_simulation_selects_all_device_factories_without_constructing_them(monke
     assert laser.keywords["sync_factory"] is lifecycle_manager.laser.create_simulated_provider
     assert laser.keywords["defaults"].target_phase == 10.0
     assert laser.keywords["defaults"].laser_warmup_time == 1.0
+    assert laser.keywords["defaults"].chopper_settling_time == 0.5
+    assert targets[uuids.UUID_SOURCE_CONTROLLER].func is lifecycle_manager.source_controller.main
+    assert targets[uuids.UUID_SOURCE_CONTROLLER].keywords["backend"] == Backend.SIMULATION
+    assert targets[uuids.UUID_VACUUM_CONTROLLER].keywords["provider_factory"] is lifecycle_manager.vacuum.create_simulated_provider
     assert targets[uuids.UUID_TARGET_CONTROLLER].keywords["motion_factory"] is lifecycle_manager.target_controller.create_simulated_provider
     assert targets[uuids.UUID_SAMPLE_MOTION_CONTROLLER].keywords["stage_factory"] is lifecycle_manager.sample_motion.create_simulated_provider
     assert targets[uuids.UUID_EUV_ACQUISITION_CONTROLLER].keywords["source_key"] == SIMULATED_CAPTURE_SOURCE

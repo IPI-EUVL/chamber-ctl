@@ -8,7 +8,7 @@ the chamber subsystems, command-line tools, and the central Tk GUI.
 Hardware and simulation use this same checkout. Normal subsystem entry points
 and the Windows lifecycle service select physical drivers. The simulation
 launcher explicitly selects `Backend.SIMULATION` and supplies simulated
-laser/chopper, target-motion, and sample-stage factories to the same controllers.
+laser/chopper, target-motion, sample-stage, and vacuum factories to the same controllers.
 It starts an analytic acquisition service with the source identity
 `simulated/dds-timing-analytic-seed-1`. A failed hardware connection never falls
 back to simulation, and no environment variable implicitly changes the backend.
@@ -59,7 +59,8 @@ by the former `sim` worktree:
 
 The smoke test verifies that competing activities are rejected, an operator can
 coexist with an activity, and releasing that operator leaves the activity intact.
-It then runs two exposures, confirms ownership cleanup before the second start,
+It also commands a simulated MFC, verifies flow and pressure response, and returns
+its setpoint to zero. It then runs two exposures, confirms ownership cleanup before the second start,
 and reads back both runs' raw waveform HDF5 files. The simulated digitizer follows
 the laser controller's DDS timing. The Acquisition GUI's simulator fault controls
 can exercise missing triggers and PLL-lock failures through the usual commands.
@@ -73,6 +74,249 @@ The Python entry point is `python -m chamber_ctl.simulation`. The PowerShell
 wrapper selects this checkout's source paths explicitly. The separate physical
 sample-stage service pins Python 3.13; simulation imports its shared client
 definitions from source and runs the mock stage in process.
+
+## Vacuum controller
+
+The central Tk GUI's **Vacuum** tab displays HPT200 pressure and Alicat flow,
+confirmed setpoint and gas. All pressure readouts use **mTorr** and all flow
+readouts, ranges and entries use **SCCM**, irrespective of magnitude or the MFC's
+configured serial units. Conversion to native command units happens at dispatch.
+**Settings…** edits the single chamber pressure target,
+pressure/flow limits, alarm margins and PID gains. Source shutdown requests and
+acknowledgments are integrated as described below. Gate-valve control and source
+pressure startup gating remain future work. No software-accessible foreline
+gauge is assumed.
+
+**Enable gas flow** grants permission to send positive flow commands; it does
+not open an MFC, restore a previous setpoint, or start pressure regulation.
+Gas permission always starts **OFF** and is never saved. At subsystem startup,
+the controller requests and verifies zero on every configured MFC. Enable remains
+unavailable until all zero setpoints are confirmed. With permission enabled,
+apply an individual MFC setpoint or select **Start regulation** to start flow.
+
+**Gas OFF** is an explicit operator override: it immediately inhibits positive
+commands, disables regulation and requests zero on **every configured MFC**,
+including while the source is running or unknown. It takes priority over
+setpoint maintenance. Gas OFF remains available while DDS is connected,
+even with stale or missing readings, and is processed before ordinary queued
+commands. A serial operation already in progress must finish its bounded I/O;
+any positive write crossing Gas OFF is followed by a zero request. The GUI
+distinguishes inhibition from confirmed zero setpoints. Unconfirmed stops remain
+errors and are retried during polling; they block re-enabling gas. Zero setpoint
+confirmation does not assert that measured residual flow is already zero.
+Re-enabling gas never restarts regulation or replays queued positive commands.
+
+The PID uses pressure in **mTorr** and output in **sccm**:
+
+- P: sccm/mTorr.
+- I: sccm/(mTorr·min); integral updates use actual elapsed seconds divided by 60.
+- D: sccm/(mTorr/sec); filtered derivative acts on measured pressure.
+
+The controller uses measured elapsed time, output clamping, anti-windup and
+confirmed-command tracking on activation. Duplicate/stale samples do not
+advance the integral. The minimum/maximum flow bounds clamp normal PID output;
+measured flow is checked independently against those bounds. Emergency zero
+bypasses a positive minimum. Alarm margins are measured inward from both range
+limits, with inclusive alarm boundaries; errors occur outside the hard limits.
+Hard faults publish DDS `StatusItem.STATE_ALARM`; automatic sounds require
+pressure regulation to be enabled.
+
+On the initial **Start regulation**, low-pressure errors and near-low-pressure
+warnings are temporarily bypassed while the chamber fills. A separate information
+status item and both GUIs explicitly show **Building pressure — low-pressure
+warning temporarily bypassed**. The bypass has no timeout: it ends when valid
+pressure rises strictly above `minimum pressure + pressure alarm margin`.
+Later pressure drops trigger normal warnings; changing settings or retrying Start
+does not restart the bypass. Stop / protect ends it immediately. Invalid/stale
+pressure, overpressure, and flow faults/alarms retain their usual priority.
+
+Once armed, the priority rules are:
+
+| Condition | Action |
+| --- | --- |
+| Explicit Gas OFF | Inhibit positive commands, disable regulation and verify zero on all MFCs regardless of source state. Request source shutdown if regulation/protection was active; no automatic restart. |
+| Pressure above maximum | Command and verify zero on **all configured MFCs**, alarm, request source shutdown. No fault latch: fresh pressure at/below maximum permits regulation to resume. Other MFCs remain at zero. |
+| Pressure missing, stale, invalid or out of time order | Same zero-all priority, including while source runs. Report any unconfirmed zero command. |
+| Pressure below minimum or measured flow outside bounds | Error/alarm and shutdown request; continue pressure regulation when usable measurements/actuator control remain available. |
+| Pressure or flow reaches an alarm margin | Audible alarm and warning status. |
+| Stop / protect with source running or unknown | Continue regulating to the requested pressure setpoint and request shutdown. |
+| Stop / protect with fresh matching source safe-stop confirmation | Verify zero, then release PID output ownership. |
+
+Normal regulation and shutdown protection use the same requested pressure
+setpoint. Stop / protect retains PID history and continues aiming for that target
+until fresh source confirmation allows flow to stop. There is no separate
+protective-pressure setting or source-dependent target change. Overpressure,
+unavailable pressure and explicit Gas OFF take precedence.
+
+Controller exceptions remain latched even after a healthy control tick or a
+settings change. **Clear controller fault** in the Vacuum tab explicitly clears
+that latch through `pressure_control` with `{"action":"clear_fault"}`. Clearing
+requires a fresh healthy control iteration, no active faults, and no pending or
+failed settings save. It does not enable gas, restart regulation, or restart the
+source. Pressure/flow limit handling retains the recovery behavior in the table
+above; the explicit clear action applies to the latched controller fault.
+
+Loss of actuator communication may prevent zero or pressure protection; the
+state reports this uncertainty. Closing a GUI or releasing its operator claim
+does not stop autonomous regulation. Stopping the entire subsystem/process
+ends software control; an independent hardware interlock is needed to act
+during a process crash, frozen serial driver or power/network failure.
+
+The controller is a normal lifecycle subsystem with its own `control` resource.
+Reads do not claim control. GUI writes use an operator `ResourceSession`, and
+queued commands recheck authority before execution. Status and command traffic
+use DDS (`state` JSON, protected `set_mfc_setpoint` JSON containing
+`channel_id`, native-unit `value`, and `gas_generation` for positive values,
+and protected `pressure_control` JSON). The `gas_enable` and `enable` pressure
+actions also require the latest `state.control.gas_generation`; `gas_disable`
+requires only its action. Generation changes invalidate requests queued before
+an OFF/ON cycle. Manual writes
+to the regulated inlet are blocked while PID/protection owns it; a pressure
+trip blocks all inlet manual writes. Serial work runs off the GUI and DDS callback threads.
+Stale, disconnected, or invalid readings become unavailable instead of zero.
+Confirmed setpoints change only after verified readback. Failed positive writes
+are never replayed on reconnect. Connecting, disconnecting, or closing the GUI does not
+implicitly change a hardware flow setpoint.
+
+Pressure settings are saved in the experiment library under `EUVL_PATH/datasets`,
+in **Vacuum Pressure Controller Save State**, like the laser tuning record.
+Saving runs separately from serial control; failures report that settings were
+applied but not saved. Physical settings start unconfigured. The settings dialog
+requires explicit values and a channel selection before arming.
+
+Older saved settings remain compatible: the retired `safety_pressure_mtorr`
+field is ignored when loading, while the main setpoint, gains, limits and alarm
+margins are preserved. Subsequent saves omit that field. Both vacuum GUIs display
+one pressure setpoint. The DDS `effective_setpoint_mtorr` field remains for
+existing consumers and equals the requested setpoint whenever regulating or
+maintaining pressure pending source shutdown.
+
+Simulation is selected by the existing simulation launcher and uses the same
+controller and GUI. It starts with one chamber gauge and one clearly labelled
+simulated MFC with a 20000 SCCM capacity at zero flow. The plant's steady operating
+point is **1000 mTorr at 35 SCCM**. Pressure
+depends on total standard flow rather than the MFC's full-scale capacity.
+Its demonstration settings are 1000 mTorr target,
+800–1200 mTorr pressure bounds, 0–70 sccm flow bounds, pressure/flow alarm margins
+of 50 mTorr/5 sccm, and P/I/D 0.01575/0.42/0.007875 in the displayed units.
+Saved settings take precedence over these defaults. Gas permission and regulation
+still start disabled.
+Measured flow and pressure respond with a simple deterministic model. This is a software
+test fixture, not a calibrated chamber or hydrogen-flow model. It opens no serial
+ports and does not load the process computer's physical vacuum settings.
+
+The GUI's **SIMULATION/HARDWARE** label comes from the controller's explicit
+`state.backend` field over DDS. The simulation launcher selects the simulated
+provider in the lifecycle manager, and that provider reports `simulation`; the
+serial provider reports `hardware`. The GUI does not infer simulation from
+readings, computer identity, or unavailable instruments.
+
+Physical settings are loaded once at controller startup from
+`EUVL_PATH/vacuum-settings.json`. Copy `examples/vacuum-settings.json` there on the
+process computer and fill in its actual ports and verified device settings.
+Restart **Vacuum Controller** through Lifecycle after changing the file. A
+missing file leaves hardware unconfigured; malformed settings report an error.
+Neither condition selects simulation. Hardware is still the default backend.
+
+The example describes the process-PC connections verified on 2026-12-06:
+HPT200 on COM11, address 13, 9600 baud/8N1, and the **RS232**
+MC-20SLPM-D/5M on COM7, ID N, 19200 baud/8N1, firmware 10v02.0-R24, reporting H2.
+MFC writes remain disabled, and its ordinary-frame units are unverified. Add a
+second gauge with a different numeric address or additional MFCs with unique
+letter addresses as they are installed. Do not put both buses on one port.
+
+Before enabling the real MFC:
+
+1. Confirm the process computer's serial port numbers have not changed.
+2. Verify firmware support for Alicat `LR`/`LS` (firmware 9v00 or newer), mass-flow
+   control, reporting units, and response field layout. This driver intentionally
+   rejects unsupported legacy `S` commands. Field indices include the address at
+   index 0; the example is the ordinary seven-field gas-controller reply.
+3. Verify the selected gas and usable full-scale range for the installed device.
+   Its original N2 specification does not establish its current H2 configuration
+   or range. The example's `20.0` SLPM is the model's nominal rating, pending this
+   check. The driver reads gas and unit/control information; it never changes gas,
+   applies an inferred gas conversion, or changes the controller's units.
+4. Set `full_scale`, `units`, `unit_code`, `expected_gas`, and layout to those
+   verified values. Also set `measurement_units` for the ordinary mass-flow field
+   and `frame_setpoint_units` for its setpoint field. These may differ from the
+   explicit LS command units. Physical PID requires both, using verified SCCM or
+   SLPM (SLPM × 1000 = sccm). Then enable `writes_enabled` and restart the subsystem.
+   Every write still checks reported gas and units and verifies the returned
+   setpoint. A timeout reports an uncertain result rather than resending it.
+
+The protocol reference is Alicat's [Serial Primer](https://documents.alicat.com/Alicat-Serial-Primer.pdf).
+Read-only commissioning queries for firmware 10v02 are `NLR`, `NLS`,
+`NFPF 5 12` (mass-flow full scale in sccm), and multiline `N??D*` (ordinary-frame
+field units/layout), each terminated by CR. The standalone instrument checker
+supports these with `--mfc-metadata`. Ordinary polling alone cannot establish
+flow units. This firmware predates the extended LR limits and DCU command.
+
+### Local and remote audible alarms
+
+Automatic sounds are quiet whenever pressure regulation is disabled, including
+manual-flow operation, Gas OFF and Stop / protect. Visual warnings, errors and
+shutdown requests remain visible. The explicit **Test tone** works independently
+of regulation so the speaker can still be checked.
+
+While regulation is enabled, the subsystem plays a 1500 Hz sine tone for one
+second, then silence for one second (0.5 Hz, 50% duty) for alarms. During initial pressure build-up it instead
+beeps at 1000 Hz for 150 ms each second (1 Hz, 15% duty). Any alarm or watchdog
+failure overrides this build-up indication. A separate desktop GUI uses the same sounds and normal
+ipi-ecs DDS; it needs no instrument connection or operator claim:
+
+```powershell
+.\scripts\run_vacuum_alarm.ps1 -Computer 192.168.1.100
+# Or, from an installed environment:
+python -m chamber_ctl.gui.vacuum_alarm --host 192.168.1.100 --port 11750
+```
+
+Enter the process computer's IP/name and select **Connect**. The viewer displays
+pressure, pressure setpoint, flow, mode and faults. **Test tone** tests
+that computer's audio. Explicit Disconnect disarms that viewer. If the last
+trusted, advancing heartbeat reported regulation enabled, loss of DDS or an
+advancing control heartbeat sounds the alarm. A confirmed idle controller stays
+quiet on loss; stale or duplicate disabled publications cannot silence an active
+watchdog. With no trusted initial state, missing heartbeat also times out and
+sounds (default 5 seconds). Cached publications cannot refresh the watchdog.
+Heartbeats advance only after polling, control calculation and actuation finish.
+The local alarm also watches this progress independently of the serial worker.
+Windows audio requires a working desktop session/device; a background service
+may lack one. Remote audio and operator response should be checked on deployment.
+
+### Source integration contract
+
+The source controller subscribes to vacuum `state.control`, including
+`shutdown_requested`, `shutdown_request_id`, `faults`, `mode` and `source_state`.
+A request stops an active source session through its ordinary shutdown sequence.
+For a laser started through the lower-level manual controls, the source uses an
+operator claim and the same laser OFF endpoint to service the request.
+The request ID stays stable within an episode. The source publishes a cached
+ByteType JSON property named `vacuum_interlock` from `UUID_SOURCE_CONTROLLER`:
+
+```json
+{"boot_id":"new-unique-id-at-source-start","sequence":123,"running":false,
+ "safe_to_stop_flow":true,"shutdown_request_id":"current-vacuum-request-id"}
+```
+
+The sequence advances with completed source decision cycles. Initial or
+new-boot state requires another advancing report; reports expire after 3 seconds
+using local receive time. Repeated/reordered packets do not refresh it. A safe
+stop requires `running=false`, explicit `safe_to_stop_flow=true`, and an
+acknowledgement of the current request when one exists. Missing/stale source
+state remains unknown and retains protective regulation. An idle source with
+unconfirmed laser output is also shown as unknown. Confirmation requires
+fresh connected laser-OFF readback and no pending source enabling work; an idle
+source state alone is insufficient. It does not depend on an optical sensor or
+on target/chopper shutdown confirmation.
+
+Vacuum shutdown requests prevent a new source start until an advancing vacuum
+report clears the request. A recovered pressure reading never restarts the source
+automatically. A new source run requires an explicit start. The integration does
+not add pressure or gas-regulation startup gating: Source ON still uses the
+existing target/chopper readiness checks. Both hardware and simulation use this
+same request/acknowledgment exchange; the simulator no longer assumes a stopped
+source. Isolated vacuum unit tests supply source reports explicitly.
 
 ## Chopper controller readback
 
@@ -268,17 +512,18 @@ one may run at a time. Both expose the same recorder-facing contract.
 
 ## Acquisition watchdog and long exposures
 
-The acquisition watchdog in Laser Sync Controller latches an ALARM with the
-original reason, session, and pulse/health ages. Stale acquisition health or a
-reported pulse-loss condition commands laser trigger output off and requests the
-normal coordinated exposure stop. Acquisition then drains and finalizes its data.
-This does not stop the spinning chopper or claim that its beam path has closed.
-Output-off acceptance is command status, not an independent optical measurement.
+The source controller owns pulse-loss policy. An exposure binds its selected
+capture session's neutral health observations before granting beam permission.
+The source checks report progress only while transmission is expected, allowing
+a first-report grace period. Blocked warmup and the intervals between samples do
+not require photodiode pulses. Optional monitor bindings allow another procedure
+to use an acquisition source that has no live photodiode monitor.
 
-The watchdog retries failed output-disable and stop-delivery operations. A tripped
-exposure cannot automatically resume when health returns. Its alarm remains after
-stopping and clears at the next exposure preinitialization. The former phase-only
-close/reopen protection is no longer used for acquisition faults.
+Missing expected reports or stale monitor health faults the source and stops the
+exposure through its normal lifecycle. Acquisition drains and finalizes its data;
+it does not decide whether to pause the target or restart the laser. Returning
+reports do not restart a faulted source. Output-off acceptance remains command
+status, not an independent optical measurement.
 
 Digitizer arming runs on the acquisition worker, leaving the DDS callback free
 to deliver health and stop events during startup. Cancellation is checked before
@@ -313,7 +558,7 @@ required explicit recovery rather than being treated as successfully finalized.
 ## Device ownership migration
 
 On the `source-control` branch, Laser Sync (including its chopper controls), target
-motion, sample motion, and EUV Acquisition each declare a DDS `control` resource.
+motion, sample motion, EUV Acquisition, and the source service each declare a DDS `control` resource.
 The `ipi-ecs` activity policy permits one managed activity and concurrent operator
 claims. An exposure, laser diagnostic, continuous target-motion session, or capture
 diagnostic holds activity ownership for its lifetime. A second conflicting
@@ -322,19 +567,20 @@ from the same GUI subsystem.
 
 Manual corrections use the same device events and KV setters as automation.
 Operator claims permit phase, motion, configuration, and stop commands according
-to each endpoint's existing validation. Existing device interlocks and exposure
-continuation checks still apply. Releasing GUI control leaves another holder's
+to each endpoint's existing validation. Source policy and exposure continuation
+checks govern automated operation. Releasing GUI control leaves another holder's
 activity running and does not reset accepted configuration. Starting Laser ON or
 Chopper ON while idle creates a GUI activity; making that correction during an
 existing activity uses operator authority. The provider checks again at execution
 so an operator ON queued behind activity cleanup cannot restart an idle source.
 
-The current `ExperimentClient` lifecycle is a temporary compatibility bridge.
-Exposure acquires all four resources before `can_begin`, targets those four
-participants explicitly, and retains ownership through cleanup. The source
-controller and the replacement exposure sequencing are subsequent migrations;
-their device-level experiment subscriptions will be removed as those controllers
-take over. Chopper phase remains Laser Sync configuration, not an exposure setting.
+Laser Sync and target motion no longer participate directly in experiment
+lifecycle events. Exposure owns a source activity and retains sample motion and
+acquisition as its run participants. Generic ECS lifecycle sequences put source
+preparation before sample preparation, and beam permission after both run
+participants have initialized. A batch automation scope retains the warm source
+between runs; a standalone exposure closes its source scope when it finishes.
+Chopper phase remains Laser Sync configuration, not an exposure setting.
 
 Commands queued before cancellation or disconnection must validate their original
 authority before touching hardware. Activity release invokes provider cleanup and
@@ -362,11 +608,157 @@ entry because its independent step-dose laser commands cannot share the exposure
 controller's activity; its data readers and analysis helpers remain available.
 Use EUV Acquisition Controller for primary capture and the Siglent recorder for
 observer capture. The standalone Siglent observer's separate acquisition TCP
-connection is outside these four DDS resources and still needs its own ownership
+connection is outside these DDS resources and still needs its own ownership
 integration. Raw instrument connections are likewise outside DDS enforcement.
 
 The migration preserves the existing scheduler automation lease and experiment
-submission/stop interfaces. It does not yet introduce a source controller,
-Langmuir orchestration, or a new acquisition file format. Focused ownership tests
+submission/stop interfaces. It does not yet introduce Langmuir orchestration or
+a new acquisition file format. Focused ownership tests
 and local loopback integration tests precede a full simulator rehearsal; neither
 substitutes for hardware validation.
+
+## Source controller
+
+This migration removes the old protected laser/target experiment endpoints and
+the acquisition pulse-recovery endpoint. Stop the chamber clients and restart
+the existing DDS service once after updating (`Restart-Service -Name
+'ipi-ecs-DDSServerService'` from an Administrator PowerShell). DDS intentionally
+retains protected endpoint requirements for its current authority epoch, so a
+provider restart alone cannot replace these manifests. The logger service does
+not need restarting.
+
+The source service sequences the existing target-motion and Laser Sync providers
+through their protected DDS commands. It has its own `control` activity resource;
+the source holds lower device activity claims while running, and operator claims
+still permit direct corrections through the same device endpoints. It does not
+know about sample slots or photodiode calibrations. Vacuum shutdown requests are
+integrated with source shutdown and status acknowledgments. Pressure and
+gas-regulation startup gating remain deferred.
+
+Automated source startup requires a running target profile and a settled chopper before laser
+trigger output is enabled. Homing and jogging do not qualify as profile motion.
+The blocked/preinitialization phase is established before enabling output, and
+laser warmup uses the configured elapsed-time interval. Target pause, loss of
+fresh target status, or loss of chopper readiness disables laser output. A source
+fault does not restart automatically when its inputs recover.
+
+Target profile motion is monitored throughout startup, including chopper settling
+before laser output is enabled. If the profile stops or completes its finite
+repetitions, startup aborts immediately and retains that reason through cleanup.
+An exhausted profile must be reset or extended before another source start.
+Startup status identifies the current wait (target motion, chopper settling,
+laser readback or warmup), and timeouts identify the unmet condition. A cleanup
+failure is reported separately from the original startup failure.
+
+There is no independent shutter. The blocked phase stops downstream EUV exposure
+while the laser continues ablating the target. Thus target motion must continue
+while the source is warm and blocked. Neither that phase nor the photodiode can
+confirm laser extinction: the photodiode is behind the same chopper. State and
+cleanup reports describe device acknowledgments, not an optical measurement.
+Normal source shutdown commands laser output off before stopping target motion
+and the chopper. Watchdog expiry is deliberately simpler: the laser disables
+output and the target independently stops its profile. The chopper can remain
+running. There is no cross-device shutdown-confirmation dependency in these
+fallbacks; command failures remain visible and ownership cleanup reports them.
+
+Devices do not subscribe to each other's state or implement pulse-loss policy.
+Their `control_heartbeat` KV uses the generic ECS `CommandWatchdog` under the
+current activity claim, with a 1.5-second local timeout. The source's decision
+loop renews these permissions during automated operation. A manual GUI activity
+supplies its own permission through the same protected endpoint. Operator claims
+can make corrections but cannot renew another activity's watchdog. Heartbeats
+never enable hardware or reapply phase settings; an explicit device command is
+still required. Expired sessions cannot be revived by delayed heartbeats.
+
+The protected `source_on` event accepts an optional `chopper_frequency_hz` and
+returns a new source session ID. The activity
+owner uses `source_permit` with JSON `{session_id, run_id, allowed}` to authorize
+transmission after warmup. Permission expires unless refreshed, and an old
+session cannot authorize a new one. Withdrawal closes the EUV path while keeping
+the source running. `source_off` ends the session and cleans up its device claims;
+operators can request it without taking activity ownership away from automation.
+Repeated permission heartbeats do not rewrite an operator's live phase correction.
+The permit response acknowledges the permission update; a caller must wait for
+fresh blocked-phase status before moving a sample. Phase-status fields remain
+separate from permission, since an operator can also correct phase directly.
+An optional `source_monitor` binding identifies the current run, capture session,
+provider and source. The controller consumes capture progress observations, not
+the acquisition subsystem's former pulse-loss/recovery policy flags.
+
+Laser Sync now has a persistent `chopper_settling_time` setting in seconds and a
+matching GUI field. This is the continuous interval of fresh, enabled frequency
+readback within the existing tolerance; stale/out-of-tolerance readback or a
+disabled chopper resets settling. It is separate from the startup timeout and
+laser warmup. The physical default is five seconds; the analytic simulator uses
+half a second. Existing saved settings remain compatible.
+
+Exposure holds a source session across an entire batch, withdraws permission
+before moving/rearming for another sample, and turns the source off after batch
+completion or cancellation. A standalone exposure owns a single-run source
+session. High-level laser test controls use that same source API; the isolated
+manual device controls continue to use their own activity and ordinary commands.
+
+### Manual source operation
+
+The central GUI's **Source** tab provides a manual source session without an
+exposure or sample-motion sequence. **Source ON - warm / block** acquires the
+source activity and waits for target motion, chopper settling, and laser warmup.
+**Transmit EUV** explicitly permits both downstream paths; **Block EUV** withdraws
+that permission while leaving the source warm. **Source OFF / cancel** can stop
+startup or a running session. Closing the window stops its owned source session
+and waits for bounded cleanup before exiting. A viewer window does not stop
+another activity just because it closes; explicit Block/OFF remain available to
+the operator during another activity's transmission.
+
+Known issue: simulator testing has produced a GUI hang when closing the window,
+requiring Ctrl+C. Full GUI shutdown remains unresolved despite passing isolated
+source cancellation and cleanup tests. This checkpoint has not yet been
+validated as an integrated system on the chamber hardware.
+
+Command progress and errors appear directly below the Source buttons. A failed
+Start retains its explanation after ownership is released; it does not become
+an unexplained successful OFF message. Start is disabled as soon as its request
+is queued and remains disabled while cleanup is pending. Stop remains available
+during startup, and a completed cleanup allows an explicit retry. A GUI update
+exception is displayed and retried rather than leaving frozen controls; failed
+display updates do not renew transmission permission.
+
+Only the schematic has a black background; surrounding controls use the normal
+GUI theme. The schematic displays device reports and inferred chopper phase, with no
+optical beam-state sensor. Yellow stripes move down the EUV cone; downstream
+stripes stop while blocked, and the laser continues to alternate red/yellow during
+ablation. Chopper color and a large text indicator distinguish transmitting,
+blocked, and unknown states. Target stripes move only for a running profile; its
+border is green while running and red while stopped. The sample has linear and
+rotary motion; there is no vertical sample stage. Animation shows activity, not
+the actual pulse frequency or target velocity.
+Direct phase corrections remain in **Laser / phase settings**. A manually opened
+phase without an active transmission permission must be corrected there; the
+Source tab's Block button withdraws an existing permission rather than creating
+a second device-command path.
+
+For a source check, choose a calibration in the Source panel and press **Start
+reading**. **Stop capture** ends that panel's capture. The panel has its own DDS
+client, temporary subsystem, event providers, and acquisition activity claim;
+it does not borrow publishers from Capture Diagnostics. A second capture owner
+is rejected, and closing a passive panel does not stop another client's capture.
+Closing an owning panel drains both its capture and source activities.
+
+The photodiode box and reading card show mJ/cm2/min, calculated as 60 times the
+acquisition service's calibrated mJ/cm2/s rate. This is a dose rate, not total
+optical power. Only fresh telemetry matching the panel's owned session and
+acquisition source supplies the reading. Changing the source requires selecting
+its calibration again. **View waveforms** opens Capture Diagnostics as a viewer;
+the Source panel retains capture ownership. Diagnostic waveform previews are
+temporary, not persisted measurement runs. Laser Sync links to this
+Source tab; its standalone managed-source controls use the same asynchronous
+source client. GUI responsiveness renews transmission permission, and a stalled
+or disconnected client cannot silently rearm it.
+
+Vacuum pressure, flow, target, and controller mode are readbacks only in this tab.
+They expire with the vacuum worker's advancing heartbeat, and invalid readings
+are shown as unavailable. Vacuum shutdown requests are handled by the source
+controller and acknowledged back to vacuum; pressure startup gating remains
+deferred. Use the Vacuum tab for pressure controls and explicit fault clearing.
+After a fault ends a manual source run, use **Source OFF / cancel** to release
+that panel's previous session before requesting another **Source ON**.

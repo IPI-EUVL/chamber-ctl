@@ -265,6 +265,7 @@ class TargetControlGUI:
                 self.__config = config
 
         if self.__run:
+            self.__itf.refresh_control_authority()
             self.root.after(100, self.__ui_tick)
 
     def __profile_refresh_tick(self):

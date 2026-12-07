@@ -692,6 +692,9 @@ class BatchControllerSubsystem:
         if self._active is None:
             return
         self._queue_action("batch.terminal", "start", status=status.value)
+        # The automation scope includes source shutdown. Do not persist a
+        # completed batch while its source ownership cleanup is unconfirmed.
+        self._release_automation()
         finished = replace(
             self._active,
             status=status,
@@ -705,7 +708,6 @@ class BatchControllerSubsystem:
         if self._coordinator is not None:
             self._coordinator.close()
         self._coordinator = None
-        self._release_automation()
         self._display_manifest = finished
         self._queue_action("batch.terminal", "result", ok=True, status=status.value)
         self._transition_phase(status.value, message)

@@ -271,7 +271,7 @@ def test_gui_retains_activity_for_followup_diagnostic_commands(monkeypatch):
     assert activity.mode == b"activity"
     assert select(b"acquisition_test_flush") is activity
     assert select(b"acquisition_test_stop") is activity
-    assert select(b"resume_acquisition_interlock") is gui._AcquisitionGUI__operator_session
+    assert select(b"recover_orphaned_capture_session") is gui._AcquisitionGUI__operator_session
 
 
 def test_cli_continuous_capture_keeps_activity_until_interrupt_then_stops(monkeypatch):
@@ -325,7 +325,7 @@ def test_gui_explicit_operator_retry_replaces_failed_or_disconnected_session(mon
     gui._AcquisitionGUI__operator_session = old
     gui._AcquisitionGUI__diagnostic_session = None
 
-    retry = gui._AcquisitionGUI__session_for_event(b"resume_acquisition_interlock")
+    retry = gui._AcquisitionGUI__session_for_event(b"recover_orphaned_capture_session")
 
     assert retry is not old
     assert retry.mode == b"operator"

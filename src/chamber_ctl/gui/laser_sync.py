@@ -1,10 +1,12 @@
 import argparse
+import json
 import math
 import pickle
 import queue
 import struct
 import sys
 import time
+import threading
 import tkinter as tk
 import traceback
 import uuid
@@ -15,6 +17,7 @@ from ipi_ecs.core import daemon
 import ipi_ecs.core.tcp as tcp
 import ipi_ecs.dds.client as client
 from ipi_ecs.dds.resource_session import ResourceSession
+from ipi_ecs.dds.command_watchdog import CommandHeartbeat
 import ipi_ecs.dds.magics as magics
 import ipi_ecs.dds.subsystem as subsystem
 import ipi_ecs.dds.types as types
@@ -24,6 +27,7 @@ from ipi_ecs.cli.captive_cli import wait_for
 from chamber_ctl import ECS_IP
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.laser import LaserSyncStatus
+from chamber_ctl.interfaces.source_controller_interface import SourceControlInterface
 
 
 def format_chopper_status(status: LaserSyncStatus) -> str:
@@ -44,7 +48,7 @@ def format_chopper_status(status: LaserSyncStatus) -> str:
     elif enabled:
         text = "ON"
         if at_target is True:
-            text += " (at target)"
+            text += " (settling)" if getattr(status, "chopper_settled", None) is False else " (at target)"
         elif at_target is None:
             text += " (readiness unavailable)"
         elif status.chopper_spinning is True and at_target is False:
@@ -75,7 +79,7 @@ def format_chopper_status(status: LaserSyncStatus) -> str:
 
 
 class LaserSyncTestGUI:
-    def __init__(self, root, own_window: bool = True):
+    def __init__(self, root, own_window: bool = True, *, on_open_source=None):
         self.__root = root
         self.__own_window = own_window
         self.__dialog_parent = root if own_window else root.winfo_toplevel()
@@ -86,6 +90,18 @@ class LaserSyncTestGUI:
         self.__subsystem = None
         self.__operator_session = None
         self.__activity_session = None
+        self.__heartbeat_lock = threading.RLock()
+        self.__heartbeat_nonce = None
+        self.__heartbeat_sequence = 0
+        self.__heartbeat_pending = False
+        self.__heartbeat_last = 0.0
+        self.__heartbeat_allowed = False
+        self.__heartbeat_kv = None
+        self.__on_open_source = on_open_source
+        self.__source_lock = threading.RLock()
+        self.__source_closed = False
+        self.__source_interface = None
+        self.__source_error = None
 
         self.__logger_sock = None
         self.__logger = None
@@ -96,13 +112,11 @@ class LaserSyncTestGUI:
         self.__skew_rate_kv = None
         self.__laser_warmup_time_kv = None
         self.__chopper_startup_time_kv = None
+        self.__chopper_settling_time_kv = None
         self.__chopper_frequency_kv = None
         self.__status_kv = None
-        self.__exp_state_kv = None
+        self.__source_status_kv = None
 
-        self.__preinit_event = None
-        self.__init_event = None
-        self.__stop_event = None
         self.__laser_on_event = None
         self.__laser_off_event = None
         self.__chopper_on_event = None
@@ -123,6 +137,7 @@ class LaserSyncTestGUI:
         self.__skew_rate_value = 1.0
         self.__laser_warmup_time_value = 5.0
         self.__chopper_startup_time_value = 5.0
+        self.__chopper_settling_time_value = 5.0
         self.__chopper_frequency_value = None
         self.__chopper_frequency_displayed_text = ""
 
@@ -167,7 +182,7 @@ class LaserSyncTestGUI:
         self.__connection_label = tk.Label(frame, text="Connection: DISCONNECTED", font=("Arial", 12))
         self.__connection_label.pack(anchor="w", pady=(8, 0))
 
-        self.__exp_state_label = tk.Label(frame, text="Experiment State: Unknown", font=("Arial", 12))
+        self.__exp_state_label = tk.Label(frame, text="Source: Unknown", font=("Arial", 12))
         self.__exp_state_label.pack(anchor="w")
 
         phase_frame = tk.LabelFrame(frame, text="Phase Setup")
@@ -219,15 +234,15 @@ class LaserSyncTestGUI:
         self.__chopper_frequency_entry = tk.Entry(tuning_frame, width=16)
         self.__chopper_frequency_entry.grid(row=3, column=1, padx=8, pady=8, sticky="w")
         tk.Button(tuning_frame, text="Set Chopper Target", command=self.__on_set_chopper_frequency).grid(row=3, column=2, padx=8, pady=8)
+        tk.Label(tuning_frame, text="Chopper Settling (s)").grid(row=4, column=0, padx=8, pady=8, sticky="w")
+        self.__chopper_settling_entry = tk.Entry(tuning_frame, width=16)
+        self.__chopper_settling_entry.insert(0, "5.0")
+        self.__chopper_settling_entry.grid(row=4, column=1, padx=8, pady=8, sticky="w")
+        tk.Button(tuning_frame, text="Set Chopper Settling", command=self.__on_set_chopper_settling_time).grid(row=4, column=2, padx=8, pady=8)
 
-        control_frame = tk.LabelFrame(frame, text="Isolated Control")
-        control_frame.pack(fill=tk.X, pady=(8, 8))
+        self.__build_source_controls(frame)
 
-        tk.Button(control_frame, text="Preinit", width=14, command=self.__on_preinit).grid(row=0, column=0, padx=8, pady=8)
-        tk.Button(control_frame, text="Init", width=14, command=self.__on_init).grid(row=0, column=1, padx=8, pady=8)
-        tk.Button(control_frame, text="Stop", width=14, command=self.__on_stop).grid(row=0, column=2, padx=8, pady=8)
-
-        manual_frame = tk.LabelFrame(frame, text="Manual Test Control")
+        manual_frame = tk.LabelFrame(frame, text="Manual Device Controls")
         manual_frame.pack(fill=tk.X, pady=(0, 8))
 
         tk.Button(manual_frame, text="Laser ON", width=14, command=self.__on_laser_on).grid(row=0, column=0, padx=8, pady=8)
@@ -240,18 +255,20 @@ class LaserSyncTestGUI:
         self.__manual_phase_entry.insert(0, "0.0")
         self.__manual_phase_entry.grid(row=1, column=1, padx=8, pady=8, sticky="w")
         tk.Button(manual_frame, text="Set Manual Target", command=self.__on_set_manual_phase).grid(row=1, column=2, padx=8, pady=8)
+        tk.Label(manual_frame, text="Manual controls remain available during a source run. Laser ON while idle uses this window's manual session.",
+                 wraplength=750, justify="left").grid(row=2, column=0, columnspan=4, padx=8, pady=(0, 8), sticky="w")
 
-        exposure_frame = tk.LabelFrame(frame, text="Timed Exposure Control")
+        exposure_frame = tk.LabelFrame(frame, text="Manual Transmission")
         exposure_frame.pack(fill=tk.X, pady=(8, 8))
 
         tk.Label(exposure_frame, text="Exposure Time (s)", font=("Arial", 11)).grid(row=0, column=0, padx=8, pady=8, sticky="w")
         self.__exposure_time_entry = tk.Entry(exposure_frame, width=16)
         self.__exposure_time_entry.insert(0, "1.0")
         self.__exposure_time_entry.grid(row=0, column=1, padx=8, pady=8, sticky="w")
-        tk.Button(exposure_frame, text="Do Timed Exposure", command=self.__on_do_timed_exposure).grid(row=0, column=2, padx=8, pady=8)
+        tk.Button(exposure_frame, text="Timed transmission", command=self.__on_do_timed_exposure).grid(row=0, column=2, padx=8, pady=8)
 
-        tk.Button(exposure_frame, text="Do Continuous", width=14, command=self.__on_do_continuous_exposure).grid(row=1, column=0, padx=8, pady=8)
-        tk.Button(exposure_frame, text="Laser Shut", width=14, command=self.__on_laser_shut).grid(row=1, column=1, padx=8, pady=8)
+        tk.Button(exposure_frame, text="Open phase", width=14, command=self.__on_do_continuous_exposure).grid(row=1, column=0, padx=8, pady=8)
+        tk.Button(exposure_frame, text="Block transmission", width=18, command=self.__on_laser_shut).grid(row=1, column=1, padx=8, pady=8)
 
         status_frame = tk.LabelFrame(frame, text="Laser Status")
         status_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
@@ -268,11 +285,29 @@ class LaserSyncTestGUI:
         self.__configured_label = tk.Label(status_frame, text="Configured: preinit=0.0 target=0.0 initial=0.0", font=("Arial", 12))
         self.__configured_label.pack(anchor="w", padx=8, pady=(4, 0))
 
-        self.__timing_label = tk.Label(status_frame, text="Timing: skew=1.000 warmup=5.000 startup=5.000", font=("Arial", 12))
+        self.__timing_label = tk.Label(status_frame, text="Timing: skew=1.000 warmup=5.000 startup=5.000 settling=5.000", font=("Arial", 12))
         self.__timing_label.pack(anchor="w", padx=8, pady=(4, 0))
 
         self.__result_label = tk.Label(status_frame, text="Last action: none", font=("Arial", 11))
         self.__result_label.pack(anchor="w", padx=8, pady=(12, 8))
+
+    def __build_source_controls(self, parent):
+        control_frame = tk.LabelFrame(parent, text="Source Control")
+        control_frame.pack(fill=tk.X, pady=(8, 8))
+        if self.__on_open_source is not None:
+            tk.Button(control_frame, text="Open source control", command=self.__on_open_source).grid(
+                row=0, column=0, padx=8, pady=8, sticky="w")
+            note = "Use the Source tab to prepare, transmit, block, or stop the source."
+        else:
+            for column, (text, command) in enumerate((
+                ("Source ready", self.__on_preinit), ("Transmit", self.__on_init),
+                ("Block", self.__on_laser_shut), ("Source off", self.__on_stop),
+            )):
+                tk.Button(control_frame, text=text, width=14, command=command).grid(
+                    row=0, column=column, padx=8, pady=8)
+            note = "Source ready starts target motion and warms the laser with transmission blocked. Transmit opens the configured phase."
+        tk.Label(control_frame, text=note, wraplength=750, justify="left").grid(
+            row=1, column=0, columnspan=4, padx=8, pady=(0, 8), sticky="w")
 
     def __setup_client(self):
         c_uuid = uuid.uuid4()
@@ -320,6 +355,10 @@ class LaserSyncTestGUI:
             uuids.UUID_LASER_CONTROLLER,
             subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_startup_time", False, True, True),
         )
+        self.__chopper_settling_time_kv = handle.add_remote_kv(
+            uuids.UUID_LASER_CONTROLLER,
+            subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_settling_time", False, True, True),
+        )
         self.__chopper_frequency_kv = handle.add_remote_kv(
             uuids.UUID_LASER_CONTROLLER,
             subsystem.KVDescriptor(types.FloatTypeSpecifier(), b"chopper_frequency_hz", False, True, True),
@@ -328,16 +367,18 @@ class LaserSyncTestGUI:
             uuids.UUID_LASER_CONTROLLER,
             subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"status", True, True, False),
         )
-        self.__exp_state_kv = handle.add_remote_kv(
+        self.__heartbeat_kv = handle.add_remote_kv(
             uuids.UUID_LASER_CONTROLLER,
-            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"exp_state", False, True, False),
+            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"control_heartbeat", False, False, True),
         )
+        self.__source_status_kv = handle.add_remote_kv(
+            uuids.UUID_SOURCE_CONTROLLER,
+            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"status", True, True, False),
+        )
+        self.__source_status_kv.on_new_data_received(self.__on_source_status)
 
         self.__status_kv.on_new_data_received(self.__on_status_update)
 
-        self.__preinit_event = handle.add_event_provider(b"laser_test_preinit")
-        self.__init_event = handle.add_event_provider(b"laser_test_init")
-        self.__stop_event = handle.add_event_provider(b"laser_test_stop")
         self.__laser_on_event = handle.add_event_provider(b"laser_test_laser_on")
         self.__laser_off_event = handle.add_event_provider(b"laser_test_laser_off")
         self.__chopper_on_event = handle.add_event_provider(b"laser_test_chopper_on")
@@ -351,7 +392,6 @@ class LaserSyncTestGUI:
         self.__connected = True
         self.__ui_queue.put(("connected", None))
         self.__cmd_queue.put(("refresh_phases", None))
-        self.__cmd_queue.put(("read_exp_state", None))
 
     def __on_status_update(self, value: bytes):
         try:
@@ -381,6 +421,8 @@ class LaserSyncTestGUI:
                     self.__set_tuning_kv(self.__laser_warmup_time_kv, payload, "laser_warmup_time")
                 elif cmd == "set_chopper_startup_time":
                     self.__set_tuning_kv(self.__chopper_startup_time_kv, payload, "chopper_startup_time")
+                elif cmd == "set_chopper_settling_time":
+                    self.__set_tuning_kv(self.__chopper_settling_time_kv, payload, "chopper_settling_time")
                 elif cmd == "set_chopper_frequency":
                     self.__set_chopper_frequency(payload)
                 elif cmd == "preinit":
@@ -391,8 +433,6 @@ class LaserSyncTestGUI:
                     self.__call_stop()
                 elif cmd == "refresh_phases":
                     self.__refresh_phase_values()
-                elif cmd == "read_exp_state":
-                    self.__read_exp_state()
                 elif cmd == "laser_on":
                     self.__call_simple_test_event(self.__laser_on_event, "Laser ON")
                 elif cmd == "laser_off":
@@ -450,11 +490,14 @@ class LaserSyncTestGUI:
         elif label == "laser_warmup_time":
             self.__laser_warmup_time_value = float(value)
             msg = f"Set laser warmup time to {value:.3f}"
-        else:
+        elif label == "chopper_startup_time":
             self.__chopper_startup_time_value = float(value)
             msg = f"Set chopper startup time to {value:.3f}"
+        else:
+            self.__chopper_settling_time_value = float(value)
+            msg = f"Set chopper settling time to {value:.3f}"
 
-        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value)))
+        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value)))
         self.__ui_queue.put(("result", msg))
 
     def __set_chopper_frequency(self, value: float):
@@ -475,31 +518,55 @@ class LaserSyncTestGUI:
         self.__ui_queue.put(("chopper_target_applied", value))
         self.__ui_queue.put(("result", f"Controller confirmed chopper target {value:.0f} Hz"))
 
-    def __call_preinit(self):
-        if self.__preinit_event is None:
-            self.__ui_queue.put(("result", "Preinit event provider not available."))
+    def __on_source_status(self, payload):
+        try:
+            status = json.loads(payload)
+        except (ValueError, TypeError):
             return
+        self.__ui_queue.put(("source_status", status))
 
-        self.__prepare_new_activity()
-        self.__run_event_with_feedback(self.__preinit_event, "Preinit", payload=bytes(), timeout=45.0, activity=True)
+    def __get_source_interface(self):
+        if self.__on_open_source is not None:
+            raise RuntimeError("Use the Source tab for managed source controls.")
+        with self.__source_lock:
+            if self.__source_closed:
+                raise RuntimeError("Laser controls are closing or closed.")
+            if self.__source_interface is None:
+                self.__source_interface = SourceControlInterface()
+            return self.__source_interface
+
+    def __report_source_operation(self, operation, label):
+        # Keep the command worker available so Source off can interrupt startup.
+        # The shared interface owns command deadlines and cleanup barriers.
+        self.__ui_queue.put(("result", label + " requested."))
+        operation.then(lambda _snapshot: self.__ui_queue.put(("result", label + " complete.")))
+        operation.catch(lambda state=None, reason=None: self.__ui_queue.put((
+            "result", f"{label} failed: {self.__decode_result_text(reason) or 'request rejected'}")))
+
+    def __call_preinit(self):
+        interface = self.__get_source_interface()
+        # Explicitly starting a managed test ends any raw manual activity owned
+        # by this window, so the source can obtain its ordinary device claims.
+        if self.__activity_session is not None:
+            result, _, reason = wait_for(self.__activity_session.release(b"Starting managed source test"), timeout=30.0)
+            if result is None:
+                raise RuntimeError(f"Manual laser cleanup failed: {reason}")
+            self.__activity_session = None
+            self.__heartbeat_nonce = None
+        deadline = time.monotonic() + 10.0
+        while not interface.snapshot()["connected"]:
+            if not self.__run or time.monotonic() >= deadline:
+                raise RuntimeError("Source control connection is not ready.")
+            time.sleep(0.05)
+        self.__report_source_operation(interface.start(), "Source ready")
 
     def __call_init(self):
-        if self.__init_event is None:
-            self.__ui_queue.put(("result", "Init event provider not available."))
-            return
-
-        self.__run_event_with_feedback(self.__init_event, "Init", payload=bytes(), timeout=45.0, activity=True)
+        interface = self.__get_source_interface()
+        self.__report_source_operation(interface.allow_transmission(), "Transmit")
 
     def __call_stop(self):
-        if self.__stop_event is None:
-            self.__ui_queue.put(("result", "Stop event provider not available."))
-            return
-
-        try:
-            self.__run_event_with_feedback(self.__stop_event, "Stop", payload=bytes(), timeout=30.0,
-                                           activity=self.__activity_session is not None and self.__activity_session.is_active())
-        finally:
-            self.__release_activity()
+        interface = self.__get_source_interface()
+        self.__report_source_operation(interface.stop(), "Source off")
 
     def __call_simple_test_event(self, event_provider, label: str):
         if event_provider is None:
@@ -549,6 +616,10 @@ class LaserSyncTestGUI:
         self.__run_event_with_feedback(self.__do_continuous_exposure_event, "Continuous exposure", payload=bytes(), timeout=30.0, activity=True)
 
     def __call_laser_shut(self):
+        interface = self.__source_interface
+        if interface is not None and interface.snapshot()["owned"]:
+            self.__report_source_operation(interface.block(), "Block transmission")
+            return
         if self.__laser_shut_event is None:
             self.__ui_queue.put(("result", "Laser shut event provider not available."))
             return
@@ -566,6 +637,58 @@ class LaserSyncTestGUI:
                 value = value[len(magics.OP_IN_PROGRESS):]
             return value.decode("utf-8", errors="replace").strip()
         return str(value).strip()
+
+    def __arm_manual_authority(self, session):
+        value, _, reason = wait_for(session.acquire(), timeout=10.0)
+        if value is None:
+            raise RuntimeError(f"Manual laser ownership failed: {reason}")
+        with self.__heartbeat_lock:
+            nonce = self.__heartbeat_nonce = uuid.uuid4()
+            self.__heartbeat_sequence = 0
+            self.__heartbeat_pending = True
+            self.__heartbeat_allowed = True
+            self.__heartbeat_last = time.monotonic()
+        try:
+            value, _, reason = wait_for(session.set(self.__heartbeat_kv, CommandHeartbeat(nonce, 0, True).encode()), timeout=5.0)
+            if value != magics.OP_OK:
+                raise RuntimeError(f"Manual firing permission failed: {reason}")
+        except Exception:
+            self.__heartbeat_nonce = None
+            raise
+        finally:
+            self.__heartbeat_pending = False
+
+    def __refresh_control_authority(self):
+        # Called only from the responsive Tk event loop. A blocked GUI stops
+        # refreshing its manual authority even if DDS and worker threads live.
+        now = time.monotonic()
+        with self.__heartbeat_lock:
+            session = self.__activity_session
+            nonce = self.__heartbeat_nonce
+            if (session is not None and session.is_active() and nonce is not None
+                    and not self.__heartbeat_pending and now - self.__heartbeat_last >= 0.3):
+                self.__heartbeat_sequence += 1
+                self.__heartbeat_last = now
+                self.__heartbeat_pending = True
+                payload = CommandHeartbeat(nonce, self.__heartbeat_sequence, self.__heartbeat_allowed).encode()
+                def done(_result):
+                    with self.__heartbeat_lock:
+                        if self.__heartbeat_nonce == nonce:
+                            self.__heartbeat_pending = False
+                def failed(*args, **kwargs):
+                    with self.__heartbeat_lock:
+                        if self.__heartbeat_nonce == nonce:
+                            self.__heartbeat_nonce = None
+                            self.__heartbeat_pending = False
+                    self.__ui_queue.put(("result", "Manual firing permission expired or was lost; press ON explicitly to restart."))
+                session.set(self.__heartbeat_kv, payload).then(done).catch(failed)
+        source = self.__source_interface
+        if source is not None:
+            source.tick()
+            error = source.snapshot()["error"]
+            if error and error != self.__source_error:
+                self.__ui_queue.put(("result", error))
+            self.__source_error = error
 
     def __prepare_new_activity(self):
         # Only a new procedure requested by the operator creates a new activity.
@@ -591,11 +714,17 @@ class LaserSyncTestGUI:
         session = self.__activity_session
         if session is not None:
             self.__activity_session = None
+            self.__heartbeat_nonce = None
             session.release(reason=b"Laser test procedure ended").catch(
                 lambda *args, **kwargs: self.__ui_queue.put(("result", f"Laser cleanup failed: {args} {kwargs}")))
 
     def __run_event_with_feedback(self, event_provider, label: str, payload: bytes, timeout: float, activity=False):
-        handle = self.__get_control_session(activity).call(event_provider, payload, target=[uuids.UUID_LASER_CONTROLLER])
+        session = self.__get_control_session(activity)
+        if activity and event_provider in (self.__laser_on_event, self.__chopper_on_event):
+            self.__arm_manual_authority(session)
+        if event_provider == self.__laser_off_event:
+            self.__heartbeat_allowed = False
+        handle = session.call(event_provider, payload, target=[uuids.UUID_LASER_CONTROLLER])
         if handle is None:
             self.__ui_queue.put(("result", f"{label} failed: request could not be sent."))
             return
@@ -665,22 +794,13 @@ class LaserSyncTestGUI:
             startup, _, _ = wait_for(self.__chopper_startup_time_kv.try_get(), timeout=5.0)
             if startup is not None:
                 self.__chopper_startup_time_value = startup
+        if self.__chopper_settling_time_kv is not None:
+            settling, _, _ = wait_for(self.__chopper_settling_time_kv.try_get(), timeout=5.0)
+            if settling is not None:
+                self.__chopper_settling_time_value = settling
 
         self.__ui_queue.put(("configured", (self.__preinit_phase_value, self.__target_phase_value, self.__initial_phase_value)))
-        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value)))
-
-    def __read_exp_state(self):
-        if self.__exp_state_kv is None:
-            return
-
-        val, _, _ = wait_for(self.__exp_state_kv.try_get(), timeout=5.0)
-        if val is None:
-            return
-
-        ok_b, reason_b = segment_bytes.decode(val)
-        ok = bool.from_bytes(ok_b, byteorder="big")
-        reason = reason_b.decode("utf-8", errors="replace")
-        self.__ui_queue.put(("exp_state", (ok, reason)))
+        self.__ui_queue.put(("timing", (self.__skew_rate_value, self.__laser_warmup_time_value, self.__chopper_startup_time_value, self.__chopper_settling_time_value)))
 
     def __ui_tick(self):
         while not self.__ui_queue.empty():
@@ -695,8 +815,8 @@ class LaserSyncTestGUI:
                 p_val, t_val, i_val = payload
                 self.__configured_label.config(text=f"Configured: preinit={p_val:.3f} target={t_val:.3f} initial={i_val:.3f}")
             elif msg == "timing":
-                skew, warmup, startup = payload
-                self.__timing_label.config(text=f"Timing: skew={skew:.3f} warmup={warmup:.3f} startup={startup:.3f}")
+                skew, warmup, startup, settling = payload
+                self.__timing_label.config(text=f"Timing: skew={skew:.3f} warmup={warmup:.3f} startup={startup:.3f} settling={settling:.3f}")
             elif msg == "result":
                 self.__result_label.config(text=f"Last action: {payload}")
             elif msg == "chopper_target_applied":
@@ -708,10 +828,8 @@ class LaserSyncTestGUI:
                         self.__chopper_frequency_displayed_text = text
                 except ValueError:
                     pass
-            elif msg == "exp_state":
-                ok, reason = payload
-                status = "IN-PROGRESS" if ok else "IDLE"
-                self.__exp_state_label.config(text=f"Experiment State: {status} ({reason})")
+            elif msg == "source_status":
+                self.__exp_state_label.config(text=f"Source: {payload.get('state', 'unknown')} ({payload.get('reason', '')})")
             elif msg == "progress_open":
                 self.__show_progress_dialog(payload)
             elif msg == "progress_update":
@@ -720,6 +838,7 @@ class LaserSyncTestGUI:
                 self.__close_progress_dialog()
 
         if self.__run:
+            self.__refresh_control_authority()
             self.__root.after(100, self.__ui_tick)
 
     def __render_status(self, status: LaserSyncStatus):
@@ -729,7 +848,7 @@ class LaserSyncTestGUI:
         if status.desired_laser_on is not None and status.desired_laser_on != status.laser_on:
             laser_text += " (requested ON)" if status.desired_laser_on else " (shutdown requested)"
         if status.waveform_connected is False:
-            laser_text += " (generator disconnected)"
+            laser_text = f"UNKNOWN (last accepted {laser_text}; generator disconnected)"
 
         chopper_text = format_chopper_status(status)
         target = status.target_chopper_frequency_hz if status.chopper_connected is not False else None
@@ -763,7 +882,6 @@ class LaserSyncTestGUI:
 
     def __periodic_refresh(self):
         if self.__run and self.__connected:
-            self.__cmd_queue.put(("read_exp_state", None))
             self.__cmd_queue.put(("refresh_phases", None))
 
         if self.__run:
@@ -836,6 +954,16 @@ class LaserSyncTestGUI:
 
         self.__cmd_queue.put(("set_chopper_frequency", value))
 
+    def __on_set_chopper_settling_time(self):
+        try:
+            value = float(self.__chopper_settling_entry.get().strip())
+            if not math.isfinite(value) or value < 0:
+                raise ValueError()
+        except ValueError:
+            self.__result_label.config(text="Last action: invalid chopper settling time")
+            return
+        self.__cmd_queue.put(("set_chopper_settling_time", value))
+
     def __on_preinit(self):
         self.__cmd_queue.put(("preinit", None))
 
@@ -886,6 +1014,15 @@ class LaserSyncTestGUI:
 
     def close(self):
         self.__run = False
+        self.__heartbeat_nonce = None
+
+        with self.__source_lock:
+            self.__source_closed = True
+            source = self.__source_interface
+        if source is not None:
+            # This interface owns a separate DDS client and closes it only after
+            # its asynchronous source shutdown and ownership cleanup finish.
+            source.close()
 
         for session in (self.__activity_session, self.__operator_session):
             if session is not None:

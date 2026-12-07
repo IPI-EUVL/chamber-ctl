@@ -14,12 +14,8 @@ from chamber_ctl.subsystems import uuids
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("acquisition", help="Operate EUV acquisition safety controls.")
+    parser = subparsers.add_parser("acquisition", help="Operate EUV acquisition diagnostics and artifact recovery.")
     commands = parser.add_subparsers(dest="acquisition_command", required=True)
-
-    resume = commands.add_parser("resume-interlock", help="Authorize motion recovery after stable pulse recovery.")
-    resume.add_argument("--timeout-seconds", type=float, default=15.0)
-    resume.set_defaults(func=main)
 
     recover = commands.add_parser("recover-orphan", help="Import, reconcile, and release an orphaned capture session.")
     recover.add_argument("--confirm", action="store_true", help="Required acknowledgement before artifacts can be imported and released.")
@@ -153,9 +149,6 @@ def _call_acquisition_event(event_name: bytes, payload: bytes, timeout_seconds: 
 
 
 def main(args: argparse.Namespace) -> int:
-    if args.acquisition_command == "resume-interlock":
-        print(_call_acquisition_event(b"resume_acquisition_interlock", bytes(), args.timeout_seconds))
-        return 0
     if args.acquisition_command == "recover-orphan":
         if not args.confirm:
             raise ValueError("recover-orphan requires --confirm.")

@@ -72,7 +72,7 @@ def test_acquisition_timing_requires_readiness_not_enable(at_target, connected, 
     assert timing.chopper_on is expected
     assert timing.triggers_enabled is expected
     assert timing.euv_transmitting() is expected
-    assert (100 in items) is (not expected)
+    assert 100 not in items  # Cross-device firing policy belongs to the source service.
 
 
 def test_out_of_tolerance_is_warning_without_falsely_reporting_off():
@@ -128,17 +128,9 @@ def test_controller_rejection_reaches_manual_target_client():
     assert b"readback remained 190" in reason
 
 
-def test_diagnostic_readiness_remains_false_for_enabled_chopper_outside_tolerance():
+def test_readiness_remains_false_for_enabled_chopper_outside_tolerance():
     subsystem, _items = subsystem_with_status(hardware_status(laser_on=True, chopper_at_target=False))
-    events = []
-    subsystem._LaserSyncSubsystem__diagnostic_stream = object()
-    subsystem._LaserSyncSubsystem__diagnostic_phase = "RUNNING"
-    subsystem._LaserSyncSubsystem__last_diagnostic_fingerprint = None
-    subsystem._LaserSyncSubsystem__emit_diagnostic_event = lambda name, payload: events.append(payload) or True
-
-    subsystem._LaserSyncSubsystem__record_diagnostic_state(subsystem._LaserSyncSubsystem__get_status())
-
-    assert events[0]["gate_ready"] is False
-    assert events[0]["blockers"] == ["chopper_not_at_target"]
-    assert events[0]["chopper"]["on"] is True
-    assert events[0]["chopper"]["ready"] is False
+    status = subsystem._LaserSyncSubsystem__get_status()
+    assert status.chopper_on is True
+    assert status.chopper_at_target is False
+    assert not subsystem._LaserSyncSubsystem__get_timing_status().euv_transmitting()

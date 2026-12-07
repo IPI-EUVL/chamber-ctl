@@ -17,14 +17,19 @@ def test_cli_sends_the_expected_recovery_events(monkeypatch, capsys) -> None:
     calls = []
     monkeypatch.setattr(acquisition, "_call_acquisition_event", lambda *args: calls.append(args) or "completed")
 
-    assert acquisition.main(argparse.Namespace(acquisition_command="resume-interlock", timeout_seconds=1.0)) == 0
     assert acquisition.main(argparse.Namespace(acquisition_command="recover-orphan", confirm=True, timeout_seconds=2.0)) == 0
 
     assert calls == [
-        (b"resume_acquisition_interlock", b"", 1.0),
         (b"recover_orphaned_capture_session", b"confirm", 2.0),
     ]
-    assert capsys.readouterr().out == "completed\ncompleted\n"
+    assert capsys.readouterr().out == "completed\n"
+
+
+def test_removed_pulse_recovery_command_is_not_exposed():
+    parser = argparse.ArgumentParser()
+    acquisition.add_parser(parser.add_subparsers())
+    with pytest.raises(SystemExit):
+        parser.parse_args(["acquisition", "resume-interlock"])
 
 
 def test_cli_routes_diagnostics_and_simulator_controls_through_dds(monkeypatch, capsys) -> None:

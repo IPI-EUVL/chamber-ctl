@@ -1,0 +1,28 @@
+{
+  "gauge_bus": {"port": "COM11", "baudrate": 9600, "timeout_s": 0.25},
+  "mfc_bus": {"port": "COM7", "baudrate": 19200, "timeout_s": 0.25},
+  "gauges": [
+    {"channel_id": "chamber", "name": "Chamber HPT200", "address": 13}
+  ],
+  "mfcs": [
+    {
+      "channel_id": "hydrogen",
+      "name": "Chamber Alicat MC-20SLPM-D/5M",
+      "address": "N",
+      "full_scale": 20.0,
+      "units": "SLPM",
+      "unit_code": 7,
+      "protocol_mode": "ls",
+      "expected_fields": 7,
+      "mass_flow_index": 4,
+      "setpoint_index": 5,
+      "gas_index": 6,
+      "expected_gas": "H2",
+      "measurement_units": null,
+      "frame_setpoint_units": null,
+      "writes_enabled": false
+    }
+  ],
+  "poll_interval_s": 0.5,
+  "stale_after_s": 3.0
+}

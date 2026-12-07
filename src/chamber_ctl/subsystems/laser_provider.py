@@ -23,6 +23,8 @@ class LaserSyncProviderStatus:
     chopper_at_target: bool | None = None
     frequency_tolerance_hz: float | None = None
     requested_chopper_frequency_hz: int | None = None
+    chopper_settled: bool | None = None
+    chopper_settling_remaining: float | None = None
 
 
 class LaserSyncProvider(abc.ABC):
@@ -112,6 +114,18 @@ class LaserSyncProvider(abc.ABC):
 
     @abc.abstractmethod
     def get_chopper_startup_time(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def set_chopper_settling_time(self, settling_time: float) -> tuple[bool, str]:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_settling_time(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_settled(self) -> bool:
         pass
 
     @abc.abstractmethod

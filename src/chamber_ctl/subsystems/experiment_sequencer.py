@@ -404,7 +404,7 @@ class ExposureQueueSubsystem:
 		)
 		if event_handle is None:
 			return False, b"Failed to send exposure automation lease request."
-		ok, reason = self.__wait_event_completion(event_handle, uuids.UUID_EXPOSURE_CONTROLLER, timeout=10.0)
+		ok, reason = self.__wait_event_completion(event_handle, uuids.UUID_EXPOSURE_CONTROLLER, timeout=30.0)
 		if ok:
 			self.__lease_owned = True
 		return ok, reason
@@ -417,7 +417,7 @@ class ExposureQueueSubsystem:
 		event_handle = self.__release_automation_event.call(bytes(), [uuids.UUID_EXPOSURE_CONTROLLER])
 		if event_handle is None:
 			return False, b"Failed to send exposure automation release request."
-		ok, reason = self.__wait_event_completion(event_handle, uuids.UUID_EXPOSURE_CONTROLLER, timeout=10.0)
+		ok, reason = self.__wait_event_completion(event_handle, uuids.UUID_EXPOSURE_CONTROLLER, timeout=60.0)
 		if ok:
 			self.__lease_owned = False
 		return ok, reason

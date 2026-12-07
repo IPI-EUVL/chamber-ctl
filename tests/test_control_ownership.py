@@ -2,14 +2,16 @@
 import queue
 import threading
 import uuid
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from ipi_ecs.dds.magics import OP_OK, TRANSOP_STATE_OK
 from ipi_ecs.dds.resources import RESOURCE_ACTIVITY, RESOURCE_OPERATOR
-from ipi_ecs.subsystems.experiment_client import ExperimentClient, _LifecycleHandle
+from ipi_ecs.dds.command_watchdog import CommandWatchdog
 from chamber_ctl.subsystems.laser import LaserSyncSubsystem
+import chamber_ctl.subsystems.laser as laser_module
 from chamber_ctl.subsystems.sample_motion import SampleMotionSubsystem, PiStageController, STATE_IDLE, STATE_MOVING
 from chamber_ctl.subsystems.target_controller import TargetController, TargetMotionController
 
@@ -63,7 +65,7 @@ def laser():
                  "test_set_phase", "do_timed_exposure", "do_continuous_exposure", "laser_shut"):
         setattr(result, "_LaserSyncSubsystem__" + name + "_handle", None)
     values = dict(control_lock=threading.RLock(), control_claims={}, control_used=set(), setter_queue=queue.Queue(),
-                  run=True, experiment_active=False, test_active=False,
+                  run=True, test_active=False, command_watchdog=CommandWatchdog(), watchdog_next_stop_attempt=0.0,
                   logger=SimpleNamespace(log=lambda *_a, **_k: None), log=lambda *_a, **_k: None)
     for name, value in values.items(): setattr(result, "_LaserSyncSubsystem__" + name, value)
     return result
@@ -133,15 +135,22 @@ def test_operator_on_cannot_restart_laser_after_activity_release():
     enabled = []
     provider._LaserSyncSubsystem__sync = SimpleNamespace(
         set_laser_on=lambda value: (enabled.append(value) or True, b"changed"),
-        set_chopper_on=lambda _value: (True, b"changed"))
+        set_chopper_on=lambda _value: (True, b"changed"),
+        set_target_phase=lambda _value: (True, b"changed"),
+        set_current_phase=lambda _value: (True, b"changed"))
+    provider._LaserSyncSubsystem__target_status = SimpleNamespace(is_running=True)
+    provider._LaserSyncSubsystem__target_status_received_at = time.monotonic()
+    provider._LaserSyncSubsystem__preinit_phase = 0.0
+    provider._LaserSyncSubsystem__subsystem = None
     done = Handle(Context())
     ok, reason = provider._LaserSyncSubsystem__provider_set(done, "Laser ON", provider._LaserSyncSubsystem__sync.set_laser_on, True)
     assert not ok and b"live activity" in reason
     assert enabled == []
     activity = claim(RESOURCE_ACTIVITY)
     provider._LaserSyncSubsystem__control_claims[activity.get_uuid()] = activity
-    ok, _reason = provider._LaserSyncSubsystem__provider_set(done, "Laser ON", provider._LaserSyncSubsystem__sync.set_laser_on, True)
-    assert ok and enabled == [True]
+    ok, reason = provider._LaserSyncSubsystem__provider_set(done, "Laser ON", provider._LaserSyncSubsystem__sync.set_laser_on, True)
+    assert not ok and b"heartbeat" in reason
+    assert enabled == []
 
 
 def test_live_operator_phase_change_needs_no_second_activity():
@@ -150,6 +159,14 @@ def test_live_operator_phase_change_needs_no_second_activity():
     provider._LaserSyncSubsystem__sync = SimpleNamespace(set_target_phase=lambda value: (phases.append(value) or True, b"applied"))
     ok, _ = provider._LaserSyncSubsystem__provider_set(Handle(Context()), "Phase", provider._LaserSyncSubsystem__sync.set_target_phase, 13.2)
     assert ok and phases == [13.2]
+
+
+def test_cancelled_laser_enable_does_not_prepare_phase():
+    provider = laser()
+    provider._LaserSyncSubsystem__sync = SimpleNamespace(set_laser_on=lambda _v: pytest.fail("Output changed"))
+    ok, reason = provider._LaserSyncSubsystem__provider_set(
+        Handle(Context(cancelled=True)), "Laser ON", provider._LaserSyncSubsystem__sync.set_laser_on, True)
+    assert not ok and b"revoked" in reason
 
 
 def test_cancelled_sample_move_never_reaches_stage():
@@ -258,6 +275,7 @@ def test_target_stop_clears_future_jog_intent():
 def test_target_operator_release_preserves_surviving_activity():
     provider = object.__new__(TargetController)
     provider._TargetController__control_lock = threading.RLock()
+    provider._TargetController__command_watchdog = CommandWatchdog()
     provider._TargetController__control_cleanup_queue = queue.Queue()
     provider._TargetController__control_used = set()
     activity, operator = claim(RESOURCE_ACTIVITY), claim(RESOURCE_OPERATOR)
@@ -270,6 +288,7 @@ def test_target_operator_release_preserves_surviving_activity():
 def test_target_cleanup_waits_for_homing_even_if_moving_readback_is_false():
     provider = object.__new__(TargetController)
     provider._TargetController__control_lock = threading.RLock()
+    provider._TargetController__command_watchdog = CommandWatchdog()
     provider._TargetController__control_cleanup_queue = queue.Queue()
     provider._TargetController__control_cleanups = []
     provider._TargetController__control_claims = {}
@@ -300,104 +319,7 @@ def test_unused_laser_activity_release_preserves_operator_work():
     assert provider._LaserSyncSubsystem__control_used == set()
 
 
-def test_unused_laser_activity_stop_does_not_disable_existing_output():
-    provider = laser()
-    activity = claim(RESOURCE_ACTIVITY)
-    done = Handle(Context(claims=(activity,)))
-    provider._LaserSyncSubsystem__stop_handle = done
-    provider._LaserSyncSubsystem__stop_setup_pending = True
-    provider._LaserSyncSubsystem__execute_exp_stop_setters()
-    assert provider._LaserSyncSubsystem__stop_without_output
-    assert not provider._LaserSyncSubsystem__stop_setup_pending
-    assert done.error is None  # No sync provider exists: a physical stop would fail.
-
-
-def laser_with_pending_startup(stage):
-    provider = laser()
-    ExperimentClient.__init__(provider, "exposure", "Laser Sync", provider._LaserSyncSubsystem__logger)
-    activity = claim(RESOURCE_ACTIVITY)
-    provider._LaserSyncSubsystem__control_claims[activity.get_uuid()] = activity
-    original = Handle(Context(claims=(activity,)))
-    attribute = "_ExperimentClient__" + stage + "_handle"
-    pending = _LifecycleHandle(provider, attribute, original)
-    setattr(provider, attribute, pending)
-    setattr(provider, "_LaserSyncSubsystem__" + stage + "_handle", pending)
-    provider._LaserSyncSubsystem__set_diagnostic_phase = lambda _phase: None
-    provider._LaserSyncSubsystem__watchdog_alarm_context = None
-    provider._LaserSyncSubsystem__target_phase = 10.0
-    provider._LaserSyncSubsystem__initial_phase = 0.0
-    return provider, activity, original
-
-
-@pytest.mark.parametrize("stage,job", [("preinit", "exp_preinit"), ("start", "exp_start")])
-def test_stopping_queued_laser_startup_retires_lifecycle_without_starting_hardware(stage, job):
-    provider, activity, original = laser_with_pending_startup(stage)
-    provider._LaserSyncSubsystem__enqueue_setter_job(job)
-    stop = Handle(Context(claims=(activity,)))
-
-    provider._on_stop(stop)
-
-    assert original.error is None  # Retirement belongs to the setter queue.
-    provider._LaserSyncSubsystem__setter_worker_thread(Steps(3))
-    assert original.error == b"Laser startup was interrupted by stop."
-    assert getattr(provider, "_ExperimentClient__" + stage + "_handle") is None
-    assert provider._LaserSyncSubsystem__stop_without_output
-    assert not provider._LaserSyncSubsystem__stop_setup_pending
     # No hardware provider exists: detaching queued startup must skip its work.
-
-
-def test_cancelled_stop_still_retires_detached_laser_startup():
-    provider, activity, original = laser_with_pending_startup("preinit")
-    stop = Handle(Context(claims=(activity,)))
-    provider._on_stop(stop)
-    stop.context.cancelled = True
-    provider._LaserSyncSubsystem__discard_cancelled_handles()
-
-    provider._LaserSyncSubsystem__setter_worker_thread(Steps(2))
-
-    assert original.error == b"Laser startup was interrupted by stop."
-    assert provider._ExperimentClient__preinit_handle is None
-    assert stop.error is not None
-
-
-def test_laser_stop_waits_for_inflight_startup_setter_before_retiring_context():
-    provider, activity, original = laser_with_pending_startup("start")
-    entered, leave = threading.Event(), threading.Event()
-    effects = []
-
-    def phase_setter(value):
-        if value == 10.0:
-            entered.set()
-            assert leave.wait(3.0)
-            # Stop was accepted, but the physical call has not drained yet.
-            assert original.error is None
-        effects.append(("phase", value))
-        return True, b"applied"
-
-    provider._LaserSyncSubsystem__sync = SimpleNamespace(
-        set_target_phase=phase_setter,
-        set_current_phase=lambda value: (effects.append(("current", value)) or True, b"applied"),
-        set_laser_on=lambda value: (effects.append(("laser", value)) or True, b"applied"),
-    )
-    provider._LaserSyncSubsystem__enqueue_setter_job("exp_start")
-    worker = threading.Thread(target=provider._LaserSyncSubsystem__setter_worker_thread, args=(Steps(3),), daemon=True)
-    worker.start()
-    try:
-        assert entered.wait(2.0)
-        provider._on_stop(Handle(Context(claims=(activity,))))
-        assert original.error is None
-        assert provider._ExperimentClient__start_handle is not None
-        leave.set()
-        worker.join(2.0)
-        assert not worker.is_alive()
-    finally:
-        leave.set()
-        worker.join(2.0)
-
-    assert original.error == b"Laser startup was interrupted by stop."
-    assert provider._ExperimentClient__start_handle is None
-    assert effects == [("phase", 10.0), ("laser", False), ("phase", 0.0), ("current", 0.0)]
-    assert not provider._LaserSyncSubsystem__stop_setup_pending
 
 
 def test_laser_activity_that_touched_hardware_still_cleans_up_with_operator_present():
@@ -417,6 +339,7 @@ def test_laser_activity_that_touched_hardware_still_cleans_up_with_operator_pres
 def target_for_activity():
     provider = object.__new__(TargetController)
     provider._TargetController__control_lock = threading.RLock()
+    provider._TargetController__command_watchdog = CommandWatchdog()
     provider._TargetController__control_used = set()
     provider._TargetController__control_cleanup_queue = queue.Queue()
     activity, operator = claim(RESOURCE_ACTIVITY), claim(RESOURCE_OPERATOR)
@@ -424,25 +347,9 @@ def target_for_activity():
     return provider, activity, operator
 
 
-def test_unused_target_activity_stop_and_release_leave_operator_motion_alone():
+def test_unused_target_activity_release_leaves_operator_motion_alone():
     provider, activity, _operator = target_for_activity()
-    provider._on_stop(Handle(Context(claims=(activity,))))
-    assert provider._TargetController__stop_without_motion
     done = Handle()
     provider._TargetController__on_control_release(activity, b"Can begin rejected", done)
     assert done.result == OP_OK
     assert provider._TargetController__control_cleanup_queue.empty()
-
-
-def test_started_target_activity_still_stops_even_with_surviving_operator():
-    provider, activity, _operator = target_for_activity()
-    moves = []
-    provider._TargetController__motion_controller = SimpleNamespace(continue_move=lambda: moves.append(True))
-    provider._on_preinit(Handle(Context(claims=(activity,))))
-    assert moves == [True]
-    assert activity.get_uuid() in provider._TargetController__control_used
-    done = Handle()
-    provider._TargetController__on_control_release(activity, b"Run ended", done)
-    assert done.result is None
-    assert provider._TargetController__control_cleanup_queue.get_nowait() == (done, True)
-    assert not provider._TargetController__control_used

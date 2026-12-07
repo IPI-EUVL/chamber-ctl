@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
+import threading
+import time
 
 import pytest
 
@@ -104,6 +106,9 @@ class _FakeVisaManager:
 
 
 def _provider(clock, serial_device, waveform=None, **kwargs):
+    # Most protocol tests isolate the instantaneous readback condition. The
+    # continuous dwell is exercised explicitly below with a nonzero interval.
+    kwargs.setdefault("chopper_settling_time", 0.0)
     return WFLaserSyncProvider(
         serial_factory=lambda *_args, **_kwargs: serial_device,
         visa_resource_manager_factory=lambda: _FakeVisaManager(waveform or _FakeWaveform()),
@@ -253,7 +258,7 @@ def test_missing_prompt_is_a_failed_poll_not_successful_echo():
     assert status.chopper_enabled is None
 
 
-def test_stale_cached_readback_cannot_enable_laser():
+def test_stale_chopper_readback_does_not_gate_raw_laser_command():
     clock = _Clock()
     device = _FakeSerial(190, enabled=True)
     waveform = _FakeWaveform()
@@ -263,22 +268,22 @@ def test_stale_cached_readback_cannot_enable_laser():
     assert provider.get_hardware_status().chopper_enabled is None
     assert provider.get_chopper_frequency_hz() is None
     device.fail_command = "enable?"
-    assert provider.set_laser_on(True)[0] is False
-    assert waveform.writes == []
+    assert provider.set_laser_on(True)[0] is True
+    assert waveform.writes[-1] == "OUTPut ON"
 
 
-def test_laser_enable_checks_fresh_readback_even_with_recent_cached_ready_state():
+def test_raw_laser_enable_does_not_require_chopper_readiness():
     device = _FakeSerial(190, enabled=True)
     waveform = _FakeWaveform()
     provider = _provider(_Clock(), device, waveform)
     provider.refresh_hardware_status()
     device.enabled = False
-    assert provider.set_laser_on(True)[0] is False
-    assert waveform.writes == []
+    assert provider.set_laser_on(True)[0] is True
+    assert waveform.writes[-1] == "OUTPut ON"
 
 
 @pytest.mark.parametrize("fault", ["stop", "speed", "disconnect"])
-def test_laser_shuts_down_on_chopper_fault(fault):
+def test_chopper_fault_is_reported_without_implicit_laser_command(fault):
     clock = _Clock()
     device = _FakeSerial(190, enabled=True)
     waveform = _FakeWaveform()
@@ -293,22 +298,22 @@ def test_laser_shuts_down_on_chopper_fault(fault):
         device.fail_command = "enable?"
     clock.value += 1
     status = provider.refresh_hardware_status()
-    assert status.laser_on is False
-    assert waveform.writes[-1] == "OUTPut OFF"
+    assert status.laser_on is True
+    assert "OUTPut OFF" not in waveform.writes
 
 
-def test_target_change_and_stop_remove_laser_output_immediately():
+def test_chopper_target_change_and_stop_do_not_implicitly_command_laser():
     device = _FakeSerial(190, enabled=True)
     waveform = _FakeWaveform()
     provider = _provider(_Clock(), device, waveform)
     assert provider.set_laser_on(True)[0] is True
     assert provider.set_chopper_frequency_hz(180)[0] is True
-    assert provider.get_laser_on() is False
-    assert waveform.writes[-1] == "OUTPut OFF"
+    assert provider.get_laser_on() is True
+    assert "OUTPut OFF" not in waveform.writes
     device.frequency_hz = 180
     assert provider.set_laser_on(True)[0] is True
     assert provider.set_chopper_on(False)[0] is True
-    assert provider.get_laser_on() is False
+    assert provider.get_laser_on() is True
 
 
 def test_disconnected_commands_fail_and_reconnect_adopts_controller_state():
@@ -343,7 +348,7 @@ def test_target_reference_output_is_not_a_measurement():
     assert status.measured_chopper_frequency_hz is None
     assert status.chopper_at_target is None
     assert "TARGET" in status.chopper_error
-    assert provider.set_laser_on(True)[0] is False
+    assert provider.set_laser_on(True)[0] is True
 
 
 @pytest.mark.parametrize("blade,reference", [(1, 1), (6, 2), (0, 3)])
@@ -370,7 +375,7 @@ def test_different_blade_slots_are_not_compared_as_equal_frequencies():
 
 
 @pytest.mark.parametrize("setter", ["frequency", "enable"])
-def test_failed_setter_immediately_disables_an_already_running_laser(setter):
+def test_failed_chopper_setter_does_not_change_laser_output(setter):
     device = _FakeSerial(190, enabled=True)
     waveform = _FakeWaveform()
     provider = _provider(_Clock(), device, waveform)
@@ -380,8 +385,8 @@ def test_failed_setter_immediately_disables_an_already_running_laser(setter):
         assert provider.set_chopper_frequency_hz(190)[0] is False
     else:
         assert provider.set_chopper_on(True)[0] is False
-    assert provider.get_laser_on() is False
-    assert waveform.writes[-1] == "OUTPut OFF"
+    assert provider.get_laser_on() is True
+    assert "OUTPut OFF" not in waveform.writes
     assert "USB disconnected" in provider.get_hardware_status().chopper_error
 
 
@@ -405,3 +410,177 @@ def test_completed_target_request_does_not_look_pending_after_front_panel_change
     assert status.target_chopper_frequency_hz == 180
     assert status.requested_chopper_frequency_hz is None
     assert status.chopper_at_target is True
+
+
+def test_chopper_settling_requires_continuous_in_tolerance_observations():
+    clock, device = _Clock(), _FakeSerial(190, enabled=True)
+    provider = _provider(clock, device, chopper_settling_time=3.0)
+    assert provider.refresh_hardware_status().chopper_settling_remaining == 3.0
+    assert not provider.get_chopper_settled()
+    for second in (1, 2):
+        clock.value = second
+        assert not provider.refresh_hardware_status().chopper_settled
+    device.frequency_hz = 185
+    clock.value = 3
+    assert not provider.refresh_hardware_status().chopper_settled
+    device.frequency_hz = 190
+    for second in (4, 5, 6):
+        clock.value = second
+        assert not provider.refresh_hardware_status().chopper_settled
+    clock.value = 7
+    assert provider.refresh_hardware_status().chopper_settled
+    assert provider.set_laser_on(True)[0]
+
+
+@pytest.mark.parametrize("interruption", ["stale", "disconnect", "disabled", "target_change"])
+def test_chopper_settling_resets_when_valid_observation_is_interrupted(interruption):
+    clock, device = _Clock(), _FakeSerial(190, enabled=True)
+    provider = _provider(clock, device, chopper_settling_time=1.0)
+    provider.refresh_hardware_status()
+    clock.value = 1
+    assert provider.refresh_hardware_status().chopper_settled
+    if interruption == "stale":
+        clock.value = 4
+        assert not provider.get_hardware_status().chopper_settled
+    elif interruption == "disconnect":
+        device.fail_command = "enable?"
+        clock.value = 2
+        assert not provider.refresh_hardware_status().chopper_settled
+        device.fail_command = None
+        device.is_open = True
+        clock.value = 5
+    elif interruption == "disabled":
+        provider.set_chopper_on(False)
+        assert not provider.get_chopper_settled()
+        device.enabled = True
+        clock.value = 2
+    else:
+        device.target = device.frequency_hz = 191
+        clock.value = 2
+    assert not provider.refresh_hardware_status().chopper_settled
+    clock.value += 1
+    assert provider.refresh_hardware_status().chopper_settled
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_invalid_settling_time_is_rejected(value):
+    provider = _provider(_Clock(), _FakeSerial())
+    assert not provider.set_chopper_settling_time(value)[0]
+    assert provider.get_chopper_settling_time() == 0.0
+    with pytest.raises(ValueError):
+        _provider(_Clock(), _FakeSerial(), chopper_settling_time=value)
+
+
+def test_physical_provider_defaults_keep_startup_and_settling_separate():
+    provider = WFLaserSyncProvider()
+    assert provider.get_chopper_startup_time() == 5.0
+    assert provider.get_chopper_settling_time() == 5.0
+    provider.set_chopper_settling_time(2.0)
+    assert provider.get_chopper_startup_time() == 5.0
+
+
+def test_laser_enable_writes_explicit_pending_phase_before_output_on():
+    waveform = _FakeWaveform()
+    provider = _provider(_Clock(), _FakeSerial(190, enabled=True), waveform)
+    provider.set_current_phase(17.0)
+    assert provider.set_laser_on(True)[0]
+    assert waveform.writes == ["BURSt:PHASe 17.0", "OUTPut ON"]
+
+
+class _FailingWaveform(_FakeWaveform):
+    fail_command = None
+
+    def write(self, command):
+        super().write(command)
+        if command == self.fail_command:
+            raise OSError("USB write failed")
+
+
+def test_failed_pending_phase_write_never_enables_output():
+    waveform = _FailingWaveform()
+    waveform.fail_command = "BURSt:PHASe 0.0"
+    provider = _provider(_Clock(), _FakeSerial(190, enabled=True), waveform)
+    assert not provider.set_laser_on(True)[0]
+    assert waveform.writes == ["BURSt:PHASe 0.0"]
+
+
+def test_failed_laser_off_preserves_uncertainty_across_reconnect_without_reenabling():
+    clock, waveform = _Clock(), _FailingWaveform()
+    provider = _provider(clock, _FakeSerial(190, enabled=True), waveform)
+    assert provider.set_laser_on(True)[0]
+    waveform.fail_command = "OUTPut OFF"
+    assert not provider.set_laser_on(False)[0]
+    status = provider.get_hardware_status()
+    assert status.laser_on is True and status.desired_laser_on is False
+    assert status.waveform_connected is False
+    before = list(waveform.writes)
+    waveform.fail_command = None
+    clock.value = 2
+    provider.refresh_hardware_status()
+    assert waveform.writes == before + ["OUTPut OFF"]
+    assert provider.get_laser_on() is False  # Only the accepted OFF clears it.
+    assert provider.set_laser_on(False)[0]
+    assert provider.get_laser_on() is False
+
+
+def test_reconnect_shutdown_failure_retains_potentially_enabled_output():
+    clock, waveform = _Clock(), _FailingWaveform()
+    provider = _provider(clock, _FakeSerial(190, enabled=True), waveform)
+    assert provider.set_laser_on(True)[0]
+    waveform.fail_command = "OUTPut OFF"
+    assert not provider.set_laser_on(False)[0]
+    clock.value = 2
+    provider.refresh_hardware_status()
+    status = provider.get_hardware_status()
+    assert status.laser_on is True and status.waveform_connected is False
+    assert waveform.writes.count("OUTPut ON") == 1
+
+
+def test_phase_readback_advances_only_after_successful_generator_write():
+    waveform = _FailingWaveform()
+    provider = _provider(_Clock(), _FakeSerial(190, enabled=True), waveform)
+    assert provider.set_laser_on(True)[0]
+    provider.set_target_phase(5.0)
+    provider._WFLaserSyncProvider__advance_phase_locked(1.0)
+    assert waveform.writes[-1] == "BURSt:PHASe 1.0"
+    assert provider.get_current_phase() == 1.0
+    waveform.fail_command = "BURSt:PHASe 2.0"
+    provider._WFLaserSyncProvider__advance_phase_locked(1.0)
+    assert provider.get_current_phase() == 1.0
+    assert provider.get_hardware_status().waveform_connected is False
+
+
+@pytest.mark.parametrize("action", ["stop", "frequency"])
+def test_chopper_commands_are_independent_of_laser_off_command(action):
+    device, waveform = _FakeSerial(190, enabled=True), _FailingWaveform()
+    provider = _provider(_Clock(), device, waveform)
+    assert provider.set_laser_on(True)[0]
+    waveform.fail_command = "OUTPut OFF"
+    if action == "stop":
+        assert provider.set_chopper_on(False)[0]
+        assert "enable=0" in device.writes
+    else:
+        assert provider.set_chopper_frequency_hz(180)[0]
+        assert "freq=180" in device.writes
+    assert provider.get_laser_on() is True
+
+
+def test_timed_exposure_finishes_promptly_after_interlock_disables_output():
+    provider = _provider(time.monotonic, _FakeSerial(190, enabled=True), laser_warmup_time=0.0)
+    assert provider.set_laser_on(True)[0]
+    result, entered = [], threading.Event()
+    def expose():
+        entered.set()
+        result.append(provider.do_single_shot(0.0, 0.0, 600.0))
+    worker = threading.Thread(target=expose, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        assert provider.set_laser_on(False)[0]
+        worker.join(1.0)
+        assert not worker.is_alive()
+        assert result[0][0] is False
+        assert "output stopped" in result[0][1]
+    finally:
+        provider.set_laser_on(False)
+        worker.join(1.0)

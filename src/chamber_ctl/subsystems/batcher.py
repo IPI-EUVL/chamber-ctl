@@ -1321,12 +1321,12 @@ class DdsControllerStateSource:
     def acquire_automation(self, owner_name: str) -> str:
         with self._lock:
             event = self._acquire_automation_event
-        return self._call_controller_event(event, owner_name.encode("utf-8"), 10.0)
+        return self._call_controller_event(event, owner_name.encode("utf-8"), 30.0)
 
     def release_automation(self) -> str:
         with self._lock:
             event = self._release_automation_event
-        return self._call_controller_event(event, bytes(), 10.0)
+        return self._call_controller_event(event, bytes(), 60.0)
 
     def start_exposure(
         self,

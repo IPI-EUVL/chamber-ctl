@@ -33,10 +33,6 @@ def test_acquisition_controls_are_gated_by_published_state_and_capabilities() ->
         dds_connected=True,
     )
     hardware = acquisition_control_state(idle_simulator | {"source_kind": "hardware"}, dds_connected=True)
-    pulse_recovery = acquisition_control_state(
-        idle_simulator | {"state": "running", "pulse_loss": True, "recovery_ready": True},
-        dds_connected=True,
-    )
     orphan_recovery = acquisition_control_state(
         idle_simulator | {"state": "recovery_required"},
         dds_connected=True,
@@ -46,7 +42,7 @@ def test_acquisition_controls_are_gated_by_published_state_and_capabilities() ->
     assert not exposure.start_enabled and exposure.simulator_enabled
     assert diagnostic.flush_enabled and diagnostic.stop_enabled and diagnostic.simulator_enabled
     assert not hardware.simulator_enabled
-    assert pulse_recovery.authorize_recovery_enabled
+    assert not hasattr(exposure, "authorize_recovery_enabled")
     assert idle.recover_orphan_enabled
     assert orphan_recovery.recover_orphan_enabled
     assert not acquisition_control_state(idle_simulator, dds_connected=False).start_enabled

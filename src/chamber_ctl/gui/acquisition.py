@@ -35,7 +35,6 @@ DIAGNOSTIC_EVENTS = {
 }
 SIMULATOR_SET_EVENT = b"set_acquisition_simulator_control"
 SIMULATOR_RESTORE_EVENT = b"restore_acquisition_simulator_controls"
-AUTHORIZE_RECOVERY_EVENT = b"resume_acquisition_interlock"
 RECOVER_ORPHAN_EVENT = b"recover_orphaned_capture_session"
 UNCALIBRATED_DIAGNOSTIC = "Waveforms only (no calibration)"
 
@@ -71,7 +70,6 @@ class AcquisitionControlState:
     flush_enabled: bool
     stop_enabled: bool
     simulator_enabled: bool
-    authorize_recovery_enabled: bool
     recover_orphan_enabled: bool
 
 
@@ -113,7 +111,7 @@ def decode_acquisition_status(payload) -> dict:
 
 def acquisition_control_state(status: dict | None, *, dds_connected: bool) -> AcquisitionControlState:
     if not dds_connected or not isinstance(status, dict):
-        return AcquisitionControlState(False, False, False, False, False, False, False)
+        return AcquisitionControlState(False, False, False, False, False, False)
     state = status.get("state")
     capture_connected = status.get("capture_connected") is True
     idle = state == "idle" and capture_connected
@@ -131,12 +129,6 @@ def acquisition_control_state(status: dict | None, *, dds_connected: bool) -> Ac
         flush_enabled=diagnostic_running and diagnostic_mode == "continuous",
         stop_enabled=state in {"diagnostic_running", "diagnostic_error"},
         simulator_enabled=simulator_enabled,
-        authorize_recovery_enabled=(
-            state == "running"
-            and status.get("pulse_loss") is True
-            and status.get("recovery_ready") is True
-            and status.get("resume_authorized") is not True
-        ),
         recover_orphan_enabled=state == "recovery_required" or (state == "idle" and capture_connected),
     )
 
@@ -621,17 +613,11 @@ class AcquisitionGUI:
 
         recovery = ttk.LabelFrame(controls, text="Recovery", padding=8)
         recovery.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self.__authorize_recovery_button = ttk.Button(
-            recovery,
-            text="Authorize Pulse Recovery",
-            command=self.__authorize_recovery,
-        )
         self.__recover_orphan_button = ttk.Button(
             recovery,
             text="Recover Orphaned Capture",
             command=self.__recover_orphan,
         )
-        self.__authorize_recovery_button.pack(side=tk.LEFT, padx=(0, 6))
         self.__recover_orphan_button.pack(side=tk.LEFT)
 
         ttk.Label(outer, textvariable=self.__result_text, anchor=tk.W).grid(
@@ -677,7 +663,6 @@ class AcquisitionGUI:
                     *DIAGNOSTIC_EVENTS.values(),
                     SIMULATOR_SET_EVENT,
                     SIMULATOR_RESTORE_EVENT,
-                    AUTHORIZE_RECOVERY_EVENT,
                     RECOVER_ORPHAN_EVENT,
                 ):
                     self.__events[event_name] = handle.add_event_provider(event_name)
@@ -945,15 +930,6 @@ class AcquisitionGUI:
     def __restore_simulator(self) -> None:
         self.__queue_event("simulator:restore", SIMULATOR_RESTORE_EVENT, bytes(), "Restore simulator inputs", 15.0)
 
-    def __authorize_recovery(self) -> None:
-        self.__queue_event(
-            "authorize_recovery",
-            AUTHORIZE_RECOVERY_EVENT,
-            bytes(),
-            "Pulse recovery authorization",
-            15.0,
-        )
-
     def __recover_orphan(self) -> None:
         if not messagebox.askyesno(
             "Recover Orphaned Capture",
@@ -1120,10 +1096,6 @@ class AcquisitionGUI:
         simulator_pending = any(action.startswith("simulator:") for action in self.__pending_actions)
         for widget in (self.__laser_toggle, self.__chopper_toggle, self.__pll_toggle, self.__restore_button):
             self.__set_widget_enabled(widget, allowed.simulator_enabled and not simulator_pending)
-        self.__set_widget_enabled(
-            self.__authorize_recovery_button,
-            allowed.authorize_recovery_enabled and "authorize_recovery" not in self.__pending_actions,
-        )
         self.__set_widget_enabled(
             self.__recover_orphan_button,
             allowed.recover_orphan_enabled and "recover_orphan" not in self.__pending_actions,

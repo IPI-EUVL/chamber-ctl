@@ -29,6 +29,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
         laser_warmup_time: float = 5.0,
         chopper_startup_time: float = 5.0,
         *,
+        chopper_settling_time: float = 5.0,
         chopper_port: str = CHOPPER_PORT,
         waveform_resource: str = WAVEFORM_RESOURCE,
         frequency_tolerance_hz: float = 2.0,
@@ -43,6 +44,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
     ):
         if not math.isfinite(frequency_tolerance_hz) or frequency_tolerance_hz <= 0:
             raise ValueError("frequency_tolerance_hz must be finite and positive.")
+        if not math.isfinite(chopper_settling_time) or chopper_settling_time < 0:
+            raise ValueError("chopper_settling_time must be finite and non-negative.")
         if recovery_max_attempts < 1:
             raise ValueError("recovery_max_attempts must be positive.")
         for name, value in (
@@ -56,6 +59,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
         self.__laser_warmup_time = float(laser_warmup_time)
         self.__chopper_startup_time = float(chopper_startup_time)
+        self.__chopper_settling_time = float(chopper_settling_time)
+        self.__chopper_stable_since: float | None = None
         self.__target_phase = 0.0
         self.__current_phase = 0.0
         self.__initial_phase = 0.0
@@ -109,9 +114,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
             if self.__port_is_open_locked():
                 if now - self.__last_chopper_poll >= self.__status_poll_interval_seconds:
                     self.__poll_chopper_status_locked()
-            if self.__laser_on and not self.__chopper_is_at_target_locked():
-                self.__disable_laser_for_chopper_fault_locked()
-            elif self.__chopper_is_at_target_locked():
+            if self.__chopper_is_at_target_locked():
                 self.__clear_chopper_error_locked()
             return self.__status_locked()
 
@@ -134,6 +137,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
         if not self.__is_finite_number(phase):
             return False, "Current phase must be finite."
         with self.__lock:
+            if self.__laser_on and not self.__set_waveform_phase_locked(float(phase)):
+                return False, "Waveform generator phase command failed."
             self.__current_phase = float(phase)
         return True, f"Current phase set to {float(phase):.3f}."
 
@@ -157,8 +162,6 @@ class WFLaserSyncProvider(LaserSyncProvider):
             return False, "Chopper state must be boolean."
         with self.__lock:
             self.__desired_chopper_on = on
-            if not on and self.__laser_on:
-                self.__disable_laser_for_chopper_fault_locked()
             if not self.__send_chopper_command_locked(f"enable={int(on)}"):
                 return False, self.__chopper_error or "Chopper controller is disconnected."
             if not self.__poll_chopper_status_locked():
@@ -171,7 +174,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
     def get_chopper_on(self) -> bool:
         with self.__lock:
-            return self.__chopper_is_at_target_locked()
+            return self.__chopper_is_settled_locked()
 
     def get_chopper_starting_up(self) -> bool:
         with self.__lock:
@@ -192,10 +195,6 @@ class WFLaserSyncProvider(LaserSyncProvider):
                 message = "Chopper uses an external reference; its frequency is controlled by that source."
                 self.__set_chopper_error_locked(message)
                 return False, message
-            # Changing the reference can invalidate sync immediately, before the
-            # next periodic poll. Remove laser output before changing its source.
-            if self.__laser_on and target_hz != self.__target_chopper_frequency_hz:
-                self.__disable_laser_for_chopper_fault_locked()
             if not self.__send_chopper_command_locked(f"freq={target_hz}"):
                 return False, self.__chopper_error or "Chopper frequency command failed."
             if not self.__poll_chopper_status_locked():
@@ -218,28 +217,18 @@ class WFLaserSyncProvider(LaserSyncProvider):
         if not isinstance(on, bool):
             return False, "Laser state must be boolean."
         with self.__lock:
-            if on:
-                self.__poll_chopper_status_locked()
-            if on and not self.__chopper_is_at_target_locked():
-                return False, "Cannot enable laser while chopper is not at its target frequency."
             if not on:
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
-                if self.__waveform is None:
-                    return True, "Laser disable requested; waveform generator is disconnected."
             if not self.__ensure_waveform_connection_locked(self.__monotonic()):
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
                 return False, "Cannot control laser because waveform generator is disconnected."
+            if on and not self.__set_waveform_phase_locked(self.__current_phase):
+                return False, "Cannot enable laser because the pending phase command failed."
             try:
                 self.__waveform.write("OUTPut " + ("ON" if on else "OFF"))
             except Exception as exc:
                 self.__mark_waveform_disconnected_locked(f"Waveform generator command failed: {exc}")
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
                 return False, "Waveform generator command failed."
 
             if on:
@@ -247,6 +236,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
                 self.__laser_on = True
                 self.__laser_started_at = self.__monotonic()
                 return True, "Laser enabled, warmup in progress."
+            self.__laser_on = False
+            self.__laser_started_at = None
             return True, "Laser disabled."
 
     def get_laser_on(self) -> bool:
@@ -292,23 +283,42 @@ class WFLaserSyncProvider(LaserSyncProvider):
         with self.__lock:
             return self.__chopper_startup_time
 
+    def set_chopper_settling_time(self, settling_time: float) -> tuple[bool, str]:
+        if not self.__is_finite_number(settling_time) or float(settling_time) < 0:
+            return False, "Chopper settling time must be finite and non-negative."
+        with self.__lock:
+            self.__chopper_settling_time = float(settling_time)
+        return True, f"Chopper settling time set to {float(settling_time):.3f} s."
+
+    def get_chopper_settling_time(self) -> float:
+        with self.__lock:
+            return self.__chopper_settling_time
+
+    def get_chopper_settled(self) -> bool:
+        with self.__lock:
+            return self.__chopper_is_settled_locked()
+
     def do_single_shot(self, shut_phase: float, open_phase: float, expose_time: float) -> tuple[bool, str]:
         if not self.__is_finite_number(expose_time) or float(expose_time) < 0:
             return False, "Exposure time must be finite and non-negative."
-        if not self.get_chopper_on():
-            return False, "Cannot do single shot while chopper is not at its target frequency."
-        if self.get_laser_warming_up():
-            return False, "Cannot do single shot while laser is warming up."
         ok, status = self.set_target_phase(open_phase)
         if not ok:
             return ok, status
         while abs(self.get_current_phase() - float(open_phase)) > 1e-2:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
             time.sleep(0.01)
-        time.sleep(float(expose_time))
+        deadline = self.__monotonic() + float(expose_time)
+        while self.__monotonic() < deadline:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
+            time.sleep(0.01)
         ok, status = self.set_target_phase(shut_phase)
         if not ok:
             return ok, status
         while abs(self.get_current_phase() - float(shut_phase)) > 1e-2:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
             time.sleep(0.01)
         return True, f"Single shot completed with expose time {float(expose_time):.3f} s."
 
@@ -329,11 +339,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
                 status = self.refresh_hardware_status()
                 now = self.__monotonic()
                 with self.__lock:
-                    if status.laser_on and not status.chopper_starting_up:
-                        self.__set_waveform_phase_locked(self.__current_phase)
                     dt = now - last_time
                     last_time = now
-                    if status.laser_on and not status.chopper_starting_up:
+                    if status.laser_on:
                         self.__advance_phase_locked(dt)
             except Exception as exc:
                 LOGGER.exception("Unexpected physical laser provider worker error: %s", exc)
@@ -342,10 +350,13 @@ class WFLaserSyncProvider(LaserSyncProvider):
         LOGGER.error("Physical laser provider daemon failed: %s", exc)
 
     def __advance_phase_locked(self, dt: float) -> None:
+        phase = self.__current_phase
         if self.__current_phase < self.__target_phase:
-            self.__current_phase = min(self.__target_phase, self.__current_phase + self.__skew_rate * dt)
+            phase = min(self.__target_phase, self.__current_phase + self.__skew_rate * dt)
         elif self.__current_phase > self.__target_phase:
-            self.__current_phase = max(self.__target_phase, self.__current_phase - self.__skew_rate * dt)
+            phase = max(self.__target_phase, self.__current_phase - self.__skew_rate * dt)
+        if self.__set_waveform_phase_locked(phase):
+            self.__current_phase = phase
 
     def __ensure_chopper_connection_locked(self, now: float) -> bool:
         if self.__port_is_open_locked():
@@ -394,9 +405,14 @@ class WFLaserSyncProvider(LaserSyncProvider):
             waveform.write_termination = "\n"
             waveform.read_termination = "\n"
             self.__waveform = waveform
+            if self.__laser_on and not self.__desired_laser_on:
+                # A failed earlier command left output potentially enabled.
+                # Reconnection must disable it before phase motion can resume.
+                waveform.write("OUTPut OFF")
+                self.__laser_on = False
+                self.__laser_started_at = None
         except Exception as exc:
-            self.__waveform = None
-            self.__set_waveform_error_locked(f"Waveform generator unavailable at {self.__waveform_resource_name}: {exc}")
+            self.__mark_waveform_disconnected_locked(f"Waveform generator unavailable or reconnect shutdown failed at {self.__waveform_resource_name}: {exc}")
             return False
         self.__clear_waveform_error_locked()
         LOGGER.info("Connected to waveform generator at %s.", self.__waveform_resource_name)
@@ -409,8 +425,6 @@ class WFLaserSyncProvider(LaserSyncProvider):
         for command in ("enable?", "freq?", "blade?", "ref?", "output?", "refoutfreq?"):
             response = self.__query_chopper_command_locked(command)
             if response is None:
-                if self.__laser_on:
-                    self.__disable_laser_for_chopper_fault_locked()
                 return False
             try:
                 value = float(response)
@@ -434,6 +448,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
             self.__mark_chopper_disconnected_locked("Invalid chopper reference or output mode readback.")
             return False
         now = self.__monotonic()
+        was_fresh = self.__chopper_readback_is_fresh_locked()
+        previous_target = self.__target_chopper_frequency_hz
         enabled = bool(values["enable?"])
         if enabled and self.__chopper_enabled is not True:
             self.__chopper_started_at = now
@@ -451,6 +467,10 @@ class WFLaserSyncProvider(LaserSyncProvider):
         self.__measured_chopper_frequency_hz = values["refoutfreq?"] if output != 0 else None
         self.__last_chopper_poll = now
         self.__last_good_chopper_poll = now
+        if not was_fresh or previous_target != self.__target_chopper_frequency_hz or not self.__chopper_is_at_target_locked():
+            self.__chopper_stable_since = None
+        if self.__chopper_is_at_target_locked() and self.__chopper_stable_since is None:
+            self.__chopper_stable_since = now
         if output == 0:
             self.__set_chopper_error_locked("Chopper reference output is TARGET; actual wheel frequency is unavailable.")
         elif not self.__chopper_uses_internal_reference_locked():
@@ -459,8 +479,6 @@ class WFLaserSyncProvider(LaserSyncProvider):
             self.__set_chopper_error_locked("Chopper reference input and output use different blade slots; target comparison is unavailable.")
         else:
             self.__clear_chopper_error_locked()
-        if self.__laser_on and not self.__chopper_is_at_target_locked():
-            self.__disable_laser_for_chopper_fault_locked()
         return True
 
     def __chopper_uses_internal_reference_locked(self) -> bool:
@@ -480,8 +498,6 @@ class WFLaserSyncProvider(LaserSyncProvider):
     def __send_chopper_command_locked(self, command: str) -> bool:
         now = self.__monotonic()
         if not self.__ensure_chopper_connection_locked(now):
-            if self.__laser_on:
-                self.__disable_laser_for_chopper_fault_locked()
             return False
         try:
             self.__write_chopper_command_locked(command)
@@ -558,24 +574,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
             return True
         except Exception as exc:
             self.__mark_waveform_disconnected_locked(f"Waveform generator phase command failed: {exc}")
-            self.__laser_on = False
             self.__desired_laser_on = False
-            self.__laser_started_at = None
             return False
 
-    def __disable_laser_for_chopper_fault_locked(self) -> None:
-        message = "Chopper left its target frequency while laser was enabled; laser disabled."
-        if self.__chopper_error:
-            message = f"{self.__chopper_error} Laser disabled because chopper synchronization is unavailable."
-        if self.__waveform is not None:
-            try:
-                self.__waveform.write("OUTPut OFF")
-            except Exception as exc:
-                self.__mark_waveform_disconnected_locked(f"Waveform generator safety shutdown failed: {exc}")
-        self.__desired_laser_on = False
-        self.__laser_on = False
-        self.__laser_started_at = None
-        self.__set_chopper_error_locked(message, log_level=logging.ERROR)
 
     def __chopper_is_at_target_locked(self) -> bool:
         return (
@@ -595,6 +596,13 @@ class WFLaserSyncProvider(LaserSyncProvider):
             and self.__monotonic() - self.__last_good_chopper_poll <= 2 * self.__status_poll_interval_seconds
         )
 
+    def __chopper_is_settled_locked(self) -> bool:
+        if not self.__chopper_is_at_target_locked():
+            self.__chopper_stable_since = None
+            return False
+        return (self.__chopper_stable_since is not None
+                and self.__monotonic() - self.__chopper_stable_since >= self.__chopper_settling_time)
+
     def __chopper_is_starting_locked(self) -> bool:
         return (
             self.__chopper_readback_is_fresh_locked()
@@ -612,6 +620,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
         enabled = self.__chopper_enabled if fresh else None
         at_target = self.__chopper_is_at_target_locked() if fresh and self.__chopper_target_comparison_supported_locked() else None
         error = self.__chopper_error
+        settled = self.__chopper_is_settled_locked()
+        remaining = (max(0.0, self.__chopper_settling_time - (self.__monotonic() - self.__chopper_stable_since))
+                     if self.__chopper_stable_since is not None else None)
         if not fresh and error is None:
             error = "Chopper controller readback is unavailable or stale."
         return LaserSyncProviderStatus(
@@ -632,6 +643,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
             chopper_at_target=at_target,
             frequency_tolerance_hz=self.__frequency_tolerance_hz,
             requested_chopper_frequency_hz=self.__requested_chopper_frequency_hz,
+            chopper_settled=settled,
+            chopper_settling_remaining=remaining,
         )
 
     def __port_is_open_locked(self) -> bool:
@@ -644,6 +657,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
         self.__target_chopper_frequency_hz = None
         self.__chopper_enabled = None
         self.__chopper_started_at = None
+        self.__chopper_stable_since = None
         self.__last_good_chopper_poll = float("-inf")
         if port is not None:
             try:
@@ -651,15 +665,13 @@ class WFLaserSyncProvider(LaserSyncProvider):
             except Exception:
                 pass
         self.__set_chopper_error_locked(message, log_level=log_level)
-        if self.__laser_on:
-            self.__disable_laser_for_chopper_fault_locked()
 
     def __mark_waveform_disconnected_locked(self, message: str, *, log_level: int = logging.WARNING) -> None:
         waveform = self.__waveform
         self.__waveform = None
-        self.__laser_on = False
+        # Communication loss does not establish that the output has disabled.
+        # Keep the last accepted state, qualified by waveform_connected=False.
         self.__desired_laser_on = False
-        self.__laser_started_at = None
         if waveform is not None:
             try:
                 waveform.close()

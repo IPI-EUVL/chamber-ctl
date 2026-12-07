@@ -95,29 +95,29 @@ class ExposureSettings(RunSettings):
 
         return obj
 
+class ExposureController(ExperimentController):
+    def __init__(self, data_path):
+        from chamber_ctl.subsystems.exposure_source import ExposureSource
+        super().__init__("Exposure Controller", uuids.UUID_EXPOSURE_CONTROLLER, "exposure", data_path)
+        self.source = ExposureSource(self.get_subsystem)
+        self.set_lifecycle_hooks(before_prepare=self.source.prepare, after_start=self.source.start,
+            before_stop=self.source.before_stop, cleanup=self.source.cleanup,
+            continue_run=self.source.continue_run, close=self.source.close)
+        self.set_automation_hooks(acquire=self.source.acquire_automation, release=self.source.release_automation)
+        for provider, name in (
+            (uuids.UUID_EUV_ACQUISITION_CONTROLLER, "EUV Acquisition Controller"),
+            (uuids.UUID_SAMPLE_MOTION_CONTROLLER, "Sample Motion Controller"),
+        ):
+            self.add_required_subsystem(provider, name)
+            self.add_required_resource(provider, b"control")
+        for stream in ("acquisition.timing", "acquisition.diagnostics"):
+            self.add_expected_run_event_stream(uuids.UUID_EUV_ACQUISITION_CONTROLLER, stream)
+        self.register_experiment_settings_type(ExposureSettings)
+
+
 def main(stop_event: "multiprocessing.Event"):
     __SAVE_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
-    m_run_controller = ExperimentController("Exposure Controller", uuids.UUID_EXPOSURE_CONTROLLER, "exposure", __SAVE_PATH)
-    m_run_controller.add_required_subsystem(uuids.UUID_TARGET_CONTROLLER, "Target Controller")
-    m_run_controller.add_required_subsystem(uuids.UUID_EUV_ACQUISITION_CONTROLLER, "EUV Acquisition Controller")
-    m_run_controller.add_required_subsystem(uuids.UUID_LASER_CONTROLLER, "Laser Controller")
-    m_run_controller.add_required_subsystem(uuids.UUID_SAMPLE_MOTION_CONTROLLER, "Sample Motion Controller")
-    for provider in (uuids.UUID_TARGET_CONTROLLER, uuids.UUID_EUV_ACQUISITION_CONTROLLER,
-                     uuids.UUID_LASER_CONTROLLER, uuids.UUID_SAMPLE_MOTION_CONTROLLER):
-        m_run_controller.add_required_resource(provider, b"control")
-    m_run_controller.add_expected_run_event_stream(
-        uuids.UUID_EUV_ACQUISITION_CONTROLLER,
-        "acquisition.timing",
-    )
-    m_run_controller.add_expected_run_event_stream(
-        uuids.UUID_EUV_ACQUISITION_CONTROLLER,
-        "acquisition.diagnostics",
-    )
-    m_run_controller.add_expected_run_event_stream(
-        uuids.UUID_LASER_CONTROLLER,
-        "laser.diagnostics",
-    )
-    m_run_controller.register_experiment_settings_type(ExposureSettings)
+    m_run_controller = ExposureController(__SAVE_PATH)
 
     try:
         while m_run_controller.ok() and not (stop_event is not None and stop_event.is_set()):

@@ -198,14 +198,7 @@ class _AcquisitionRun:
     finalization_detail: str | None = None
     release_pending: bool = False
     last_pulse_monotonic: float | None = None
-    transmitting_started_monotonic: float | None = None
-    last_report_monotonic_ns: int | None = None
     last_sequence: int | None = None
-    consecutive_timed_pulses: int = 0
-    pulse_loss_active: bool = False
-    receipt_loss_active: bool = False
-    recovery_ready: bool = False
-    resume_authorized: bool = False
     report_totals: dict[int, tuple[float, float]] = field(default_factory=dict)
     pending_snapshots: dict[uuid.UUID, object] = field(default_factory=dict)
     source_kind: str | None = None
@@ -254,12 +247,9 @@ class _DiagnosticCapture:
 
 @dataclass(frozen=True)
 class _ReportHealthContext:
-    run: _AcquisitionRun
+    capture: _AcquisitionRun | _DiagnosticCapture
     session_id: uuid.UUID | None
-    pulse_expected: bool
-    startup_grace_deadline: float | None
     health: AcquisitionHealth
-    requires_transmission: bool = False
 
 
 class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
@@ -310,7 +300,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._last_publish = 0.0
         self._last_health_payload = AcquisitionHealth(False, None, None, None, False, False, False).encode()
         self._last_health_context: _ReportHealthContext | None = None
-        self._pending_health_loss: tuple[_AcquisitionRun, uuid.UUID | None] | None = None
         self._last_stop_feedback_monotonic = 0.0
         self._stop_requested = False
         self._timing_status = None
@@ -401,7 +390,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         control.on_release(self._on_control_release)
         control.on_recover(self._on_control_recover)
         for name, callback, modes in (
-            (b"resume_acquisition_interlock", self._on_resume_interlock, (b"activity", b"operator")),
             (b"recover_orphaned_capture_session", self._on_recover_orphaned_capture_session, (b"activity", b"operator")),
             (b"acquisition_test_start", self._on_diagnostic_start, (b"activity",)),
             (b"acquisition_test_one_shot", self._on_diagnostic_one_shot, (b"activity",)),
@@ -492,22 +480,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         except Exception as exc:
             handle.fail(f"Acquisition ownership cleanup could not confirm an idle source: {exc}".encode("utf-8"))
         self._ownership_cleanup_pending = None
-
-    def _on_resume_interlock(self, _sender_uuid, _payload, handle) -> None:
-        self._begin_control_request(handle)
-        with self._run_lock:
-            run = self._run
-            if run is None or not run.pulse_loss_active:
-                self._log("Rejected interlock recovery authorization because no pulse-loss interlock is active.", level="WARNING", event="interlock_resume_rejected")
-                handle.fail(b"No acquisition pulse-loss interlock is active.")
-                return
-            if not run.recovery_ready:
-                self._log("Rejected interlock recovery authorization because stable recovery pulses are incomplete.", level="WARNING", event="interlock_resume_rejected", run_id=str(run.run_id))
-                handle.fail(b"Acquisition has not received ten stable recovery pulses.")
-                return
-            run.resume_authorized = True
-        self._log("Operator authorized acquisition interlock recovery.", event="interlock_resume_authorized", run_id=str(run.run_id))
-        handle.ret(b"Acquisition interlock recovery authorized.")
 
     def _on_recover_orphaned_capture_session(self, _sender_uuid, payload, handle) -> None:
         self._log("Received orphaned capture recovery request.", event="orphan_recovery_requested")
@@ -1120,7 +1092,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         with self._run_lock:
             run = self._require_run()
             run.accumulator.set_running(True)
-            run.transmitting_started_monotonic = None
             self._start_pending = True
         return super()._on_start(handle)
 
@@ -1915,11 +1886,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 observation_from_report(report),
                 received_at_monotonic_ns=time.monotonic_ns(),
             )
-            if run.last_report_monotonic_ns is None or report.captured_at_monotonic_ns - run.last_report_monotonic_ns > 250_000_000:
-                run.consecutive_timed_pulses = 1
-            else:
-                run.consecutive_timed_pulses += 1
-            run.last_report_monotonic_ns = report.captured_at_monotonic_ns
             run.last_sequence = report.sequence
             run.report_totals[report.sequence] = (
                 update.accumulated_dose_mj_cm2,
@@ -1928,8 +1894,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             run.last_pulse_clipped = bool(report.analysis.quality & PulseQuality.CLIPPED)
             if run.last_pulse_clipped:
                 run.clipped_pulse_count += 1
-            if run.pulse_loss_active and run.consecutive_timed_pulses >= 10:
-                run.recovery_ready = True
             run.last_pulse_monotonic = time.monotonic()
             if run.accumulator.running and run.target_dose is not None and update.accumulated_dose_mj_cm2 >= run.target_dose:
                 self._request_exposure_stop(f"Target dose of {run.target_dose} mJ/cm2 reached.")
@@ -2360,65 +2324,28 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             return None, None
         return activity, max(0.0, now - activity.received_at_monotonic)
 
-    @staticmethod
-    def _receipt_is_missing(context: _ReportHealthContext, receipt_age: float | None, now: float) -> bool:
-        return (
-            context.pulse_expected
-            and (context.startup_grace_deadline is None or now > context.startup_grace_deadline)
-            and (receipt_age is None or receipt_age > 0.25)
-        )
-
-    @staticmethod
-    def _latch_report_loss(run: _AcquisitionRun) -> None:
-        if not run.receipt_loss_active:
-            run.consecutive_timed_pulses = 0
-        run.receipt_loss_active = True
-        run.pulse_loss_active = True
-        run.recovery_ready = False
-        run.resume_authorized = False
-
     def _publish_cached_health(self) -> None:
         context = getattr(self, "_last_health_context", None)
         if context is None:
             self._publish_health_payload(self._last_health_payload)
             return
-        if self._run is not context.run or context.run.session_id != context.session_id:
-            # Never carry a previous exposure's alarm or recovery authorization
-            # into another run while its state lock is temporarily unavailable.
+        if ((self._run is not context.capture and self._diagnostic is not context.capture)
+                or context.capture.session_id != context.session_id):
+            # A replaced capture cannot renew the old observation while the
+            # importer owns the state lock.
             self._publish_health_payload(AcquisitionHealth(False, None, None, None, False, False, False).encode())
             return
         now = time.monotonic()
-        _activity, receipt_age = self._report_receipt(context.session_id, now)
-        with self._timing_status_lock:
-            timing = self._timing_status
-        timing_expected = timing is not None and (
-            timing.euv_transmitting() if context.requires_transmission else timing.triggers_enabled
-        )
-        still_expected = (
-            timing_expected
-            and context.run.accumulator.running
-            and not context.run.finalizing
-            and not context.run.release_pending
-        )
-        missing = still_expected and self._receipt_is_missing(context, receipt_age, now)
-        if missing:
-            self._pending_health_loss = (context.run, context.session_id)
-        pending_loss = getattr(self, "_pending_health_loss", None)
-        pending = (
-            pending_loss is not None
-            and pending_loss[0] is context.run
-            and pending_loss[1] == context.session_id
-        )
+        activity, receipt_age = self._report_receipt(context.session_id, now)
         health = context.health
         self._publish_health_payload(AcquisitionHealth(
             capture_active=health.capture_active,
             session_id=health.session_id,
-            last_sequence=health.last_sequence,
+            last_sequence=health.last_sequence if activity is None else activity.sequence,
             last_pulse_age_seconds=receipt_age,
-            pulse_loss=missing or pending,
-            recovery_ready=health.recovery_ready and not pending,
-            resume_authorized=health.resume_authorized and not pending,
-            reason="Pulse reports stopped arriving while laser timing expected triggers." if missing or pending else None,
+            pulse_loss=False,
+            recovery_ready=False,
+            resume_authorized=False,
         ).encode())
 
     def _publish_values(self) -> None:
@@ -2431,8 +2358,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         try:
             run = self._run
             health_context = None
-            if run is None:
-                self._pending_health_loss = None
             diagnostic = self._diagnostic
             board_status = dict(self._board_status)
             capabilities = board_status.get("capabilities")
@@ -2478,36 +2403,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     else None
                 )
                 dose_rate_window_seconds = run.accumulator.dose_rate_window_ns / 1e9
-                with self._timing_status_lock:
-                    timing = self._timing_status
-                transmitting = timing is not None and timing.euv_transmitting()
-                if run.accumulator.running and transmitting:
-                    if run.transmitting_started_monotonic is None:
-                        run.transmitting_started_monotonic = time.monotonic()
-                else:
-                    run.transmitting_started_monotonic = None
-                startup_grace_deadline = (
-                    None if run.transmitting_started_monotonic is None
-                    else run.transmitting_started_monotonic + 5.0
-                )
-                pulse_expected = run.accumulator.running and transmitting
                 activity, receipt_age = self._report_receipt(run.session_id, time.monotonic())
-                pulse_loss = (
-                    pulse_expected
-                    and (startup_grace_deadline is None or time.monotonic() > startup_grace_deadline)
-                    and (receipt_age is None or receipt_age > 0.25)
-                )
-                pending_loss = getattr(self, "_pending_health_loss", None)
-                pending_for_session = (
-                    pending_loss is not None
-                    and pending_loss[0] is run
-                    and pending_loss[1] == run.session_id
-                )
-                if pulse_loss or pending_for_session:
-                    self._latch_report_loss(run)
-                self._pending_health_loss = None
-                if not pulse_loss:
-                    run.receipt_loss_active = False
                 status = {
                     "state": "finalizing" if run.finalizing or run.release_pending else "running",
                     "run_id": str(run.run_id),
@@ -2525,10 +2421,10 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "last_pulse_age_seconds": pulse_age,
                     "last_report_received_age_seconds": receipt_age,
                     "last_received_sequence": None if activity is None else activity.sequence,
-                    "pulse_loss_latched": run.pulse_loss_active,
-                    "pulse_loss": pulse_loss,
-                    "recovery_ready": run.recovery_ready,
-                    "resume_authorized": run.resume_authorized,
+                    "pulse_loss_latched": False,
+                    "pulse_loss": False,
+                    "recovery_ready": False,
+                    "resume_authorized": False,
                     "release_pending": run.release_pending,
                     "finalization_phase": run.finalization_phase,
                     "finalization_detail": run.finalization_detail,
@@ -2538,19 +2434,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 health = AcquisitionHealth(
                     capture_active=self._capture_client is not None,
                     session_id=run.session_id,
-                    last_sequence=run.last_sequence,
+                    last_sequence=run.last_sequence if activity is None else activity.sequence,
                     last_pulse_age_seconds=receipt_age,
-                    pulse_loss=pulse_loss,
-                    recovery_ready=run.recovery_ready,
-                    resume_authorized=run.resume_authorized,
-                    reason="Pulse reports stopped arriving while laser timing expected triggers." if pulse_loss else None,
+                    pulse_loss=False,
+                    recovery_ready=False,
+                    resume_authorized=False,
                 )
-                health_context = _ReportHealthContext(
-                    run, run.session_id, pulse_expected, startup_grace_deadline, health,
-                    requires_transmission=True,
-                )
+                health_context = _ReportHealthContext(run, run.session_id, health)
             else:
                 self._refresh_cadence_rate(diagnostic=diagnostic)
+                activity, receipt_age = self._report_receipt(diagnostic.session_id, time.monotonic())
                 accumulator = diagnostic.accumulator
                 dose = None if accumulator is None else accumulator.accumulated_dose_mj_cm2
                 runtime = 0.0
@@ -2584,6 +2477,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "clipped_pulse_count": 0,
                     "last_pulse_clipped": False,
                     "last_pulse_age_seconds": pulse_age,
+                    "last_report_received_age_seconds": receipt_age,
+                    "last_received_sequence": None if activity is None else activity.sequence,
                     "pulse_loss": False,
                     "recovery_ready": False,
                     "resume_authorized": False,
@@ -2601,12 +2496,13 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 health = AcquisitionHealth(
                     diagnostic.state == "running",
                     diagnostic.session_id,
-                    diagnostic.last_sequence,
-                    None,
+                    diagnostic.last_sequence if activity is None else activity.sequence,
+                    receipt_age,
                     False,
                     False,
                     False,
                 )
+                health_context = _ReportHealthContext(diagnostic, diagnostic.session_id, health)
             if run is None and diagnostic is None:
                 health = AcquisitionHealth(False, None, None, None, False, False, False)
             source_key = getattr(self, "_source_key", DEFAULT_CAPTURE_SOURCE)

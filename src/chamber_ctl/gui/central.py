@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Iterable
 from queue import Empty, Queue
 import time
+import threading
 
 from chamber_ctl import ECS_IP
 from chamber_ctl.data.calibration import SourceKey
@@ -14,6 +15,8 @@ from chamber_ctl.gui.exposure_controller import ExposureControllerGUI
 from chamber_ctl.gui.acquisition import AcquisitionGUI
 from chamber_ctl.gui.batch_controller import BatchControllerGUI
 from chamber_ctl.gui.laser_sync import LaserSyncTestGUI
+from chamber_ctl.gui.source_control import SourceControlGUI
+from chamber_ctl.gui.vacuum import VacuumControlGUI
 from chamber_ctl.gui.settings_presets import SettingsPresetsGUI
 from chamber_ctl.gui.sample_motion_gui import SampleMotionDDSClient, SampleStageControl
 from chamber_ctl.gui.target_motion import TargetControlGUI
@@ -353,9 +356,11 @@ class CentralGUI:
 	def __build_tabs(self):
 		self.__build_experiments_tab()
 		self.__build_acquisition_tab()
+		self.__build_source_tab()
 		self.__build_batch_tab()
 		self.__build_settings_presets_tab()
 		self.__build_laser_sync_tab()
+		self.__build_vacuum_tab()
 		self.__build_sample_motion_tab()
 		self.__build_target_motion_tab()
 		self.__build_lifecycle_tab()
@@ -717,8 +722,10 @@ class CentralGUI:
 
 	def __build_acquisition_tab(self):
 		tab = ttk.Frame(self.__notebook)
+		self.__acquisition_tab = tab
 		self.__notebook.add(tab, text="Acquisition")
 		workspace = ttk.Notebook(tab)
+		self.__acquisition_workspace = workspace
 		workspace.pack(fill=tk.BOTH, expand=True)
 
 		exposure_tab = ttk.Frame(workspace)
@@ -738,6 +745,7 @@ class CentralGUI:
 			self.__add_error_content(configuration_tab, "Configure & Queue", exc)
 
 		diagnostics_tab = ttk.Frame(workspace)
+		self.__diagnostics_tab = diagnostics_tab
 		workspace.add(diagnostics_tab, text=ACQUISITION_WORKSPACE_TABS[2])
 		try:
 			comp = AcquisitionGUI(
@@ -775,14 +783,42 @@ class CentralGUI:
 		except Exception as exc:
 			self.__add_error_content(tab, "Settings Presets", exc)
 
+	def __open_diagnostics(self):
+		self.__notebook.select(self.__acquisition_tab)
+		self.__acquisition_workspace.select(self.__diagnostics_tab)
+
+	def __build_source_tab(self):
+		tab = self.__source_tab = ttk.Frame(self.__notebook)
+		self.__notebook.add(tab, text="Source")
+		try:
+			comp = SourceControlGUI(tab, own_window=False, data_path=DEFAULT_DATA_PATH,
+				on_open_acquisition=self.__open_diagnostics,
+				on_open_laser=lambda: self.__notebook.select(self.__laser_tab),
+				on_open_vacuum=lambda: self.__notebook.select(self.__vacuum_tab))
+			self.__register_component("Source", comp, "close")
+		except Exception as exc:
+			self.__add_error_content(tab, "Source", exc)
+
 	def __build_laser_sync_tab(self):
 		tab = ttk.Frame(self.__notebook)
+		self.__laser_tab = tab
 		self.__notebook.add(tab, text="Laser Sync")
 		try:
-			comp = LaserSyncTestGUI(tab, own_window=False)
+			comp = LaserSyncTestGUI(tab, own_window=False,
+				on_open_source=lambda: self.__notebook.select(self.__source_tab))
 			self.__register_component("Laser Sync", comp, "close")
 		except Exception as exc:
 			self.__add_error_content(tab, "Laser Sync", exc)
+
+	def __build_vacuum_tab(self):
+		tab = ttk.Frame(self.__notebook)
+		self.__vacuum_tab = tab
+		self.__notebook.add(tab, text="Vacuum")
+		try:
+			comp = VacuumControlGUI(tab, own_window=False)
+			self.__register_component("Vacuum", comp, "close")
+		except Exception as exc:
+			self.__add_error_content(tab, "Vacuum", exc)
 
 	def __build_sample_motion_tab(self):
 		tab = ttk.Frame(self.__notebook)
@@ -815,6 +851,9 @@ class CentralGUI:
 			self.__add_error_content(tab, "Lifecycle", exc)
 
 	def on_close(self):
+		if getattr(self, "_CentralGUI__closing", False):
+			return
+		self.__closing = True
 		self.__on_status_canvas_leave()
 
 		if self.__status_update_job is not None:
@@ -824,16 +863,27 @@ class CentralGUI:
 				pass
 			self.__status_update_job = None
 
+		pending = []
 		for tab_name, component, close_method in reversed(self.__components):
 			method = getattr(component, close_method, None)
 			if method is None:
 				continue
 			try:
-				method()
+				operation = method()
+				if callable(getattr(operation, "then", None)) and callable(getattr(operation, "catch", None)):
+					completed = threading.Event()
+					pending.append(completed)
+					operation.then(lambda *args, completed=completed, **kwargs: completed.set()).catch(
+						lambda *args, completed=completed, **kwargs: completed.set())
 			except Exception as exc:
 				print(f"Failed closing {tab_name}: {exc}")
 
-		self.__root.destroy()
+		def finish():
+			if all(completed.is_set() for completed in pending):
+				self.__root.destroy()
+			else:
+				self.__root.after(100, finish)
+		finish()
 
 
 def main():

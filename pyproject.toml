@@ -9,6 +9,7 @@ description = "IPI EUVL chamber control system"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "pyserial>=3.5,<4",
   "ipi-ecs>=0.1.7",
   "prompt_toolkit>=3.0",
   "numpy>=2.4.0",
@@ -34,6 +35,7 @@ maintainers = [
 chamber-lifecycle-manager = "chamber_ctl.services.lifecycle_manager_service:main"
 chamber-ctl = "chamber_ctl.cli.main:main"
 chamber-siglent-recorder = "chamber_ctl.subsystems.siglent_observer:main"
+chamber-vacuum-alarm = "chamber_ctl.gui.vacuum_alarm:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
