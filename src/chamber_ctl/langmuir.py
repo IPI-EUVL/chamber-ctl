@@ -13,6 +13,7 @@ class LangmuirSettings(RunSettings):
     def __init__(self):
         self.data = dict(
             name="Langmuir sweep", description="", operator="",
+            acquisition_mode="sweep", test_bias_v=0.0, test_captures=50,
             bias_start_v=-150.0, bias_stop_v=60.0, bias_step_v=1.0,
             captures_per_bias=500, settle_seconds=2.0,
             smu_resource="", current_limit_a="",
@@ -69,6 +70,14 @@ class LangmuirSettings(RunSettings):
         return None if not value else float(value)
 
     def bias_voltages(self):
+        mode = self.data["acquisition_mode"]
+        if mode not in ("sweep", "single_point"):
+            raise ValueError("Select sweep or single_point acquisition mode.")
+        if mode == "single_point":
+            voltage = self.data["test_bias_v"]
+            if not math.isfinite(voltage) or abs(voltage) > 200:
+                raise ValueError("Single-point test bias must be finite and within ±200 V.")
+            return (float(voltage),)
         start, stop, step = (Decimal(str(self.data[k])) for k in
                              ("bias_start_v", "bias_stop_v", "bias_step_v"))
         if not all(v.is_finite() for v in (start, stop, step)) or step == 0:
@@ -81,6 +90,10 @@ class LangmuirSettings(RunSettings):
         if distance > 100000:
             raise ValueError("A sweep may contain at most 100001 bias points.")
         return tuple(float(start + i * step) for i in range(int(distance) + 1))
+
+    @property
+    def captures_per_point(self):
+        return self.data["test_captures"] if self.data["acquisition_mode"] == "single_point" else self.data["captures_per_bias"]
 
     def capture_config(self):
         channels = [self.data["current_channel"]]
@@ -112,9 +125,9 @@ class LangmuirSettings(RunSettings):
         limit = self.current_limit_a
         if limit is not None and (not math.isfinite(limit) or not 0 < limit <= 1):
             raise ValueError("Current limit must be positive and at most 1 A, or blank to keep the instrument setting.")
-        if not 1 <= self.data["captures_per_bias"] <= 100000:
-            raise ValueError("Captures per bias must be between 1 and 100000.")
-        if config.sample_count * len(config.channels) * min(500, self.data["captures_per_bias"]) > 100000000:
+        if not 1 <= self.captures_per_point <= 100000:
+            raise ValueError("Captures per point must be between 1 and 100000.")
+        if config.sample_count * len(config.channels) * min(500, self.captures_per_point) > 100000000:
             raise ValueError("Capture window is too large for a 500-shot transfer; reduce the window or sample rate.")
         for key in ("sense_resistance_ohm", "current_probe_ratio", "voltage_probe_ratio",
                     "current_waveform_scale", "voltage_waveform_scale"):

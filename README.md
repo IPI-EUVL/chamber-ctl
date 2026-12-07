@@ -890,6 +890,28 @@ cancellation, or failure commands bias zero/output OFF and source OFF. Failed
 cleanup remains visible and blocks a new run until **Recover cleanup** succeeds.
 This does not resume or repeat an interrupted bias point.
 
+Use **Single point test** to acquire at the entered **Test bias (V)** for the
+selected number of waveforms. It uses the same settling time, instrument
+settings, ownership, source sequence, saving, and shutdown as a sweep, and
+creates its own `langmuir` experiment record. The sweep start/stop/step and
+waveforms-per-bias fields remain unchanged. **Apply settings / start sweep**
+returns to the configured full sweep.
+
+The **Live waveforms** tab reuses the virtual phosphor display. It replaces
+the display only after a complete bias point has been saved and acknowledged;
+the previous completed point remains visible without fading while the next
+point runs. A cancelled or incomplete point does not replace it. A single-point
+test updates it when that point finishes. Select a raw channel, derived probe
+current, or derived probe voltage; conversion uses the configuration saved with
+that point. Auto/manual vertical limits, pause, and clear affect only the view.
+
+The display receives a bounded preview on the Langmuir controller's own DDS
+channel. Its label identifies the run, bias, trace count, sample stride, and
+time since receipt. The preview contains up to eight traces from the final
+capture batch and may thin samples to fit the DDS message limit. This affects
+only the display: every acquired waveform and sample remains in the HDF5 files.
+The saved-data reader below provides the complete data for analysis.
+
 The Keithley current-limit field is blank by default. Blank means **read and
 preserve the instrument's existing voltage-source current limit**. The actual
 readback is saved with the data. An entered value explicitly changes it, in
@@ -1016,6 +1038,14 @@ selected channel, bias index/value/readback, current limit, probe configuration,
 and acquisition source/configuration. Partial completed shots are retained on
 timeout or cancellation. The remote spool is acknowledged only after durable
 local waveform and index writes.
+
+These files use the acquisition package's multichannel finite-waveform schema,
+not the older photodiode snapshot schema. Each `/channels/<channel>` dataset
+is a `[shots, samples]` voltage array. `/time_seconds` is the common sample time
+axis and `/captured_at_unix_ns` contains the shot timestamps. File attributes
+hold source identity, acquisition configuration, and Langmuir metadata. Use
+`iter_langmuir_waveforms` below or `euv_acquisition.waveform_store.read_waveforms`
+for a single file.
 
 Existing generic experiment export includes these resources. A Python reader:
 

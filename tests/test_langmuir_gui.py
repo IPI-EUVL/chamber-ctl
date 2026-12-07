@@ -8,6 +8,7 @@ import pytest
 from ipi_ecs.dds import client, magics
 from chamber_ctl.gui.langmuir import (
     FIELD_GROUPS,
+    TEST_FIELDS,
     LangmuirControllerGUI,
     LangmuirPresets,
     LangmuirStatusInterface,
@@ -92,9 +93,15 @@ class Status:
         self.recovered = 0
         self.discoveries = []
         self.discovery_result = Event(pending=True)
+        self.previews = deque()
 
     def snapshot(self):
         return dict(self.value)
+
+    def drain_previews(self):
+        previews = list(self.previews)
+        self.previews.clear()
+        return previews
 
     def recover(self):
         self.recovered += 1
@@ -129,9 +136,9 @@ def gui(tk_host):
 
 
 def test_every_setting_has_a_form_field_and_blank_limit_is_preserved():
-    keys = [key for _, fields in FIELD_GROUPS for key, _ in fields]
+    keys = [key for _, fields in FIELD_GROUPS for key, _ in fields] + [key for key, _ in TEST_FIELDS]
     assert len(keys) == len(set(keys))
-    assert set(keys) == set(LangmuirSettings().data)
+    assert set(keys) | {"acquisition_mode"} == set(LangmuirSettings().data)
     value = settings_from_fields({"current_limit_a": "", "current_sign": "-1", "voltage_channel": "0"})
     assert value.current_limit_a is None
     assert value.data["current_sign"] == -1
@@ -203,6 +210,45 @@ def test_start_waits_for_every_setting_acknowledgement(gui):
     assert interface.starts == 1
     assert dict(interface.writes)["current_limit_a"] == ""
     assert dict(interface.writes)["source_kind"] == "simulated"
+
+
+def test_single_point_uses_normal_saved_run_without_changing_sweep_form(gui):
+    app, _, interface, _ = gui
+    app._values["test_bias_v"].set("-20")
+    app._values["test_captures"].set("12")
+    original = {key: value.get() for key, value in app._values.items()}
+    app._start("single_point")
+    assert app._notebook.select() == str(app._live)
+    for _ in range(len(LangmuirSettings().data) + 1):
+        app._poll_requests()
+    applied = settings_from_fields(dict(interface.writes))
+    assert interface.starts == 1
+    assert applied.bias_voltages() == (-20.0,)
+    assert applied.captures_per_point == 12
+    assert applied.data["acquisition_mode"] == "single_point"
+    assert "single point -20 V" in applied.data["name"]
+    assert {key: value.get() for key, value in app._values.items()} == original
+    interface.writes.clear()
+    app._start()
+    for _ in range(len(LangmuirSettings().data) + 1):
+        app._poll_requests()
+    assert dict(interface.writes)["acquisition_mode"] == "sweep"
+    assert dict(interface.writes)["name"] == original["name"]
+
+
+def test_single_point_requires_valid_voltage_and_existing_control_permissions(gui):
+    app, _, interface, status = gui
+    app._values["test_bias_v"].set("invalid")
+    app._start("single_point")
+    assert "Test bias v" in app._feedback_text
+    assert not app._apply_queue and not interface.starts
+    app._values["test_bias_v"].set("0")
+    status.value["recovery_required"] = True
+    app._tick()
+    assert str(app._single_button["state"]) == "disabled"
+    app._start("single_point")
+    assert "recovery" in app._feedback_text
+    assert not app._apply_queue
 
 
 def test_setting_rejection_keeps_reason_visible_and_never_starts(gui):

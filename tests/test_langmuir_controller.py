@@ -7,7 +7,7 @@ import uuid
 import pytest
 
 from ipi_ecs.core.completion import Completion
-from ipi_ecs.dds import client
+from ipi_ecs.dds import client, subsystem, types
 from ipi_ecs.dds.magics import EVENT_OK, EVENT_REJ
 from ipi_ecs.dds.resources import RESOURCE_FAILED, RESOURCE_READY
 from ipi_ecs.dds.server import _DDSServer
@@ -17,6 +17,7 @@ from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 
 from chamber_ctl.backends import Backend
 from chamber_ctl.data.langmuir import iter_langmuir_waveforms
+from chamber_ctl.data.langmuir_preview import LangmuirPreview
 from chamber_ctl.langmuir import LangmuirSettings
 from chamber_ctl.subsystems import langmuir_controller as controller_module, uuids
 from chamber_ctl.subsystems.source_session import _Task
@@ -198,6 +199,49 @@ def test_complete_simulated_sweep_persists_all_waveforms_and_can_run_again(stack
     assert stack.controller.source.calls.count("cleanup") >= 2
 
 
+def test_single_point_saves_all_batches_publishes_completed_point_and_preserves_sweep(stack):
+    previews = []
+    preview = stack.observer.add_remote_kv(uuids.UUID_LANGMUIR_CONTROLLER, subsystem.KVDescriptor(
+        types.ByteTypeSpecifier(), b"langmuir_preview", True, True, False))
+    preview.on_new_data_received(lambda value: previews.append(LangmuirPreview.decode(value)))
+    for key, value in dict(acquisition_mode="single_point", test_bias_v=-17.5, test_captures=503).items():
+        completed(stack.interface.set_kw(key, str(value)))
+    completed(stack.interface.start_experiment())
+    wait_run_finished(stack)
+    state = stack.controller.sweep.snapshot()
+    assert state["captured"] == state["requested"] == 503
+    wait_until(lambda: any(item.metadata["run_id"] == state["run_id"] for item in previews))
+    displayed = [item for item in previews if item.metadata["run_id"] == state["run_id"]]
+    assert len(displayed) == 1
+    assert displayed[0].metadata["bias_v"] == -17.5
+    assert displayed[0].metadata["total_count"] == 503
+    reader = ExperimentReader(str(stack.directory), "langmuir")
+    try:
+        record = reader.get_run(uuid.UUID(state["run_id"]))
+        batches = list(iter_langmuir_waveforms(record.get_record()))
+        assert [batch.count for batch in batches] == [500, 3]
+        assert [batch.metadata["shot_start"] for batch in batches] == [0, 500]
+        assert all(batch.metadata["bias_v"] == -17.5 for batch in batches)
+        assert all(set(batch.channels) == {1, 2} for batch in batches)
+    finally:
+        reader.close()
+
+    completed(stack.interface.set_kw("acquisition_mode", "sweep"))
+    completed(stack.interface.start_experiment())
+    wait_run_finished(stack)
+    next_state = stack.controller.sweep.snapshot()
+    assert next_state["run_id"] != state["run_id"]
+    assert next_state["captured"] == next_state["requested"] == 9
+    reader = ExperimentReader(str(stack.directory), "langmuir")
+    try:
+        batches = list(iter_langmuir_waveforms(reader.get_run(uuid.UUID(next_state["run_id"])).get_record()))
+        assert [batch.metadata["bias_v"] for batch in batches] == [-1., 0., 1.]
+    finally:
+        reader.close()
+    assert stack.controller.source.calls.count("prepare") == 2
+    assert stack.controller.source.calls.count("cleanup") >= 2
+
+
 def test_cancel_during_bias_settling_turns_output_off_and_allows_next_run(stack):
     completed(stack.interface.set_kw("settle_seconds", "5"))
     completed(stack.interface.start_experiment())
@@ -227,6 +271,7 @@ def test_close_hook_attempts_source_close_even_when_cleanup_fails():
     controller = object.__new__(controller_module.LangmuirController)
     source = Source(lambda: None)
     controller.source = source
+    controller.sweep = SimpleNamespace(close_preview=lambda: None)
     controller._cleanup = lambda _run: finished("Failed cleanup", RuntimeError("Bias state uncertain"))
     operation = controller._close()
     completed(operation)

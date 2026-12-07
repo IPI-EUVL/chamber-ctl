@@ -17,6 +17,8 @@ from ipi_ecs.dds import client, magics, subsystem, types
 from ipi_ecs.gui.experiment_controller_gui import ExperimentInterface
 
 from chamber_ctl import ECS_IP
+from chamber_ctl.data.langmuir_preview import LangmuirPreview
+from chamber_ctl.gui.langmuir_preview import LangmuirPhosphor
 from chamber_ctl.langmuir import LangmuirSettings
 from chamber_ctl.subsystems.uuids import UUID_EUV_ACQUISITION_CONTROLLER, UUID_LANGMUIR_CONTROLLER
 
@@ -54,6 +56,7 @@ FIELD_GROUPS = (
         ("chopper_frequency_hz", "Chopper frequency (Hz; blank keeps existing)"),
     )),
 )
+TEST_FIELDS = (("test_bias_v", "Test bias (V)"), ("test_captures", "Waveforms"))
 
 
 def settings_from_fields(values: dict[str, str]) -> LangmuirSettings:
@@ -87,7 +90,7 @@ def langmuir_status_text(snapshot: dict) -> str:
 
 def waveform_storage_text(settings: LangmuirSettings) -> str:
     config = settings.capture_config()
-    captures = len(settings.bias_voltages()) * settings.data["captures_per_bias"]
+    captures = len(settings.bias_voltages()) * settings.captures_per_point
     if captures < 1:
         raise ValueError("Capture count must be positive.")
     values = captures * config.sample_count * len(config.channels)
@@ -101,6 +104,9 @@ class LangmuirStatusInterface:
         self._lock = threading.Lock()
         self._snapshot = {}
         self._received = 0.0
+        self._previews = deque(maxlen=1)
+        self._preview_latest = None
+        self._preview_runs = set()
         self._recovery = None
         self._discovery_providers = {}
         self._registered = False
@@ -119,6 +125,12 @@ class LangmuirStatusInterface:
         initial = self._status.try_get()
         if initial is not None:
             initial.then(self._receive).catch(lambda *_args, **_kwargs: None)
+        self._preview = handle.add_remote_kv(UUID_LANGMUIR_CONTROLLER, subsystem.KVDescriptor(
+            types.ByteTypeSpecifier(), b"langmuir_preview", True, True, False))
+        self._preview.on_new_data_received(self._receive_preview)
+        initial_preview = self._preview.try_get()
+        if initial_preview is not None:
+            initial_preview.then(self._receive_preview).catch(lambda *_args, **_kwargs: None)
         self._recovery = handle.add_event_provider(b"recover_langmuir")
         self._discovery_providers = {
             "smu": handle.add_event_provider(b"discover_langmuir_instruments"),
@@ -140,6 +152,29 @@ class LangmuirStatusInterface:
         with self._lock:
             return {**self._snapshot, "connected": bool(self._received)
                     and time.monotonic() - self._received < 5.0}
+
+    def _receive_preview(self, value):
+        try:
+            preview = LangmuirPreview.decode(value)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            previous = self._preview_latest
+            if previous is not None:
+                old, new = previous.metadata, preview.metadata
+                if (new["capture_id"] == old["capture_id"]
+                        or (new["run_id"] == old["run_id"] and new["bias_index"] <= old["bias_index"])
+                        or (new["run_id"] != old["run_id"] and new["run_id"] in self._preview_runs)):
+                    return
+            self._preview_latest = preview
+            self._preview_runs.add(preview.metadata["run_id"])
+            self._previews.append((preview, time.monotonic()))
+
+    def drain_previews(self):
+        with self._lock:
+            previews = list(self._previews)
+            self._previews.clear()
+        return previews
 
     def recover(self):
         return None if self._recovery is None else self._recovery.call(b"", [UUID_LANGMUIR_CONTROLLER])
@@ -249,19 +284,35 @@ class LangmuirControllerGUI:
         outer = ttk.Frame(self._root, padding=12)
         outer.pack(fill=tk.BOTH, expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(2, weight=1)
+        outer.rowconfigure(3, weight=1)
         self._status_label = ttk.Label(outer, text="Connecting...", font=("Segoe UI", 14, "bold"), wraplength=900)
         self._status_label.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         controls = ttk.Frame(outer)
         controls.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        self._start_button = ttk.Button(controls, text="Apply settings and start", command=self._start)
+        self._start_button = ttk.Button(controls, text="Apply settings / start sweep", command=self._start)
         self._start_button.pack(side=tk.LEFT)
-        self._stop_button = ttk.Button(controls, text="Stop / cancel sweep", command=self._stop)
+        self._stop_button = ttk.Button(controls, text="Stop / cancel run", command=self._stop)
         self._stop_button.pack(side=tk.LEFT, padx=8)
         self._recovery_button = ttk.Button(controls, text="Retry shutdown / clear recovery", command=self._recover)
         self._recovery_button.pack(side=tk.LEFT)
-        scroll = ttk.Frame(outer)
-        scroll.grid(row=2, column=0, sticky="nsew")
+        test = ttk.Frame(outer)
+        test.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        for key, label in TEST_FIELDS:
+            ttk.Label(test, text=label).pack(side=tk.LEFT, padx=(0, 5))
+            variable = self._values[key] = tk.StringVar(self._root, value=str(settings.data[key]))
+            variable.trace_add("write", lambda *_args, key=key: self._edited(key))
+            entry = ttk.Entry(test, textvariable=variable, width=9)
+            entry.pack(side=tk.LEFT, padx=(0, 12))
+            self._entries.append((entry, False))
+            self._field_entries[key] = entry
+        self._single_button = ttk.Button(test, text="Single point test", command=lambda: self._start("single_point"))
+        self._single_button.pack(side=tk.LEFT)
+        self._notebook = ttk.Notebook(outer)
+        self._notebook.grid(row=3, column=0, sticky="nsew")
+        scroll = ttk.Frame(self._notebook)
+        self._notebook.add(scroll, text="Settings")
+        self._live = LangmuirPhosphor(self._notebook)
+        self._notebook.add(self._live, text="Live waveforms")
         scroll.columnconfigure(0, weight=1)
         scroll.rowconfigure(0, weight=1)
         background = ttk.Style(self._root).lookup("TFrame", "background") or "#f0f0f0"
@@ -328,9 +379,9 @@ class LangmuirControllerGUI:
             button.grid(row=0, column=column, padx=3)
             self._preset_buttons.append(button)
         self._feedback = ttk.Label(outer, text=self._feedback_text, wraplength=900, justify=tk.LEFT)
-        self._feedback.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        self._feedback.grid(row=4, column=0, sticky="ew", pady=(10, 0))
         self._run_label = ttk.Label(outer, text="All waveform captures are retained in the experiment library.", wraplength=900)
-        self._run_label.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self._run_label.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         outer.bind("<Configure>", lambda event: [label.configure(wraplength=max(300, event.width - 24))
                    for label in (self._status_label, self._feedback, self._run_label)])
 
@@ -395,16 +446,29 @@ class LangmuirControllerGUI:
         self._feedback_text = str(message)
         self._feedback.configure(text=self._feedback_text, foreground="")
 
-    def _start(self):
+    def _start(self, mode="sweep"):
         try:
             if self._apply_queue or self._setting_handle is not None or self._events or self._preset_busy or self._discovery:
                 raise ValueError("A request is already in progress.")
             if not self._snapshot.get("connected"):
                 raise ValueError("Langmuir controller status is unavailable or stale.")
-            settings = self._settings().validate(simulated=self._snapshot.get("backend") == "simulation")
+            if self._interface.get_experiment_uuid() is not None:
+                raise ValueError("A Langmuir run is already active.")
+            if self._snapshot.get("recovery_required"):
+                raise ValueError("Complete shutdown recovery before starting another run.")
+            if self._interface.get_automation_owner() is not None:
+                raise ValueError("Langmuir control is owned by another activity.")
+            settings = self._settings()
+            settings.set_attr("acquisition_mode", mode)
+            if mode == "single_point":
+                settings.set_attr("name", f"{settings.data['name']} — single point {settings.data['test_bias_v']:g} V")
+            settings.validate(simulated=self._snapshot.get("backend") == "simulation")
             self._apply_queue = deque((key, str(value)) for key, value in settings.data.items())
             self._start_after_apply = True
-            self._show_message("Applying sweep settings...")
+            self._notebook.select(self._live)
+            self._show_message(("Applying single point settings. All waveforms are saved. " if mode == "single_point"
+                                else "Applying sweep settings. ") +
+                               "This run starts the EUV source; completion or cancellation turns source and bias output OFF.")
         except Exception as exc:
             self._show_error(f"Cannot start: {exc}")
 
@@ -421,7 +485,7 @@ class LangmuirControllerGUI:
     def _stop(self):
         self._apply_queue.clear()
         self._start_after_apply = False
-        self._event("Stop", lambda: self._interface.stop_experiment("Langmuir sweep stopped by operator."))
+        self._event("Stop", lambda: self._interface.stop_experiment("Langmuir run stopped by operator."))
 
     def _recover(self):
         self._event("Recovery", self._status_interface.recover)
@@ -605,7 +669,8 @@ class LangmuirControllerGUI:
             self._show_message(f"{len(result)} Langmuir presets available.")
         elif name == "Load":
             for key, value in result.data.items():
-                self._values[key].set(str(value))
+                if key in self._values:
+                    self._values[key].set(str(value))
             self._show_message("Preset loaded into this form. Review it before starting.")
         else:
             self._show_message(f"Preset saved in the experiment library: {result}")
@@ -622,6 +687,9 @@ class LangmuirControllerGUI:
             self._poll_requests()
             self._poll_discovery()
             self._poll_presets()
+            for preview, received in self._status_interface.drain_previews():
+                self._live.accept(preview, received)
+            self._live.refresh()
             stopped = self._interface.get_stopped_run()
             if stopped is not None:
                 run_id, code, reason = stopped
@@ -638,6 +706,7 @@ class LangmuirControllerGUI:
                 self._status_label.configure(text=langmuir_status_text(self._snapshot) + f"\nAutomation: {owner}")
             blocked = busy or self._preset_busy or self._snapshot.get("recovery_required") or owner is not None
             self._start_button.configure(state=tk.NORMAL if available and not blocked else tk.DISABLED)
+            self._single_button.configure(state=tk.NORMAL if available and not blocked else tk.DISABLED)
             self._recovery_button.configure(state=tk.NORMAL if available and self._snapshot.get("recovery_required") and not busy else tk.DISABLED)
             for entry, readonly in self._entries:
                 entry.configure(state=tk.DISABLED if busy else "readonly" if readonly else tk.NORMAL)
@@ -658,6 +727,7 @@ class LangmuirControllerGUI:
         if self._close_result is not None:
             return self._close_result
         self._closed = True
+        self._live.close()
         self._cancel_discovery()
         if self._job is not None:
             self._root.after_cancel(self._job)

@@ -101,6 +101,17 @@ class PhosphorScopeTk:
         self.ax.set_xlim(self.tmin, self.tmax)
         self.clear()
 
+    def set_voltage_limits(self, vlim):
+        vmin, vmax = (float(value) for value in vlim)
+        if not np.isfinite([vmin, vmax]).all() or vmin >= vmax:
+            raise ValueError("Vertical limits must be finite and increasing.")
+        if (vmin, vmax) == (self.vmin, self.vmax):
+            return
+        self.vmin, self.vmax = vmin, vmax
+        self.im.set_extent([self.tmin, self.tmax, self.vmin, self.vmax])
+        self.ax.set_ylim(self.vmin, self.vmax)
+        self.clear()
+
     @staticmethod
     def _normalize_pulses(arr: np.ndarray) -> np.ndarray:
         """

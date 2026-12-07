@@ -78,6 +78,38 @@ def test_inclusive_default_and_descending_bias():
     assert value.current_limit_a is None
 
 
+def test_single_point_selection_preserves_sweep_configuration():
+    value = settings(acquisition_mode="single_point", test_bias_v=-17.5, test_captures=7)
+    assert value.validate(simulated=True) is value
+    assert value.bias_voltages() == (-17.5,)
+    assert value.captures_per_point == 7
+    restored = LangmuirSettings.decode(value.encode())
+    assert restored.data == value.data
+    restored.set_attr("acquisition_mode", "sweep")
+    assert restored.bias_voltages() == (-1., 0., 1.)
+    assert restored.captures_per_point == 3
+
+
+@pytest.mark.parametrize("changes", [dict(test_bias_v=float("nan")), dict(test_bias_v=float("inf")),
+    dict(test_bias_v=-201), dict(test_bias_v=201), dict(test_captures=0), dict(test_captures=100001),
+    dict(acquisition_mode="unknown")])
+def test_single_point_validates_voltage_count_and_mode(changes):
+    value = settings(acquisition_mode="single_point")
+    value.data.update(changes)
+    with pytest.raises(ValueError):
+        value.validate(simulated=True)
+
+
+def test_existing_settings_decode_as_sweep_without_single_point_fields():
+    value = settings()
+    original = {key: item for key, item in value.data.items()
+                if key not in ("acquisition_mode", "test_bias_v", "test_captures")}
+    restored = LangmuirSettings.decode(json.dumps(original))
+    assert restored.data["acquisition_mode"] == "sweep"
+    assert restored.bias_voltages() == value.bias_voltages()
+    assert restored.captures_per_point == value.captures_per_point
+
+
 @pytest.mark.parametrize("changes", [dict(bias_step_v=0), dict(bias_step_v=-1),
     dict(bias_start_v=-201), dict(current_channel=1, voltage_channel=1),
     dict(sense_resistance_ohm=0), dict(current_sign=0), dict(captures_per_bias=0),
@@ -154,6 +186,21 @@ def test_complete_sweep_preserves_every_channel_and_shot():
     assert sweep.snapshot()["captured"] == 9
     assert [(meta["bias_v"], batch.count) for batch, meta in recorder.batches] == [(-1,3),(0,3),(1,3)]
     assert all(set(batch.channels) == {1,2} for batch, _ in recorder.batches)
+    assert sweep.snapshot()["output_off_confirmed"]
+    wait(sweep.cleanup(state))
+    assert recorder.closed and recorder.result[0] == "completed"
+
+
+def test_single_point_captures_exact_count_and_keeps_existing_transfer_batches():
+    sweep, state, recorder, _bias = fixture(settings(
+        acquisition_mode="single_point", test_bias_v=-17.5, test_captures=503))
+    wait(sweep.prepare(state))
+    wait(sweep.start(state))
+    sweep._worker.join(3)
+    assert sweep.completed_run(state)[0]
+    assert sweep.snapshot()["captured"] == sweep.snapshot()["requested"] == 503
+    assert [(meta["bias_v"], meta["shot_start"], batch.count) for batch, meta in recorder.batches] == [
+        (-17.5, 0, 500), (-17.5, 500, 3)]
     assert sweep.snapshot()["output_off_confirmed"]
     wait(sweep.cleanup(state))
     assert recorder.closed and recorder.result[0] == "completed"

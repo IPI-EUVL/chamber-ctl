@@ -7,6 +7,7 @@ import time
 from euv_acquisition.waveforms import WaveformCaptureError
 
 from chamber_ctl.data.langmuir import LangmuirRecorder
+from chamber_ctl.data.langmuir_preview import build_langmuir_preview
 from chamber_ctl.langmuir import LangmuirSettings
 from chamber_ctl.langmuir_bias import BiasSettings
 from chamber_ctl.subsystems.source_session import _Task
@@ -14,11 +15,15 @@ from chamber_ctl.subsystems.source_session import _Task
 
 class LangmuirSweep:
     def __init__(self, data_path, bias_factory, capture_factory, *, simulated=False,
-                 recorder_factory=LangmuirRecorder, publish=None, log=None):
+                 recorder_factory=LangmuirRecorder, publish=None, preview=None, log=None):
         self.data_path = data_path
         self.bias_factory, self.capture_factory = bias_factory, capture_factory
         self.recorder_factory, self.simulated = recorder_factory, simulated
         self.publish, self.log = publish or (lambda value: None), log or (lambda text, **kw: None)
+        self.preview = preview
+        self._preview_lock = threading.Lock()
+        self._preview_pending = self._preview_worker = None
+        self._preview_closed = False
         self._lock, self._operations = threading.RLock(), threading.Lock()
         self._cancel = threading.Event()
         self._worker = None
@@ -50,6 +55,53 @@ class LangmuirSweep:
         except Exception:
             pass  # Reporting must not prevent waveform persistence or bias OFF.
 
+    def _queue_preview(self, batch, metadata, total_count):
+        if self.preview is None or not batch.count:
+            return
+        try:
+            # Copy only the bounded display selection, so a slow DDS publisher
+            # cannot retain a full raw acquisition while the next point runs.
+            preview = build_langmuir_preview(batch, run_id=self.snapshot()["run_id"],
+                settings=self.settings, total_count=total_count,
+                **{key: metadata[key] for key in ("bias_index", "bias_v", "shot_start")})
+            with self._preview_lock:
+                if self._preview_closed:
+                    return
+                # Keep at most one waiting preview. A slow GUI or DDS connection
+                # must not delay raw persistence, remote ACK, or bias shutdown.
+                self._preview_pending = preview
+                if self._preview_worker is None:
+                    self._preview_worker = threading.Thread(target=self._send_previews, name="Langmuir display preview", daemon=True)
+                    self._preview_worker.start()
+        except Exception as exc:
+            self._log(f"Could not queue Langmuir preview: {exc}", level="WARNING")
+
+    def _send_previews(self):
+        while True:
+            with self._preview_lock:
+                pending, self._preview_pending = self._preview_pending, None
+                if pending is None or self._preview_closed:
+                    self._preview_worker = None
+                    return
+            try:
+                if self.snapshot()["run_id"] == pending.metadata["run_id"] and not self._preview_closed:
+                    self.preview(pending)
+            except Exception as exc:
+                self._log(f"Could not publish Langmuir preview: {exc}", level="WARNING")
+
+    def close_preview(self):
+        with self._preview_lock:
+            self._preview_closed = True
+            self._preview_pending = None
+
+    def _drain_preview(self):
+        with self._preview_lock:
+            worker = self._preview_worker
+        if worker is not None:
+            worker.join(.25)
+            if worker.is_alive():
+                self._log("Langmuir preview publication is delayed; saved waveforms are complete.", level="WARNING")
+
     def _submit(self, name, work):
         task = _Task(name, work)
         def perform():
@@ -73,10 +125,12 @@ class LangmuirSweep:
                 raise RuntimeError("Previous Langmuir cleanup has not completed; use recovery first.")
             self.settings = LangmuirSettings.decode(run.get_settings().encode()).validate(simulated=self.simulated)
             self._cancel.clear()
+            with self._preview_lock:
+                self._preview_pending = None
             self.finished, self.error = False, None
             values = self.settings.bias_voltages()
             self._update(state="preparing", run_id=str(run.get_uuid()), captured=0,
-                requested=len(values) * self.settings.data["captures_per_bias"], bias_index=0,
+                requested=len(values) * self.settings.captures_per_point, bias_index=0,
                 bias_total=len(values), reason="Opening acquisition and bias instruments.", recovery_required=False)
             self.recorder = self.recorder_factory(self.data_path, run.get_uuid(), self.settings)
             self.capture = self.capture_factory(self.settings)
@@ -111,7 +165,7 @@ class LangmuirSweep:
 
     def _acquire(self):
         try:
-            count = self.settings.data["captures_per_bias"]
+            count = self.settings.captures_per_point
             for index, voltage in enumerate(self.settings.bias_voltages()):
                 if self._cancel.is_set():
                     break
@@ -146,6 +200,11 @@ class LangmuirSweep:
                             raise RuntimeError(f"Incomplete waveform batch: expected {requested}, saved {batch.count}.")
                     if failure is not None and not self._cancel.is_set():
                         raise failure
+                    if batch is not None and start + batch.count == count and failure is None:
+                        # Publish only complete points, after every raw batch
+                        # was persisted and its remote spool acknowledged.
+                        self._queue_preview(batch, metadata, count)
+                    batch = None
                     if self._cancel.is_set():
                         break
             self.finished = not self._cancel.is_set()
@@ -163,6 +222,9 @@ class LangmuirSweep:
                 except Exception as exc:
                     self.error = (self.error + "; " if self.error else "") + f"Bias OFF unconfirmed: {exc}"
                     self._update(state="failed", reason=self.error, recovery_required=True)
+            # Allow the last completed point to reach the GUI before cleanup,
+            # without allowing display transport to delay bias OFF or recovery.
+            self._drain_preview()
 
     def request_stop(self):
         self._cancel.set()

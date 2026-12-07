@@ -35,6 +35,7 @@ class LangmuirController(ExperimentController):
         self._bound = False
         self._binding = False
         self._progress = None
+        self._preview = None
         self._control = None
         self._recovering = False
         self._recovery_lock = threading.Lock()
@@ -46,7 +47,7 @@ class LangmuirController(ExperimentController):
             SimulatedBiasProvider if simulated else Keithley2450BiasProvider,
             (lambda settings: SimulatedWaveformSource(settings.capture_config())) if simulated else
             (lambda settings: OwnedWaveformSource(self.get_subsystem(), settings)),
-            simulated=simulated, publish=self._publish, log=self._log)
+            simulated=simulated, publish=self._publish, preview=self._publish_preview, log=self._log)
         self.register_experiment_settings_type(SimulatedLangmuirSettings if simulated else LangmuirSettings)
         self.add_procedure_resource(uuids.UUID_LANGMUIR_CONTROLLER, b"control")
         self.set_lifecycle_hooks(before_prepare=self._prepare, after_start=self._start,
@@ -65,6 +66,10 @@ class LangmuirController(ExperimentController):
             # The status KV retains complete progress and reasons; the standard
             # summary also makes failures visible in the central status panel.
             handle.put_status_item(subsystem.StatusItem(severity, 0, value["reason"]))
+
+    def _publish_preview(self, preview):
+        if self._preview is not None and preview.metadata["run_id"] == self.sweep.snapshot()["run_id"]:
+            self._preview.value = preview.encode()
 
     def bind(self):
         handle = self.get_subsystem()
@@ -85,6 +90,8 @@ class LangmuirController(ExperimentController):
         resource.on_recover(lambda _action, request: self._confirm_recovery(request))
         self._progress = handle.get_kv_property(b"langmuir_status", False, True, True)
         self._progress.set_type(types.ByteTypeSpecifier())
+        self._preview = handle.get_kv_property(b"langmuir_preview", False, True, True)
+        self._preview.set_type(types.ByteTypeSpecifier())
         handle.add_event_handler(b"recover_langmuir").on_called(lambda _sender, _payload, request: self._recover(request))
         handle.add_event_handler(b"discover_langmuir_instruments").on_called(self._discover_instruments)
         self._binding = True
@@ -252,6 +259,7 @@ class LangmuirController(ExperimentController):
         task = _Task("Close Langmuir controller", None)
         def close():
             errors = []
+            self.sweep.close_preview()
             for factory in (lambda: self._cleanup(None), self.source.close):
                 try:
                     self._wait(factory(), timeout=40.0)
