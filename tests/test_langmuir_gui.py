@@ -15,6 +15,7 @@ from chamber_ctl.gui.langmuir import (
     LangmuirControllerGUI,
     LangmuirPresets,
     LangmuirStatusInterface,
+    langmuir_intensity_metric,
     langmuir_status_text,
     settings_from_fields,
     waveform_storage_text,
@@ -171,6 +172,80 @@ def test_pressure_and_intensity_status_do_not_present_stale_pressure_as_live():
     state["pressure"]["fresh"] = False
     assert "Pressure N/A" in langmuir_status_text(state)
     assert "750.062" not in langmuir_status_text(state)
+
+
+def live_intensity_snapshot(rate=.04):
+    return dict(connected=True, state="capturing", run_id="lp-run",
+        intensity=dict(session_id="photodiode-session", state="running"),
+        intensity_live=dict(connected=True, state="diagnostic_running", run_id="lp-run",
+            session_id="photodiode-session", diagnostic_dose_calibrated=True,
+            dose_rate_mj_cm2_s=rate, dose_rate_window_seconds=.5,
+            last_pulse_age_seconds=.02, status_age_seconds=.03))
+
+
+@pytest.mark.parametrize("rate,per_minute", [(.04, "2.400"), (3.5 / 60, "3.500"), (0., "0.000")])
+def test_live_intensity_shows_consistent_minute_and_second_units(rate, per_minute):
+    primary, detail = langmuir_intensity_metric(live_intensity_snapshot(rate))
+    assert primary == f"{per_minute} mJ/cm²/min"
+    assert f"{rate:.5g} mJ/cm²/s" in detail
+    assert "500 ms rolling" in detail and "live photodiode rate" in detail
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("connected", False, "unavailable or stale"),
+    ("run_id", None, "this run's"),
+    ("run_id", "manual-run", "this run's"),
+    ("session_id", "previous-session", "this run's"),
+    ("state", "diagnostic_finalizing", "not running"),
+    ("diagnostic_dose_calibrated", False, "Uncalibrated"),
+    ("status_age_seconds", 6., "fresh"),
+    ("status_age_seconds", .49, "fresh"),
+    ("last_pulse_age_seconds", .6, "fresh"),
+    ("last_pulse_age_seconds", None, "fresh"),
+    ("dose_rate_window_seconds", 0., "fresh"),
+    ("dose_rate_mj_cm2_s", None, "valid calibrated"),
+    ("dose_rate_mj_cm2_s", True, "valid calibrated"),
+    ("dose_rate_mj_cm2_s", float("nan"), "valid calibrated"),
+    ("dose_rate_mj_cm2_s", float("inf"), "valid calibrated"),
+    ("dose_rate_mj_cm2_s", 1e308, "valid calibrated"),
+    ("dose_rate_mj_cm2_s", -1., "valid calibrated"),
+])
+def test_live_intensity_rejects_unrelated_or_invalid_values(field, value, reason):
+    snapshot = live_intensity_snapshot()
+    snapshot["intensity_live"][field] = value
+    primary, detail = langmuir_intensity_metric(snapshot)
+    assert primary == "N/A" and reason in detail
+
+
+@pytest.mark.parametrize("state", ["idle", "completed", "failed", "cancelled", "captured"])
+def test_finished_lp_run_does_not_display_an_old_intensity_as_live(state):
+    snapshot = live_intensity_snapshot()
+    snapshot["state"] = state
+    assert langmuir_intensity_metric(snapshot) == ("N/A", "No active Langmuir acquisition")
+    snapshot["state"], snapshot["connected"] = "capturing", False
+    assert "unavailable or status stale" in langmuir_intensity_metric(snapshot)[1]
+
+
+def test_live_intensity_metric_is_next_to_preview_and_independent_of_held_trace(gui):
+    app, root, _, status = gui
+    status.value.update(live_intensity_snapshot())
+    app._tick()
+    app._notebook.select(app._live)
+    root.geometry("900x760")
+    root.deiconify()
+    root.update()
+    assert app._intensity_rate_label["text"] == "2.400 mJ/cm²/min"
+    assert "0.04 mJ/cm²/s" in app._intensity_rate_detail["text"]
+    assert app._intensity_rate_label.winfo_rooty() < app._live._selector.winfo_rooty()
+    assert app._live._latest is None
+    status.value["intensity_live"]["dose_rate_mj_cm2_s"] = 3.5 / 60
+    app._tick()
+    assert app._intensity_rate_label["text"] == "3.500 mJ/cm²/min"
+    assert app._live._latest is None
+    status.value["intensity_live"]["state"] = "diagnostic_finalizing"
+    app._tick()
+    assert app._intensity_rate_label["text"] == "N/A"
+    root.withdraw()
 
 
 def test_intensity_mode_choices_preserve_optional_single_point_recording():
@@ -544,6 +619,32 @@ def test_intensity_source_uses_configured_identity_and_expires():
     assert interface.snapshot()["intensity_source"] is None
     interface._receive_acquisition(b"invalid")
     assert interface.snapshot()["intensity_source"] is None
+
+
+def test_acquisition_readout_tracks_payload_age_and_transport_disconnect(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    interface = object.__new__(LangmuirStatusInterface)
+    interface._lock = threading.Lock()
+    interface._snapshot, interface._received = {}, 0.
+    now, ready = [100.], [True]
+    monkeypatch.setattr("chamber_ctl.gui.langmuir.time.monotonic", lambda: now[0])
+    interface._client = SimpleNamespace(is_ready=lambda: ready[0])
+    snapshot = live_intensity_snapshot()
+    interface._receive(json.dumps(snapshot).encode())
+    live = snapshot["intensity_live"]
+    interface._receive_acquisition(json.dumps(live).encode())
+    now[0] += .2
+    result = interface.snapshot()
+    assert result["intensity_live"]["status_age_seconds"] == pytest.approx(.2)
+    assert langmuir_intensity_metric(result)[0] == "2.400 mJ/cm²/min"
+    ready[0] = False
+    result = interface.snapshot()
+    assert not result["connected"] and not result["intensity_live"]["connected"]
+    assert langmuir_intensity_metric(result)[0] == "N/A"
+    ready[0] = True
+    interface._receive_acquisition(b"not json")
+    assert interface.snapshot()["intensity_live"] is None
 
 
 def hardware_discovery(gui, kind="scope"):

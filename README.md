@@ -926,6 +926,11 @@ The display identifies the channel used for derived current/voltage and reports
 its minimum, maximum, and peak-to-peak values. Constant displayed samples produce
 a channel/range warning. Check the selected channels against the actual wiring;
 the GUI does not infer or change wiring from a probe's attenuation readback.
+Beside the trace controls, **Live EUV intensity** shows the current photodiode
+dose rate in mJ/cm²/min, with mJ/cm²/s and the rolling window underneath. This
+reading updates independently of the held waveform and is not a bias-point
+average. It shows N/A for missing calibration, stale readings, stopped capture,
+or an acquisition belonging to another run.
 
 The **EUV intensity and pressure** section controls simultaneous photodiode
 recording. **Full sweeps only** is the default; **Sweeps and single-point tests**

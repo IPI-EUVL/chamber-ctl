@@ -131,6 +131,39 @@ def langmuir_status_text(snapshot: dict) -> str:
     return "  |  ".join(parts)
 
 
+def langmuir_intensity_metric(snapshot: dict) -> tuple[str, str]:
+    """Display the current run's photodiode rate independently of held LP traces."""
+    if not snapshot.get("connected"):
+        return "N/A", "Langmuir controller unavailable or status stale"
+    if snapshot.get("state") not in ("preparing", "prepared", "settling", "capturing"):
+        return "N/A", "No active Langmuir acquisition"
+    live, intensity = snapshot.get("intensity_live"), snapshot.get("intensity")
+    if not isinstance(live, dict) or not live.get("connected"):
+        return "N/A", "EUV acquisition status unavailable or stale"
+    if (not snapshot.get("run_id") or live.get("run_id") != snapshot["run_id"]
+            or not isinstance(intensity, dict) or not intensity.get("session_id")
+            or live.get("session_id") != intensity["session_id"]):
+        return "N/A", "Waiting for this run's EUV acquisition session"
+    if live.get("state") != "diagnostic_running":
+        return "N/A", "EUV recording is not running"
+    if live.get("diagnostic_dose_calibrated") is not True:
+        return "N/A", "Uncalibrated photodiode recording; raw integrals are saved"
+
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    age, pulse_age = live.get("status_age_seconds"), live.get("last_pulse_age_seconds")
+    window = live.get("dose_rate_window_seconds", .5)
+    if (not number(age) or age < 0 or age >= 5 or not number(pulse_age) or pulse_age < 0
+            or not number(window) or window <= 0 or age + pulse_age > window):
+        return "N/A", "Waiting for fresh photodiode pulses"
+    rate = live.get("dose_rate_mj_cm2_s")
+    if not number(rate) or rate < 0 or not math.isfinite(rate * 60):
+        return "N/A", "Waiting for a valid calibrated dose rate"
+    return (f"{rate * 60:.3f} mJ/cm²/min",
+            f"{rate:.5g} mJ/cm²/s · {window * 1000:g} ms rolling · live photodiode rate")
+
+
 def waveform_storage_text(settings: LangmuirSettings) -> str:
     config = settings.capture_config()
     captures = len(settings.bias_voltages()) * settings.waveforms_per_point
@@ -155,6 +188,7 @@ class LangmuirStatusInterface:
         self._snapshot = {}
         self._received = 0.0
         self._intensity_source, self._intensity_received = None, 0.0
+        self._intensity_live = None
         self._previews = deque(maxlen=1)
         self._preview_latest = None
         self._preview_runs = set()
@@ -207,10 +241,16 @@ class LangmuirStatusInterface:
 
     def snapshot(self):
         with self._lock:
-            return {**self._snapshot, "connected": bool(self._received)
-                    and time.monotonic() - self._received < 5.0,
+            now = time.monotonic()
+            ready = getattr(getattr(self, "_client", None), "is_ready", lambda: True)()
+            age = now - getattr(self, "_intensity_received", 0.0)
+            live = getattr(self, "_intensity_live", None)
+            return {**self._snapshot, "connected": ready and bool(self._received)
+                    and now - self._received < 5.0,
                     "intensity_source": getattr(self, "_intensity_source", None)
-                    if time.monotonic() - getattr(self, "_intensity_received", 0.0) < 5.0 else None}
+                    if ready and age < 5.0 else None,
+                    "intensity_live": None if live is None else dict(live,
+                        status_age_seconds=age, connected=ready and 0 <= age < 5.0)}
 
     def _receive_acquisition(self, value):
         try:
@@ -219,9 +259,10 @@ class LangmuirStatusInterface:
             source = dict(source_kind=kind, source_id=identity) if (
                 isinstance(kind, str) and kind.strip() and isinstance(identity, str) and identity.strip()) else None
         except (TypeError, ValueError, AttributeError):
-            source = None
+            source = status = None
         with self._lock:
             self._intensity_source, self._intensity_received = source, time.monotonic()
+            self._intensity_live = status
 
     def _receive_preview(self, value):
         try:
@@ -386,6 +427,12 @@ class LangmuirControllerGUI:
         self._notebook.add(scroll, text="Settings")
         self._live = LangmuirPhosphor(self._notebook)
         self._notebook.add(self._live, text="Live waveforms")
+        intensity = ttk.LabelFrame(self._live, text="Live EUV intensity", padding=(8, 4))
+        intensity.pack(fill=tk.X, pady=(4, 3), before=self._live.winfo_children()[0])
+        self._intensity_rate_label = ttk.Label(intensity, text="N/A", font=("Segoe UI", 16, "bold"))
+        self._intensity_rate_label.pack(anchor=tk.W)
+        self._intensity_rate_detail = ttk.Label(intensity, text="Waiting for EUV acquisition")
+        self._intensity_rate_detail.pack(anchor=tk.W)
         scroll.columnconfigure(0, weight=1)
         scroll.rowconfigure(0, weight=1)
         background = ttk.Style(self._root).lookup("TFrame", "background") or "#f0f0f0"
@@ -847,6 +894,9 @@ class LangmuirControllerGUI:
                 run_id, code, reason = stopped
                 self._show_message(f"Run {run_id}: {code} — {reason}")
             self._status_label.configure(text=langmuir_status_text(self._snapshot))
+            rate, detail = langmuir_intensity_metric(self._snapshot)
+            self._intensity_rate_label.configure(text=rate)
+            self._intensity_rate_detail.configure(text=detail)
             self._update_intensity_note()
             reason = self._snapshot.get("reason")
             run_id = self._snapshot.get("run_id")
