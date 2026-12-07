@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 import uuid
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Callable
 
 from ipi_ecs.core import daemon, tcp
@@ -104,12 +104,15 @@ class VacuumControllerSubsystem:
         self._alarm = alarm_tone_factory()
         self._alarm_monitor = AlarmMonitor(timeout_s=max(5.0, self._config.stale_after_s))
         self._alarm_monitor.start()
+        self._log_lock = threading.Lock()
+        self._logged_states = {}
 
         c_uuid = uuid.uuid4()
         self._logger_sock = tcp.TCPClientSocket()
         self._logger_sock.connect(("127.0.0.1", 11751))
         self._logger_sock.start()
         self._logger = LogClient(self._logger_sock, origin_uuid=c_uuid)
+        self._log_configuration()
         self._client = client.DDSClient(c_uuid, logger=self._logger)
         self._remove_connection_listener = self._client.add_connection_epoch_listener(
             self._on_source_connection, replay_current=True)
@@ -120,8 +123,82 @@ class VacuumControllerSubsystem:
         self._daemon.add(self._settings_worker)
         self._daemon.start()
 
-    def _log(self, message, level="INFO"):
-        self._logger.log(message, level=level, l_type="SW", subsystem="Vacuum Controller")
+    def _log(self, message, level="INFO", **data):
+        try:
+            with self._log_lock:
+                self._logger.log(message, level=level, l_type="SW", subsystem="Vacuum Controller", **data)
+            return True
+        except Exception:
+            # A stopped logger or failed serialization must never interrupt a
+            # gas command, its confirmation, or the control watchdog.
+            return False
+
+    def _log_command_result(self, action, ok, message, **data):
+        self._log(f"Vacuum {action} {'completed' if ok else 'failed'}: {message}",
+                  "INFO" if ok else "WARNING", event="vacuum_command_result",
+                  action=action, ok=bool(ok), **data)
+
+    def _log_configuration(self):
+        self._log("Vacuum controller starting; gas permission is OFF", event="vacuum_started",
+                  backend=self._snapshot.backend, configuration=asdict(self._config))
+        if self._snapshot.backend == "hardware":
+            for channel in self._config.mfcs:
+                missing = [name for name in ("measurement_units", "frame_setpoint_units")
+                           if getattr(channel, name) is None]
+                if missing:
+                    self._log(f"Vacuum {channel.channel_id}: ordinary-frame units are unset "
+                              f"({', '.join(missing)}); legacy manual readback assumes {channel.units}. "
+                              "Set these fields to the instrument's actual serial-frame units; PID is unavailable.",
+                              "WARNING", event="vacuum_configuration_warning", channel_id=channel.channel_id,
+                              command_units=channel.units, missing_settings=missing)
+
+    def _log_transition(self, key, signature, message, level="INFO", *, throttle=False, **data):
+        previous = self._logged_states.get(key)
+        now = time.monotonic()
+        if previous is not None:
+            old_signature, old_level, timestamp = previous
+            if old_signature == signature:
+                return
+            # Changing numeric error detail must not become one log per poll.
+            # Recovery (a severity change) is always immediate.
+            if throttle and old_level == level and now - timestamp < 5:
+                return
+        if self._log(message, level, **data):
+            self._logged_states[key] = (signature, level, now)
+
+    def _log_state(self, state):
+        # Called only by the publisher: no measured values/heartbeat sequences
+        # participate in the change keys, and PID updates are not command logs.
+        if not hasattr(self, "_logged_states"):
+            self._logged_states = {}
+        for kind in ("gauges", "mfcs"):
+            for channel in state[kind]:
+                error = channel.get("error")
+                healthy = bool(channel["connected"] and not error)
+                signature = (channel["connected"], error, channel.get("writes_enabled"), channel.get("pid_ready"))
+                self._log_transition((kind, channel["channel_id"]), signature,
+                    f"Vacuum {channel['channel_id']} {'available' if healthy else 'unavailable'}"
+                    + (f": {error}" if error else ""),
+                    "INFO" if healthy else "WARNING", throttle=not healthy,
+                    event="vacuum_channel_state", channel_kind=kind, **channel)
+        control = state["control"]
+        faults = tuple(dict.fromkeys(control.get("faults", ())))
+        alarms = tuple(dict.fromkeys(control.get("alarms", ())))
+        level = "ERROR" if faults else "WARNING" if alarms else "INFO"
+        self._log_transition("faults", (faults, alarms),
+            "Vacuum faults: " + "; ".join(faults or alarms) if faults or alarms else "Vacuum faults cleared",
+            level, throttle=bool(faults or alarms), event="vacuum_fault_state",
+            faults=list(faults), alarms=list(alarms),
+            controller_fault=control.get("controller_fault"),
+            pressure_mtorr=control.get("pressure_mtorr"), flow_sccm=control.get("flow_sccm"))
+        fields = ("configured", "mode", "enabled", "gas_flow_enabled", "gas_stop_pending", "gas_stop_confirmed",
+                  "shutdown_requested", "shutdown_request_id", "source_state", "controller_fault_latched")
+        summary = {key: control.get(key) for key in fields}
+        signature = tuple(summary.values())
+        self._log_transition("control", signature,
+            f"Vacuum state: {summary['mode']}; gas {'enabled' if summary['gas_flow_enabled'] else 'OFF'}; "
+            f"zero confirmed={summary['gas_stop_confirmed']}; source shutdown requested={summary['shutdown_requested']}",
+            event="vacuum_control_state", **summary)
 
     def handle_exception(self, exc):
         self._log("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)), level="ERROR")
@@ -185,11 +262,15 @@ class VacuumControllerSubsystem:
                     raise ValueError("Vacuum controller command queue is busy")
                 self._queue.put(("setpoint", command, handle))
         except (TypeError, ValueError, UnicodeError) as exc:
+            self._log_command_result("setpoint", False, str(exc), phase="admission")
             self._respond(handle, False, str(exc))
 
     def _execute_setpoint(self, command, handle):
+        channel_id, value, gas_generation = command
+        configured = next((item for item in self._config.mfcs if item.channel_id == channel_id), None)
+        log_data = dict(channel_id=channel_id, requested_value=value,
+                        units=configured.units if configured else None, gas_generation=gas_generation)
         try:
-            channel_id, value, gas_generation = command
             if value > 0 and not self._gas.allows_positive(gas_generation):
                 raise ValueError("Enable gas flow and submit a fresh setpoint; gas permission is disabled or changed")
             pressure = getattr(self, "_pressure", None)
@@ -212,16 +293,20 @@ class VacuumControllerSubsystem:
             context.begin()
             ok, message = self._provider.set_mfc_setpoint(channel_id, value, expected_generation=gas_generation)
             self._snapshot = self._provider.get_hardware_status()
+            self._log_command_result("setpoint", ok, message, **log_data)
             self._respond(handle, ok, message)
         except Exception as exc:
+            self._log_command_result("setpoint", False, str(exc), **log_data)
             self._respond(handle, False, str(exc))
 
     def _on_pressure_command(self, _requester, payload, handle):
+        action = "pressure_control"
         try:
             data = json.loads(bytes(payload).decode() if not isinstance(payload, str) else payload)
             if not isinstance(data, dict) or data.get("action") not in {
                     "configure", "enable", "disable", "gas_enable", "gas_disable", "clear_fault"}:
                 raise ValueError("Unknown pressure control action")
+            action = data["action"]
             expected = {"action", "settings"} if data["action"] == "configure" else \
                 {"action", "gas_generation"} if data["action"] in {"enable", "gas_enable"} else {"action"}
             if set(data) != expected:
@@ -247,6 +332,7 @@ class VacuumControllerSubsystem:
                     raise ValueError("Vacuum controller unavailable or busy")
                 self._queue.put(("pressure", data, handle))
         except Exception as exc:
+            self._log_command_result(action, False, str(exc), phase="admission")
             self._respond(handle, False, str(exc))
 
     def _on_source_state(self, payload):
@@ -264,12 +350,12 @@ class VacuumControllerSubsystem:
             self._pressure.source.invalidate(connected=event.ready)
 
     def _execute_pressure(self, command, handle):
+        action = command["action"]
         try:
             context = handle.get_context()
             if context is None:
                 raise ValueError("A vacuum control claim is required")
             context.begin()
-            action = command["action"]
             if action == "configure":
                 if self._settings_pending:
                     raise ValueError("Pressure settings are still being saved")
@@ -300,8 +386,10 @@ class VacuumControllerSubsystem:
                 raise ValueError("Start regulation was superseded by Gas OFF")
             if action == "gas_enable" and not self._gas.enabled:
                 raise ValueError("Enable gas flow was superseded by Gas OFF")
+            self._log_command_result(action, True, message)
             self._respond(handle, True, message)
         except Exception as exc:
+            self._log_command_result(action, False, str(exc))
             self._respond(handle, False, str(exc))
 
     def _clear_control_fault(self):
@@ -331,9 +419,13 @@ class VacuumControllerSubsystem:
                 try:
                     self._settings_store.save(settings)
                     self._settings_error = None
+                    self._log_command_result("configure", True, "Pressure settings applied and saved",
+                                             settings=settings.to_dict())
                     self._respond(handle, True, "Pressure settings applied and saved")
                 except Exception as exc:
                     self._settings_error = f"Pressure settings applied but NOT saved: {exc}"
+                    self._log_command_result("configure", False, self._settings_error,
+                                             settings=settings.to_dict())
                     self._respond(handle, False, self._settings_error)
                 finally:
                     self._settings_pending = False
@@ -396,6 +488,8 @@ class VacuumControllerSubsystem:
         message = "Gas OFF: all MFC zero setpoints confirmed; regulation disabled" if confirmed else \
             "Gas commands inhibited and regulation disabled; zero setpoint NOT confirmed for every MFC"
         for handle in handles:
+            self._log_command_result("gas_disable", confirmed, message,
+                                     gas_faults=self._gas.state()["gas_faults"])
             self._respond(handle, confirmed, message)
 
     def _refresh(self):
@@ -538,6 +632,7 @@ class VacuumControllerSubsystem:
         audio_mode = alarm_audio_mode(alarm, control=control)
         self._alarm.set_mode(audio_mode)
         state["control"] = control
+        self._log_state(state)
         if self._publisher is not None:
             self._publisher.value = json.dumps(state, allow_nan=False).encode("utf-8")
         channels = state["gauges"] + state["mfcs"]

@@ -701,7 +701,9 @@ class VacuumControlGUI:
             row.button.configure(state=tk.NORMAL if enabled else tk.DISABLED, text="Applying…" if pending else "Apply")
             status = format_channel_status(channel, fresh=fresh, now=time.time())
             if channel.get("writes_enabled") is not True:
-                status += " · writes disabled in configuration"
+                # This is effective availability, including failed readbacks;
+                # any configuration-specific reason comes from channel.error.
+                status += " · writes unavailable"
             if flow_value_sccm(channel, "full_scale") is None:
                 status += " · SCCM conversion unavailable; verify flow units and range"
             if blocked:

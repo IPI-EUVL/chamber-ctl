@@ -680,6 +680,48 @@ def test_physical_pid_needs_commissioned_frame_units_but_manual_remains_compatib
     assert ready.setpoint == 1
 
 
+def test_unset_frame_units_hide_at_zero_but_explain_nonzero_comparison_failure():
+    device = MixedUnitAlicat(12, "limits_first")
+    device.setpoint_sccm = 0
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.start()
+    assert instance.refresh_hardware_status().mfcs[0].connected
+    ok, message = instance.set_mfc_setpoint("hydrogen", 0.01)
+    assert not ok
+    assert device.setpoint_sccm == 10  # The write succeeded; independent validation failed.
+    assert "LS=0.01 SLPM" in message
+    assert "ordinary field 5=10.0" in message and "-> 10 SLPM" in message
+    assert "frame_setpoint_units is unset" in message
+    assert "Check frame_setpoint_units and setpoint_index" in message
+    assert repr(b"A 10.0 10.0 12 SCCM\r") in message
+    assert repr(b"A 14.7 25 0 900 10.0 H2\r") in message
+    assert serial.writes.count(b"ALS 0.01 7\r") == 1
+
+    # Explicitly declaring the ordinary-frame units fixes the comparison.
+    configured = mfc_config(measurement_units="SCCM", frame_setpoint_units="SCCM")
+    corrected, _, _, _, _ = provider(alicat=device)
+    corrected.config = replace(corrected.config, mfcs=(configured,))
+    corrected.start()
+    state = corrected.refresh_hardware_status().mfcs[0]
+    assert state.connected and state.pid_ready
+    assert state.setpoint == 0.01 and state.measured_flow == 0.9
+    assert corrected.set_mfc_setpoint("hydrogen", 0.01)[0]
+
+
+def test_genuine_frame_disagreement_reports_declared_units_and_values():
+    device = Alicat()
+    device.setpoint = 1
+    device.override["A"] = b"A 14.7 25 0 900 2000 H2\r"
+    instance, _, _, _, _ = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(mfc_config(
+        measurement_units="SCCM", frame_setpoint_units="SCCM"),))
+    instance.start()
+    state = instance.refresh_hardware_status().mfcs[0]
+    assert not state.connected
+    assert "LS=1 SLPM" in state.error and "2000 (SCCM) -> 2 SLPM" in state.error
+    assert "assumed" not in state.error
+
+
 def test_incomplete_unit_commissioning_and_stale_readings_cannot_enable_pid():
     instance, clock, _, _, _ = provider()
     instance.config = replace(instance.config, mfcs=(mfc_config(measurement_units="SLPM"),))

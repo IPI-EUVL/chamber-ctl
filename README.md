@@ -252,6 +252,15 @@ units still come from the separate commissioned fields above. Invalid replies
 identify the operation, configured/reported units, and raw response. Hardware
 JSON changes take effect when Vacuum Controller restarts.
 
+An ordinary frame reported in SCCM needs `measurement_units: "SCCM"` and
+`frame_setpoint_units: "SCCM"`, even when command units remain `SLPM` / `7`.
+A null field preserves the legacy assumption that its units equal the command
+units; it does not discover units from the device. That assumption can appear
+correct at zero and fail at every nonzero setpoint. Startup logs warn about these
+unset fields, and comparison errors include the LS value, raw ordinary-frame
+setpoint, configured conversion, and both replies. Explicit frame units are also
+required before physical pressure regulation can report ready.
+
 The protocol reference is Alicat's [Serial Primer](https://documents.alicat.com/Alicat-Serial-Primer.pdf).
 Read-only commissioning queries for firmware 10v02 are `NLR`, `NLS`,
 `NFPF 5 12` (mass-flow full scale in sccm), and multiline `N??D*` (ordinary-frame
@@ -280,6 +289,14 @@ the driver does not discard device statuses or cancel overrides automatically.
 The three exchanges use the configured 8N1 serial connection and CR-terminated
 commands. Gas selection, tare, streaming, and device-unit configuration commands
 are not part of this runtime driver.
+
+Vacuum logs use subsystem `Vacuum Controller`. They include startup configuration,
+manual setpoint/pressure-command results, channel faults and recovery, gas-off
+confirmation, and changes to regulation/source-shutdown state. Setpoint records
+include the channel, requested value, and command units. Repeated unchanged
+faults and ordinary polling do not produce repeated records; changing fault
+details are rate-limited while recovery is reported immediately. Logging failure
+does not interrupt a control command or the watchdog.
 
 ### Local and remote audible alarms
 

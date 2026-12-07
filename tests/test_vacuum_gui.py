@@ -188,6 +188,32 @@ def test_slpm_row_readbacks_range_and_requested_entry_use_sccm_without_mutating_
     assert row.entry.text == "36" and row.displayed_text == "35"
 
 
+@pytest.mark.parametrize("connected,error", [
+    (False, "Alicat LS and ordinary-frame setpoints disagree"),
+    (True, "Setpoint writes are disabled until this MFC is commissioned"),
+])
+def test_mfc_status_preserves_actual_write_failure_without_inventing_a_configuration_cause(connected, error):
+    class Widget:
+        def __init__(self):
+            self.options = {}
+        def configure(self, **options):
+            self.options.update(options)
+        def grid_remove(self):
+            pass
+    gui = _gui()
+    channel = _mfc(connected=connected, writes_enabled=False, error=error)
+    row = SimpleNamespace(widgets=(), name=Widget(), gas=Widget(), flow=Widget(), setpoint=Widget(),
+                          range_label=Widget(), button=Widget(), status=Widget(), entry=_Entry(), displayed_text="")
+    gui._VacuumControlGUI__mfc_rows = {"hydrogen": row}
+    gui._VacuumControlGUI__no_mfcs = Widget()
+    gui._VacuumControlGUI__render_mfcs([channel], True)
+    status = row.status.options["text"]
+    assert error in status
+    assert "writes unavailable" in status
+    assert "writes disabled in configuration" not in status
+    assert row.button.options["state"] == vacuum_gui.tk.DISABLED
+
+
 def test_readback_follows_device_but_keeps_focused_or_unsent_edits():
     entry = _Entry()
     displayed = follow_setpoint_readback(entry, "", 2.5)

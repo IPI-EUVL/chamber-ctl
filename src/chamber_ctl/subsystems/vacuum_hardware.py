@@ -93,9 +93,12 @@ def _finite_number(value: str, description: str) -> float:
     return result
 
 
+def _alicat_reply_text(response: bytes) -> str:
+    return repr(response[:160]) + ("..." if len(response) > 160 else "")
+
+
 def _alicat_reply_error(response: bytes, operation: str, message: str) -> VacuumProtocolError:
-    detail = repr(response[:160]) + ("..." if len(response) > 160 else "")
-    return VacuumProtocolError(f"Alicat {operation}: {message}; reply {detail}")
+    return VacuumProtocolError(f"Alicat {operation}: {message}; reply {_alicat_reply_text(response)}")
 
 
 def _alicat_fields(response: bytes, address: str, operation="data frame") -> list[str]:
@@ -413,10 +416,20 @@ class HardwareVacuumProvider(VacuumProvider):
         if config.protocol_mode != "ls" or config.unit_code is None:
             raise VacuumProtocolError("Only explicitly configured Alicat LS profiles are supported")
         limits = _parse_alicat_range(self._mfc_exchange(config, "LR"), config)
-        actual, _ = parse_alicat_setpoint(self._mfc_exchange(config, "LS"), config, operation="LS readback")
-        flow, frame_setpoint, gas = parse_alicat_frame(self._mfc_exchange(config, ""), config)
+        setpoint_reply = self._mfc_exchange(config, "LS")
+        actual, _ = parse_alicat_setpoint(setpoint_reply, config, operation="LS readback")
+        frame_reply = self._mfc_exchange(config, "")
+        flow, frame_setpoint, gas = parse_alicat_frame(frame_reply, config)
         if not self._same_setpoint(actual, frame_setpoint, config):
-            raise VacuumProtocolError("Alicat LS and ordinary-frame setpoints disagree")
+            raw_setpoint = _alicat_fields(frame_reply, config.address)[config.setpoint_index]
+            frame_units = (config.frame_setpoint_units if config.frame_setpoint_units is not None else
+                           f"{config.units} assumed because frame_setpoint_units is unset")
+            raise _alicat_reply_error(frame_reply, "setpoint comparison",
+                "Alicat LS and ordinary-frame setpoints disagree: "
+                f"LS={actual:g} {config.units}; ordinary field {config.setpoint_index}="
+                f"{raw_setpoint} ({frame_units}) -> {frame_setpoint:g} {config.units}. "
+                "Check frame_setpoint_units and setpoint_index in vacuum-settings.json; "
+                f"LS reply {_alicat_reply_text(setpoint_reply)}")
         enabled = bool(
             config.writes_enabled and config.expected_gas
             and gas.casefold() == config.expected_gas.casefold()
@@ -475,17 +488,22 @@ class HardwareVacuumProvider(VacuumProvider):
                 if not lower <= value <= upper:
                     return False, f"MFC reports allowable setpoints {lower:g} to {upper:g} {config.units}"
                 attempted = True
+                acknowledgement = self._mfc_exchange(config, f"LS {value:.12g} {config.unit_code}")
                 actual, requested = parse_alicat_setpoint(
-                    self._mfc_exchange(config, f"LS {value:.12g} {config.unit_code}"), config,
+                    acknowledgement, config,
                     operation="LS command acknowledgment"
                 )
                 if not self._same_setpoint(requested, value, config):
-                    raise VacuumProtocolError("Alicat acknowledgement does not match the requested setpoint")
+                    raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
+                        f"Alicat acknowledgement does not match the requested setpoint: "
+                        f"sent {value:g} {config.units}, acknowledged request {requested:g} {config.units}")
                 if not self._same_setpoint(actual, value, config):
-                    raise VacuumProtocolError(f"Alicat limited the setpoint to {actual:g} {config.units}")
+                    raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
+                        f"Alicat limited the setpoint to {actual:g} {config.units}; requested {value:g} {config.units}")
                 after, _ = self._read_mfc(config)
                 if not self._same_setpoint(after.setpoint, value, config):
-                    raise VacuumProtocolError("Alicat readback does not confirm the requested setpoint")
+                    raise VacuumProtocolError("Alicat readback does not confirm the requested setpoint: "
+                        f"requested {value:g} {config.units}, read back {after.setpoint:g} {config.units}")
                 if not after.writes_enabled:
                     raise VacuumProtocolError(after.error or "MFC configuration changed during the command")
                 with self._lock:
