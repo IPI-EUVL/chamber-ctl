@@ -31,6 +31,22 @@ class VacuumProtocolError(ValueError):
     """A device response cannot be used as a trustworthy observation."""
 
 
+# Alicat Serial Primer Rev. 2, p. 8: statuses may follow the ordinary frame.
+_ALICAT_STATUS_CODES = {
+    "ADC": "internal communication error",
+    "EXH": "exhaust override active",
+    "HLD": "valve hold active",
+    "LCK": "front display locked",
+    "MOV": "mass flow outside measurable range",
+    "OPL": "overpressure limit status",
+    "OVR": "totalizer overflow",
+    "POV": "pressure outside measurable range",
+    "TMF": "totalizer missed flow data",
+    "TOV": "temperature outside measurable range",
+    "VOV": "volumetric flow outside measurable range",
+}
+
+
 def hpt_read_request(address: int, parameter: int = 740) -> bytes:
     """Build a Pfeiffer telegram without writing a gauge parameter."""
     if not 1 <= address <= 255 or not 0 <= parameter <= 999:
@@ -132,6 +148,12 @@ def parse_alicat_frame(response: bytes, config: MFCConfig) -> tuple[float, float
     """Parse only the explicitly configured ordinary-frame profile."""
     fields = _alicat_fields(response, config.address)
     if len(fields) != config.expected_fields:
+        statuses = fields[config.expected_fields:]
+        if statuses and all(code in _ALICAT_STATUS_CODES for code in statuses):
+            detail = ", ".join(f"{code} ({_ALICAT_STATUS_CODES[code]})" for code in statuses)
+            # Preserve rejection of status-bearing frames until their control
+            # policy is explicit. Do not silently discard a valve override.
+            raise _alicat_reply_error(response, "data frame", f"device status: {detail}")
         raise _alicat_reply_error(response, "data frame",
             f"Alicat data frame differs from the configured layout; expected {config.expected_fields} fields")
     flow = _finite_number(fields[config.mass_flow_index], "mass flow")
@@ -149,18 +171,32 @@ def parse_alicat_frame(response: bytes, config: MFCConfig) -> tuple[float, float
 
 
 def _parse_alicat_range(response: bytes, config: MFCConfig) -> tuple[float, float]:
+    """Read LR limits in either the documented or observed firmware layout."""
     fields = _alicat_fields(response, config.address, "LR readback")
     if len(fields) not in (4, 6) or fields[1] != "37":
         raise _alicat_reply_error(response, "LR readback",
             "Alicat must report mass-flow control variable 37 with 4 or 6 fields")
-    _check_units(fields[2], fields[3], config, "LR readback", response)
-    if len(fields) == 6:
-        lower = _flow_value(fields[4], fields[3], config, "LR minimum setpoint")
-        upper = _flow_value(fields[5], fields[3], config, "LR maximum setpoint")
+    if len(fields) == 4:
+        _check_units(fields[2], fields[3], config, "LR readback", response)
+        return 0.0, config.full_scale
+
+    # Serial Primer Rev. 2 (February 2023), p. 15 puts units before limits.
+    # The process MFC instead replies: N 37 +00000 +20000 12 SCCM.
+    # The unit label distinguishes these layouts; numeric limits themselves
+    # can equal unit codes, so they must not be used to guess the ordering.
+    if fields[3].casefold() in ("slpm", "sccm"):
+        code, label, minimum, maximum = fields[2:]
+    else:
+        minimum, maximum, code, label = fields[2:]
+    _check_units(code, label, config, "LR readback", response)
+    try:
+        lower = _flow_value(minimum, label, config, "LR minimum setpoint")
+        upper = _flow_value(maximum, label, config, "LR maximum setpoint")
         if upper <= lower:
             raise VacuumProtocolError("Invalid Alicat setpoint limits")
-        return max(0.0, lower), min(config.full_scale, upper)
-    return 0.0, config.full_scale
+    except VacuumProtocolError as exc:
+        raise _alicat_reply_error(response, "LR readback", str(exc)) from exc
+    return max(0.0, lower), min(config.full_scale, upper)
 
 
 class _SerialBus:

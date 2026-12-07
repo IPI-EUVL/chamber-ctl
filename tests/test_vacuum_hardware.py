@@ -200,6 +200,42 @@ def test_lr_native_units_are_converted_before_clipping_to_configured_range(reply
     assert _parse_alicat_range(reply, mfc_config()) == expected
 
 
+@pytest.mark.parametrize("units,code,full_scale", [("SLPM", 7, 20), ("SCCM", 12, 20000)])
+def test_lr_exact_process_mfc_reply_has_limits_before_units(units, code, full_scale):
+    # Captured from the process MFC, not generated from our parser's assumptions.
+    reply = b"N 37 +00000 +20000 12 SCCM\r"
+    config = mfc_config(address="N", units=units, unit_code=code, full_scale=full_scale)
+    assert _parse_alicat_range(reply, config) == (0, full_scale)
+
+
+@pytest.mark.parametrize("reply,expected", [
+    (b"A 37 +01000 +05000 12 SCCM\r", (1, 5)),
+    (b"A 37 +00000 +30000 12 SCCM\r", (0, 20)),
+    (b"A 37 7 12 12 SCCM\r", (0.007, 0.012)),
+    (b"A 37 -1000 +5000 12 SCCM\r", (0, 5)),
+])
+def test_lr_limits_first_converts_and_caps_without_confusing_limits_with_unit_codes(reply, expected):
+    assert _parse_alicat_range(reply, mfc_config()) == expected
+
+
+@pytest.mark.parametrize("reply", [
+    b"A 37 0 20000 7 SCCM\r",
+    b"A 37 0 20000 42 NCCM\r",
+    b"A 37 nan 20000 12 SCCM\r",
+    b"A 37 0 inf 12 SCCM\r",
+    b"A 37 20000 0 12 SCCM\r",
+    b"A 37 20 20 12 SCCM\r",
+    b"A 37 0 20 12 SCCM extra\r",
+    b"A 34 0 20000 12 SCCM\r",
+    b"B 37 0 20000 12 SCCM\r",
+])
+def test_lr_limits_first_keeps_protocol_and_range_validation(reply):
+    with pytest.raises(VacuumProtocolError) as caught:
+        _parse_alicat_range(reply, mfc_config())
+    assert "LR readback" in str(caught.value)
+    assert repr(reply) in str(caught.value)
+
+
 @pytest.mark.parametrize("reply", [b"A 0 0 7 SCCM\r", b"A 0 0 42 NCCM\r", b"A 0 0 bad SLPM\r"])
 def test_unit_failure_reports_operation_expected_and_received(reply):
     with pytest.raises(VacuumProtocolError) as caught:
@@ -233,6 +269,39 @@ def test_invalid_reply_diagnostic_is_bounded():
     assert len(message) < 400
 
 
+@pytest.mark.parametrize("code,description", [
+    ("ADC", "internal communication error"), ("EXH", "exhaust override"),
+    ("HLD", "valve hold"), ("LCK", "front display locked"),
+    ("MOV", "mass flow outside"), ("OPL", "overpressure limit"),
+    ("OVR", "totalizer overflow"), ("POV", "pressure outside"),
+    ("TMF", "totalizer missed"), ("TOV", "temperature outside"),
+    ("VOV", "volumetric flow outside"),
+])
+def test_documented_frame_status_is_named_instead_of_called_a_layout_error(code, description):
+    reply = f"A +014.7 +025.0 +000.0 +000.0 +000.0 H2 {code}\r".encode()
+    with pytest.raises(VacuumProtocolError) as caught:
+        parse_alicat_frame(reply, mfc_config())
+    message = str(caught.value)
+    assert f"device status: {code}" in message and description in message
+    assert repr(reply) in message
+
+
+def test_documented_totalizer_frame_can_report_multiple_device_statuses():
+    # Alicat's serial tutorial example, with its optional totalizer configured.
+    reply = b"A +087.6 +025.0 +164.7 +981.6 +985.0 +022741.4 Air HLD MOV TMF\r"
+    config = mfc_config(expected_fields=8, gas_index=7)
+    with pytest.raises(VacuumProtocolError) as caught:
+        parse_alicat_frame(reply, config)
+    assert "device status: HLD" in str(caught.value)
+    assert "MOV (mass flow" in str(caught.value)
+    assert "TMF (totalizer" in str(caught.value)
+
+
+def test_unconfigured_extra_field_is_not_silently_treated_as_a_status():
+    with pytest.raises(VacuumProtocolError, match="configured layout"):
+        parse_alicat_frame(b"A 14.7 25 0 0 0 H2 unknown\r", mfc_config())
+
+
 class MixedUnitAlicat:
     """Instrument model whose query/ACK units differ from command units."""
     def __init__(self, reply_code, extended_range):
@@ -245,8 +314,11 @@ class MixedUnitAlicat:
         factor = 1000 if self.reply_code == 7 else 1
         label = "SLPM" if self.reply_code == 7 else "SCCM"
         if command == "LR":
-            limits = f" 0 {5000 / factor}" if self.extended_range else ""
-            response = f"A 37 {self.reply_code} {label}{limits}"
+            if self.extended_range == "limits_first":
+                response = f"A 37 0 {5000 / factor} {self.reply_code} {label}"
+            else:
+                limits = f" 0 {5000 / factor}" if self.extended_range else ""
+                response = f"A 37 {self.reply_code} {label}{limits}"
         elif command.startswith("LS"):
             fields = command.split()
             if len(fields) == 3:
@@ -261,7 +333,7 @@ class MixedUnitAlicat:
 
 
 @pytest.mark.parametrize("command_code", [7, 12])
-@pytest.mark.parametrize("extended_range", [False, True])
+@pytest.mark.parametrize("extended_range", [False, True, "limits_first"])
 def test_mixed_native_and_command_units_allow_verified_read_write_and_gas_off(command_code, extended_range):
     factor = 1000 if command_code == 7 else 1
     configured = mfc_config(units="SLPM" if command_code == 7 else "SCCM", unit_code=command_code,
@@ -706,6 +778,20 @@ def test_failed_zero_confirmation_identifies_native_unit_readback():
     assert "zero command outcome is unconfirmed" in message
     assert serial.writes == [b"ALS 0 7\r", b"ALR\r"]
     assert not instance.get_hardware_status().mfcs[0].connected
+
+
+def test_gas_off_confirmation_accepts_exact_process_mfc_range_reply():
+    device = Alicat(address="N")
+    device.setpoint = 3
+    device.override["NLR"] = b"N 37 +00000 +20000 12 SCCM\r"
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(mfc_config(address="N"),))
+    instance.start()
+    ok, message = instance.stop_mfc_flow("hydrogen")
+    assert ok, message
+    state = instance.get_hardware_status().mfcs[0]
+    assert state.connected and state.setpoint == 0
+    assert serial.writes == [b"NLS 0 7\r", b"NLR\r", b"NLS\r", b"N\r"]
 
 
 def test_emergency_zero_requires_configured_authorization_and_running_provider():

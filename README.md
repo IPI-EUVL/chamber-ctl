@@ -257,7 +257,29 @@ Read-only commissioning queries for firmware 10v02 are `NLR`, `NLS`,
 `NFPF 5 12` (mass-flow full scale in sccm), and multiline `N??D*` (ordinary-frame
 field units/layout), each terminated by CR. The standalone instrument checker
 supports these with `--mfc-metadata`. Ordinary polling alone cannot establish
-flow units. This firmware predates the extended LR limits and DCU command.
+flow units. Do not infer the LR reply layout from the firmware version alone:
+the process MFC reports limits even though the primer associates them with 10v05+.
+
+The runtime Alicat protocol was checked against the manufacturer's Serial Primer
+(February 2023, revision 2) and
+[MC operating manual](https://documents.alicat.com/manuals/DOC-MANUAL-9V-MC.pdf):
+
+| Exchange | Response checked by the driver |
+| --- | --- |
+| `NLS`, `NLS <value> <unit>` | Address, actual setpoint, requested setpoint, unit code, label (primer p. 12). |
+| `NLR` | Mass-flow variable 37, validated units, and optional limits. The primer p. 15 describes units before limits; the process MFC returned `N 37 +00000 +20000 12 SCCM`, with limits first. Both explicit layouts are accepted. |
+| `N` | Configured ordinary-frame layout; the standard MC fields are pressure, temperature, volume flow, mass flow, setpoint, gas after the address. Units are not included (manual pp. 23–24). |
+
+The captured LR reply is a regression fixture, including full zero-command
+confirmation. Limits are converted before applying the configured full-scale cap;
+nonfinite/reversed limits and inconsistent units remain invalid. A four-field LR
+reply remains supported without pretending it reported instrument limits.
+Documented appended status codes are named in errors (for example `HLD`, valve
+hold), rather than reported as generic layout faults. Such frames remain rejected;
+the driver does not discard device statuses or cancel overrides automatically.
+The three exchanges use the configured 8N1 serial connection and CR-terminated
+commands. Gas selection, tare, streaming, and device-unit configuration commands
+are not part of this runtime driver.
 
 ### Local and remote audible alarms
 
