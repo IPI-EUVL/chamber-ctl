@@ -383,10 +383,14 @@ def test_library_waveforms_round_trip_without_compression(tmp_path, waveform_mod
         batch = replace(batch, metadata={key: value for key, value in batch.metadata.items()
             if key not in ("waveform_mode", "averaging_count_requested", "averaging_counts_confirmed")})
     recorder = LangmuirRecorder(tmp_path, uuid.UUID(int=2), config)
+    context = dict(timing_basis="host_capture_request_window",
+        before=dict(observed_at_unix_ns=100, pressure=dict(fresh=False, error="unavailable"),
+                    intensity=dict(session_id="pd-session")),
+        after=dict(observed_at_unix_ns=200, pressure=dict(fresh=True, pressure_mtorr=1300)))
     filename = recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
-                               requested_count=count, bias_readback={"current_limit_a":.001})
+                               requested_count=count, bias_readback={"current_limit_a":.001}, acquisition_context=context)
     assert recorder.append(batch, bias_index=0, bias_v=-1., shot_start=0,
-                           requested_count=count, bias_readback={"current_limit_a":.001}) == filename
+                           requested_count=count, bias_readback={"current_limit_a":.001}, acquisition_context=context) == filename
     index_path = recorder.directory / "langmuir_captures.jsonl"
     index = [json.loads(line) for line in index_path.read_text().splitlines()]
     assert len(index) == 1
@@ -394,12 +398,14 @@ def test_library_waveforms_round_trip_without_compression(tmp_path, waveform_mod
     assert index[0]["waveform_mode"] == waveform_mode
     assert index[0]["averaging_count_requested"] == requested_average
     assert index[0]["averaging_counts_confirmed"] == confirmed_counts
+    assert index[0]["acquisition_context"] == context
     saved = list(iter_langmuir_waveforms(recorder.entry))
     assert len(saved) == 1 and saved[0].count == count
     for channel in batch.channels:
         np.testing.assert_array_equal(saved[0].channels[channel], batch.channels[channel])
     assert saved[0].metadata["probe_configuration"]["sense_resistance_ohm"] == 1000
     assert saved[0].metadata["averaging_counts_confirmed"] == confirmed_counts
+    assert saved[0].metadata["acquisition_context"] == context
     assert saved[0].metadata["configuration"]["averaging_count"] == requested_average
     with h5py.File(recorder.directory / filename, "r") as data:
         assert data["channels/2"].compression is None
@@ -411,7 +417,7 @@ def test_library_waveforms_round_trip_without_compression(tmp_path, waveform_mod
         assert stored_metadata["averaging_counts_confirmed"] == confirmed_counts
     capture_id = uuid.uuid4()
     metadata = dict(bias_index=1, bias_v=0., shot_start=0, requested_count=count,
-                    bias_readback={"current_limit_a": .001})
+                    bias_readback={"current_limit_a": .001}, acquisition_context=dict(before=context["before"]))
     recorder.record_intent(capture_id, **metadata)
     intent_path = recorder.directory / "langmuir_capture_intents.jsonl"
     recorder.close()
@@ -443,6 +449,7 @@ def test_library_waveforms_round_trip_without_compression(tmp_path, waveform_mod
                 assert saved[-1].metadata["configuration"]["waveform_mode"] == waveform_mode
                 assert saved[-1].metadata["configuration"]["averaging_count"] == requested_average
                 assert saved[-1].metadata["averaging_counts_confirmed"] == confirmed_counts
+                assert saved[-1].metadata["acquisition_context"] == metadata["acquisition_context"]
                 recovered_index = json.loads(index_path.read_text().splitlines()[-1])
                 assert recovered_index["capture_id"] == str(capture_id)
                 assert recovered_index["averaging_counts_confirmed"] == confirmed_counts

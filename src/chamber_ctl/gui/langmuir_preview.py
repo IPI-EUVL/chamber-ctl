@@ -37,6 +37,8 @@ class LangmuirPhosphor(ttk.Frame):
         self._paused = False
         self._closed = False
         self._error = None
+        self._signal_detail = ""
+        self._signal_warning = ""
         self._selection = tk.StringVar(self, "Probe current (mA)")
         self._automatic = tk.BooleanVar(self, True)
         self._minimum = tk.StringVar(self, "-1")
@@ -104,8 +106,22 @@ class LangmuirPhosphor(ttk.Frame):
             finite = values[np.isfinite(values)]
             if not finite.size:
                 raise ValueError("This channel has no finite samples to display.")
+            minimum, maximum = float(finite.min()), float(finite.max())
+            config = self._displayed.metadata["probe_configuration"]
+            selected = self._selection.get()
+            if selected == "Probe current (mA)":
+                signal = f"Probe current from CH{config['current_channel']}"
+            elif selected == "Probe voltage (V)":
+                signal = f"Probe voltage from CH{config['voltage_channel']}"
+            else:
+                signal = selected
+            unit = "mA" if ylabel == "Current (mA)" else "V"
+            self._signal_detail = (f"{signal}: displayed min {minimum:.6g}, max {maximum:.6g}, "
+                                   f"peak-to-peak {maximum - minimum:.6g} {unit}.")
+            self._signal_warning = ("The displayed samples are constant. Check channel selection and scope range "
+                                    "if a pulse is expected." if minimum == maximum else "")
             if self._automatic.get():
-                low, high = float(finite.min()), float(finite.max())
+                low, high = minimum, maximum
                 margin = max((high - low) * .08, abs(high) * .01, 1e-6)
                 low, high = low - margin, high + margin
                 self._minimum.set(f"{low:.6g}")
@@ -118,6 +134,8 @@ class LangmuirPhosphor(ttk.Frame):
             self.scope.ax.set_ylabel(ylabel, color="white")
             meta = self._displayed.metadata
             title = "Langmuir — last completed bias point"
+            if selected in ("Probe current (mA)", "Probe voltage (V)"):
+                title += f" — {signal}"
             if meta.get("waveform_mode", "individual") == "average":
                 count = meta.get("averaging_count_confirmed")
                 title += (f" — average of {count} acquisitions (confirmed)" if count
@@ -165,8 +183,9 @@ class LangmuirPhosphor(ttk.Frame):
         else:
             detail += "All full waveforms are saved. "
         detail += "The display holds this point until the next completes."
-        self._detail_label.configure(text=f"{self._error}\n{detail}" if self._error else detail,
-                                     foreground="#a32929" if self._error else "")
+        detail = "\n".join(part for part in (self._error, self._signal_detail, self._signal_warning, detail) if part)
+        self._detail_label.configure(text=detail,
+                                     foreground="#a32929" if self._error else "#8b5a00" if self._signal_warning else "")
 
     def toggle_pause(self):
         self._paused = not self._paused
@@ -181,6 +200,7 @@ class LangmuirPhosphor(ttk.Frame):
         self.scope.clear()
         self._displayed = None
         self._error = None
+        self._signal_detail = self._signal_warning = ""
         self._point_label.configure(text="Display cleared; waiting for the next completed bias point.")
         self._detail_label.configure(text="Clearing this display does not change the saved waveforms.", foreground="")
 

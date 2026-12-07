@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import math
 import os
 from queue import Empty, Queue
 import threading
@@ -19,6 +20,7 @@ from ipi_ecs.gui.experiment_controller_gui import ExperimentInterface
 from chamber_ctl import ECS_IP
 from chamber_ctl.data.langmuir_preview import LangmuirPreview
 from chamber_ctl.gui.langmuir_preview import LangmuirPhosphor
+from chamber_ctl.gui.acquisition import diagnostic_calibration_options
 from chamber_ctl.langmuir import LangmuirSettings
 from chamber_ctl.subsystems.uuids import UUID_EUV_ACQUISITION_CONTROLLER, UUID_LANGMUIR_CONTROLLER
 
@@ -56,21 +58,28 @@ FIELD_GROUPS = (
         ("trigger_level_volts", "Trigger level (V)"), ("trigger_slope", "Trigger slope"),
         ("chopper_frequency_hz", "Chopper frequency (Hz; blank keeps existing)"),
     )),
+    ("EUV intensity and pressure", (
+        ("intensity_mode", "Record EUV intensity"),
+    )),
 )
 TEST_FIELDS = (("test_bias_v", "Test bias (V)"), ("test_captures", "Test acquisitions"))
 WAVEFORM_MODES = {"individual": "Individual waveforms", "average": "Scope average"}
+INTENSITY_MODES = {"sweep": "Full sweeps only", "always": "Sweeps and single-point tests", "off": "Off"}
+CALIBRATION_FIELDS = ("euv_calibration_profile_id", "euv_calibration_revision", "euv_source_kind", "euv_source_id")
+UNCALIBRATED_INTENSITY = "Raw pulse integrals (dose N/A)"
 
 
 def field_text(key, value):
-    return WAVEFORM_MODES.get(value, value) if key == "waveform_mode" else str(value)
+    choices = {"waveform_mode": WAVEFORM_MODES, "intensity_mode": INTENSITY_MODES}.get(key, {})
+    return choices.get(value, str(value))
 
 
 def settings_from_fields(values: dict[str, str]) -> LangmuirSettings:
     settings = LangmuirSettings()
     for key, value in values.items():
         try:
-            if key == "waveform_mode":
-                value = {label: mode for mode, label in WAVEFORM_MODES.items()}.get(value, value)
+            choices = {"waveform_mode": WAVEFORM_MODES, "intensity_mode": INTENSITY_MODES}.get(key, {})
+            value = {label: mode for mode, label in choices.items()}.get(value, value)
             settings.set_attr(key, value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{key.replace('_', ' ').capitalize()}: {exc}") from exc
@@ -103,6 +112,22 @@ def langmuir_status_text(snapshot: dict) -> str:
         parts.append("Recovery required; review the reason before clearing")
     elif snapshot.get("output_off_confirmed"):
         parts.append("Bias output OFF confirmed")
+    intensity = snapshot.get("intensity")
+    if isinstance(intensity, dict):
+        summary = "EUV recording: " + str(intensity.get("state", "unknown")).replace("_", " ")
+        if isinstance(intensity.get("report_count"), int):
+            summary += f", {intensity['report_count']} reports"
+        if "calibrated" in intensity:
+            summary += ", calibrated" if intensity["calibrated"] else ", raw integrals (dose N/A)"
+        parts.append(summary)
+    pressure = snapshot.get("pressure")
+    if isinstance(pressure, dict):
+        gauges = (pressure.get("state") or {}).get("gauges", [])
+        valid = [(gauge, gauge.get("pressure_mbar")) for gauge in gauges if isinstance(gauge, dict)
+                 and pressure.get("fresh") and gauge.get("fresh")]
+        readings = [f"{gauge.get('label') or gauge.get('channel_id')}: {value * 750.061683:.6g} mTorr"
+                    for gauge, value in valid if isinstance(value, (int, float)) and math.isfinite(value)]
+        parts.append("Pressure " + (", ".join(readings) if readings else "N/A (unavailable or stale)"))
     return "  |  ".join(parts)
 
 
@@ -129,6 +154,7 @@ class LangmuirStatusInterface:
         self._lock = threading.Lock()
         self._snapshot = {}
         self._received = 0.0
+        self._intensity_source, self._intensity_received = None, 0.0
         self._previews = deque(maxlen=1)
         self._preview_latest = None
         self._preview_runs = set()
@@ -156,6 +182,12 @@ class LangmuirStatusInterface:
         initial_preview = self._preview.try_get()
         if initial_preview is not None:
             initial_preview.then(self._receive_preview).catch(lambda *_args, **_kwargs: None)
+        self._acquisition_status = handle.add_remote_kv(UUID_EUV_ACQUISITION_CONTROLLER, subsystem.KVDescriptor(
+            types.ByteTypeSpecifier(), b"acquisition_status", True, True, False))
+        self._acquisition_status.on_new_data_received(self._receive_acquisition)
+        initial_acquisition = self._acquisition_status.try_get()
+        if initial_acquisition is not None:
+            initial_acquisition.then(self._receive_acquisition).catch(lambda *_args, **_kwargs: None)
         self._recovery = handle.add_event_provider(b"recover_langmuir")
         self._discovery_providers = {
             "smu": handle.add_event_provider(b"discover_langmuir_instruments"),
@@ -176,7 +208,20 @@ class LangmuirStatusInterface:
     def snapshot(self):
         with self._lock:
             return {**self._snapshot, "connected": bool(self._received)
-                    and time.monotonic() - self._received < 5.0}
+                    and time.monotonic() - self._received < 5.0,
+                    "intensity_source": getattr(self, "_intensity_source", None)
+                    if time.monotonic() - getattr(self, "_intensity_received", 0.0) < 5.0 else None}
+
+    def _receive_acquisition(self, value):
+        try:
+            status = json.loads(bytes(value) if isinstance(value, list) else value)
+            kind, identity = status.get("configured_source_kind"), status.get("configured_source_id")
+            source = dict(source_kind=kind, source_id=identity) if (
+                isinstance(kind, str) and kind.strip() and isinstance(identity, str) and identity.strip()) else None
+        except (TypeError, ValueError, AttributeError):
+            source = None
+        with self._lock:
+            self._intensity_source, self._intensity_received = source, time.monotonic()
 
     def _receive_preview(self, value):
         try:
@@ -294,9 +339,12 @@ class LangmuirControllerGUI:
         self._preset_result = Queue()
         self._preset_busy = False
         self._preset_options = {}
+        self._calibration_options = {}
+        self._calibration_binding = {key: (settings or LangmuirSettings()).data[key] for key in CALIBRATION_FIELDS}
         if data_path is None and os.environ.get("EUVL_PATH"):
             data_path = os.path.join(os.environ["EUVL_PATH"], "datasets")
         self._presets = LangmuirPresets(data_path)
+        self._data_path = data_path
         self._build(settings or LangmuirSettings())
         if own_window:
             root.title("Langmuir Probe")
@@ -361,6 +409,7 @@ class LangmuirControllerGUI:
                 variable = self._values[key] = tk.StringVar(self._root, value=field_text(key, settings.data[key]))
                 choices = {
                     "waveform_mode": tuple(WAVEFORM_MODES.values()),
+                    "intensity_mode": tuple(INTENSITY_MODES.values()),
                     "source_kind": ("mxo", "siglent", "red_pitaya", "simulated"),
                     "acquisition_deployment": ("local", "remote"),
                     "trigger_slope": ("positive", "negative"), "current_sign": ("-1", "1"),
@@ -393,6 +442,17 @@ class LangmuirControllerGUI:
             if title == "Acquisition source":
                 self._acquisition_note = ttk.Label(group, wraplength=780)
                 self._acquisition_note.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            if title == "EUV intensity and pressure":
+                ttk.Label(group, text="Intensity calibration").grid(row=1, column=0, sticky="w", padx=(0, 12))
+                self._calibration_choice = ttk.Combobox(group, state="readonly")
+                self._calibration_choice.grid(row=1, column=1, sticky="ew", pady=3)
+                self._calibration_choice.bind("<<ComboboxSelected>>", self._select_calibration)
+                self._calibration_button = ttk.Button(group, text="Refresh", command=self._refresh_calibrations)
+                self._calibration_button.grid(row=1, column=2, padx=(8, 0))
+                self._entries.append((self._calibration_choice, True))
+                self._intensity_note = ttk.Label(group, wraplength=780, justify=tk.LEFT)
+                self._intensity_note.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+                self._sync_calibration_choice()
         presets = ttk.LabelFrame(body, text="Library presets", padding=10)
         presets.grid(row=len(FIELD_GROUPS), column=0, sticky="ew")
         presets.columnconfigure(0, weight=1)
@@ -462,7 +522,60 @@ class LangmuirControllerGUI:
                 canvas.yview_moveto(max(0, (canvas.canvasy(0) + top - 30) / extent[3]))
 
     def _settings(self):
-        return settings_from_fields({key: value.get() for key, value in self._values.items()})
+        return settings_from_fields({**{key: value.get() for key, value in self._values.items()},
+                                     **self._calibration_binding})
+
+    def _sync_calibration_choice(self):
+        selected = (self._calibration_binding["euv_calibration_profile_id"],
+                    self._calibration_binding["euv_calibration_revision"])
+        label = UNCALIBRATED_INTENSITY
+        options = [UNCALIBRATED_INTENSITY, *self._calibration_options]
+        if selected[0]:
+            label = next((name for name, value in self._calibration_options.items()
+                          if (str(value[0]), value[1]) == selected),
+                         f"Saved calibration r{selected[1]} ({selected[0][:8]}; refresh library)")
+            if label not in options:
+                options.append(label)
+        self._calibration_choice.configure(values=tuple(options))
+        self._calibration_choice.set(label)
+
+    def _select_calibration(self, _event=None):
+        label = self._calibration_choice.get()
+        try:
+            if label == UNCALIBRATED_INTENSITY:
+                self._calibration_binding = {key: LangmuirSettings().data[key] for key in CALIBRATION_FIELDS}
+            else:
+                profile = self._calibration_options.get(label)
+                source = self._snapshot.get("intensity_source")
+                if profile is None or not source:
+                    raise ValueError("Refresh calibration profiles and wait for the EUV acquisition source, then select its calibration.")
+                self._calibration_binding = dict(euv_calibration_profile_id=str(profile[0]),
+                    euv_calibration_revision=profile[1], euv_source_kind=source["source_kind"], euv_source_id=source["source_id"])
+            self._form_edited = True
+        except (ValueError, KeyError) as exc:
+            self._show_error(str(exc))
+            self._sync_calibration_choice()
+
+    def _refresh_calibrations(self):
+        def load():
+            if not self._data_path:
+                raise ValueError("EUVL_PATH is not configured for this GUI.")
+            return diagnostic_calibration_options(self._data_path)
+        self._preset_job("Calibrations", load)
+
+    def _update_intensity_note(self):
+        source = self._snapshot.get("intensity_source")
+        label = f"{source['source_kind']}/{source['source_id']}" if source else "unavailable or stale"
+        note = f"EUV photodiode source: {label}. "
+        binding = self._calibration_binding
+        if binding["euv_calibration_profile_id"]:
+            note += f"Calibration is bound to {binding['euv_source_kind']}/{binding['euv_source_id']}. "
+            if not source or (source["source_kind"], source["source_id"]) != (binding["euv_source_kind"], binding["euv_source_id"]):
+                note += "Source changed or is unavailable; reselect the matching calibration before recording. "
+        else:
+            note += "Raw photodiode waveforms and pulse integrals are saved; calibrated dose is N/A. "
+        note += "Pressure observations are saved for every run; missing or stale readings remain N/A."
+        self._intensity_note.configure(text=note)
 
     def _show_error(self, message):
         self._feedback_text = str(message)
@@ -489,6 +602,11 @@ class LangmuirControllerGUI:
             if mode == "single_point":
                 settings.set_attr("name", f"{settings.data['name']} — single point {settings.data['test_bias_v']:g} V")
             settings.validate(simulated=self._snapshot.get("backend") == "simulation")
+            if settings.record_intensity and settings.data["euv_calibration_profile_id"]:
+                source = self._snapshot.get("intensity_source")
+                if not source or (source["source_kind"], source["source_id"]) != (
+                        settings.data["euv_source_kind"], settings.data["euv_source_id"]):
+                    raise ValueError("EUV source changed or is unavailable; reselect its calibration before recording.")
             self._apply_queue = deque((key, str(value)) for key, value in settings.data.items())
             self._start_after_apply = True
             self._notebook.select(self._live)
@@ -690,15 +808,21 @@ class LangmuirControllerGUI:
             return
         self._preset_busy = False
         if error:
-            self._show_error(f"Preset {name.lower()} failed: {error}")
+            self._show_error(f"{name} failed: {error}")
+        elif name == "Calibrations":
+            self._calibration_options = result
+            self._sync_calibration_choice()
+            self._show_message(f"{len(result)} EUV calibration profiles available. Select the profile for the photodiode source.")
         elif name == "Refresh":
             self._preset_options = {f"{label} ({identity[:8]})": identity for identity, label in result}
             self._preset_choice.configure(values=tuple(self._preset_options))
             self._show_message(f"{len(result)} Langmuir presets available.")
         elif name == "Load":
+            self._calibration_binding = {key: result.data[key] for key in CALIBRATION_FIELDS}
             for key, value in result.data.items():
                 if key in self._values:
                     self._values[key].set(field_text(key, value))
+            self._sync_calibration_choice()
             self._show_message("Preset loaded into this form. Review it before starting.")
         else:
             self._show_message(f"Preset saved in the experiment library: {result}")
@@ -723,6 +847,7 @@ class LangmuirControllerGUI:
                 run_id, code, reason = stopped
                 self._show_message(f"Run {run_id}: {code} — {reason}")
             self._status_label.configure(text=langmuir_status_text(self._snapshot))
+            self._update_intensity_note()
             reason = self._snapshot.get("reason")
             run_id = self._snapshot.get("run_id")
             self._run_label.configure(text=(f"Run: {run_id or 'None'}" + (f"\n{reason}" if reason else "")))
@@ -741,6 +866,8 @@ class LangmuirControllerGUI:
             self._update_acquisition_fields(busy=busy)
             for button in self._preset_buttons:
                 button.configure(state=tk.DISABLED if busy or self._preset_busy else tk.NORMAL)
+            self._calibration_button.configure(state=tk.DISABLED if busy or self._preset_busy else tk.NORMAL)
+            self._calibration_choice.configure(state=tk.DISABLED if busy or self._preset_busy else "readonly")
             for kind, button in self._discovery_buttons.items():
                 supported = self._snapshot.get("backend") == "hardware" and (
                     kind == "smu" or self._values["source_kind"].get() in ("mxo", "siglent"))

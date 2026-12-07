@@ -18,6 +18,7 @@ from chamber_ctl.backends import Backend
 from chamber_ctl.langmuir import LangmuirSettings
 from chamber_ctl.langmuir_bias import Keithley2450BiasProvider, SimulatedBiasProvider
 from chamber_ctl.langmuir_runtime import LangmuirSweep
+from chamber_ctl.langmuir_telemetry import LangmuirTelemetry
 from chamber_ctl.interfaces.waveform_capture import OwnedWaveformSource
 from chamber_ctl.subsystems.source_session import SourceSession, _Task
 from chamber_ctl.subsystems import uuids
@@ -40,6 +41,7 @@ class LangmuirController(ExperimentController):
         self._recovering = False
         self._recovery_lock = threading.Lock()
         self._last_publish = float("-inf")
+        self._telemetry_observer = None
         super().__init__("Langmuir Controller", uuids.UUID_LANGMUIR_CONTROLLER, "langmuir", data_path)
         simulated = self.backend == Backend.SIMULATION
         # Instrument checks do not need a source connection or source workers.
@@ -49,7 +51,8 @@ class LangmuirController(ExperimentController):
             SimulatedBiasProvider if simulated else Keithley2450BiasProvider,
             (lambda settings: SimulatedWaveformSource(settings.capture_config())) if simulated else
             (lambda settings: OwnedWaveformSource(self.get_subsystem(), settings)),
-            simulated=simulated, publish=self._publish, preview=self._publish_preview, log=self._log)
+            simulated=simulated, publish=self._publish, preview=self._publish_preview, log=self._log,
+            telemetry_factory=self._get_telemetry)
         self.register_experiment_settings_type(SimulatedLangmuirSettings if simulated else LangmuirSettings)
         self.add_procedure_resource(uuids.UUID_LANGMUIR_CONTROLLER, b"control")
         self.set_lifecycle_hooks(before_prepare=self._prepare, after_start=self._start,
@@ -58,6 +61,13 @@ class LangmuirController(ExperimentController):
 
     def _log(self, text, **data):
         self._ExperimentController__log(text, **data)
+
+    def _get_telemetry(self):
+        if self._telemetry_observer is None:
+            self._telemetry_observer = LangmuirTelemetry(self.get_subsystem(),
+                dds_client=self._ExperimentController__client)
+        self._telemetry_observer.begin_run()
+        return self._telemetry_observer
 
     def _publish(self, value):
         if self._progress is not None:
@@ -286,6 +296,12 @@ class LangmuirController(ExperimentController):
             for factory in factories:
                 try:
                     self._wait(factory(), timeout=40.0)
+                except Exception as exc:
+                    errors.append(str(exc))
+            observer = getattr(self, "_telemetry_observer", None)
+            if observer is not None:
+                try:
+                    observer.close()
                 except Exception as exc:
                     errors.append(str(exc))
             task.finish(RuntimeError("; ".join(errors)) if errors else None)

@@ -74,7 +74,7 @@ class LangmuirRecorder:
     def append(self, batch, **metadata):
         return self._call(self._append, batch, **metadata)
 
-    def _append(self, batch, *, bias_index, bias_v, shot_start, requested_count, bias_readback):
+    def _append(self, batch, *, bias_index, bias_v, shot_start, requested_count, bias_readback, acquisition_context=None):
         config = self.settings.capture_config()
         counts = validate_averaging_metadata(batch, config)
         capture_id = uuid.UUID(batch.metadata.get("capture_id", str(uuid.uuid5(
@@ -82,6 +82,7 @@ class LangmuirRecorder:
         metadata = dict(batch.metadata, run_id=self.run_id, bias_index=bias_index,
             bias_v=bias_v, shot_start=shot_start, requested_count=requested_count,
             captured_count=batch.count, bias_readback=bias_readback,
+            acquisition_context=acquisition_context,
             waveform_mode=config.waveform_mode, averaging_count_requested=config.averaging_count,
             averaging_counts_confirmed=counts,
             probe_configuration={key: self.settings.data[key] for key in (
@@ -102,6 +103,7 @@ class LangmuirRecorder:
         index = dict(filename=filename, capture_id=str(capture_id), bias_index=bias_index,
                      bias_v=bias_v, shot_start=shot_start, count=batch.count,
                      requested_count=requested_count, waveform_mode=config.waveform_mode,
+                     acquisition_context=acquisition_context,
                      averaging_count_requested=config.averaging_count, averaging_counts_confirmed=counts)
         if str(capture_id) not in self.indexed:
             with self.entry.resource("langmuir_captures.jsonl", INDEX_RESOURCE, "a") as output:
@@ -112,6 +114,17 @@ class LangmuirRecorder:
             self.indexed.add(str(capture_id))
         self.sequence += 1
         return filename
+
+    def append_telemetry(self, observations):
+        return self._call(self._append_telemetry, observations)
+
+    def _append_telemetry(self, observations):
+        import os
+        with self.entry.resource("langmuir_pressure.jsonl", "langmuir_pressure", "a") as output:
+            for observation in observations:
+                output.write(json.dumps(dict(observation, run_id=self.run_id), allow_nan=False) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
 
     def finish(self, status, reason, captured):
         return self._call(self._finish, status, reason, captured)

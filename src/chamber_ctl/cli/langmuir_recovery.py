@@ -44,8 +44,11 @@ def recovery_context(data_path, run_id, capture_id):
         if (intent.get("waveform_mode", "individual") != config.waveform_mode
                 or intent.get("averaging_count_requested", 1) != config.averaging_count):
             raise ValueError("Retained capture intent does not match the run's averaging settings.")
-        return settings, {key: intent[key] for key in
+        metadata = {key: intent[key] for key in
             ("bias_index", "bias_v", "shot_start", "requested_count", "bias_readback")}
+        if "acquisition_context" in intent:
+            metadata["acquisition_context"] = intent["acquisition_context"]
+        return settings, metadata
     finally:
         reader.close()
 

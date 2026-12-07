@@ -2,6 +2,7 @@ from collections import deque
 import json
 import time
 import tkinter as tk
+import uuid
 
 import pytest
 
@@ -9,6 +10,8 @@ from ipi_ecs.dds import client, magics
 from chamber_ctl.gui.langmuir import (
     FIELD_GROUPS,
     TEST_FIELDS,
+    CALIBRATION_FIELDS,
+    UNCALIBRATED_INTENSITY,
     LangmuirControllerGUI,
     LangmuirPresets,
     LangmuirStatusInterface,
@@ -138,7 +141,7 @@ def gui(tk_host):
 def test_every_setting_has_a_form_field_and_blank_limit_is_preserved():
     keys = [key for _, fields in FIELD_GROUPS for key, _ in fields] + [key for key, _ in TEST_FIELDS]
     assert len(keys) == len(set(keys))
-    assert set(keys) | {"acquisition_mode"} == set(LangmuirSettings().data)
+    assert set(keys) | {"acquisition_mode", *CALIBRATION_FIELDS} == set(LangmuirSettings().data)
     value = settings_from_fields({"current_limit_a": "", "current_sign": "-1", "voltage_channel": "0"})
     assert value.current_limit_a is None
     assert value.data["current_sign"] == -1
@@ -156,6 +159,104 @@ def test_progress_preserves_reasonable_units_and_recovery_state():
     assert "Recovery required" in langmuir_status_text(dict(recovery_required=True))
     assert "OFF confirmed" in langmuir_status_text(dict(output_off_confirmed=True))
     assert "stale" in langmuir_status_text(dict(connected=False, state="capturing"))
+
+
+def test_pressure_and_intensity_status_do_not_present_stale_pressure_as_live():
+    state = dict(pressure=dict(fresh=True, state=dict(gauges=[
+        dict(channel_id="chamber", pressure_mbar=1., fresh=True)])),
+        intensity=dict(state="running", report_count=4, calibrated=False))
+    text = langmuir_status_text(state)
+    assert "EUV recording: running, 4 reports, raw integrals (dose N/A)" in text
+    assert "chamber: 750.062 mTorr" in text
+    state["pressure"]["fresh"] = False
+    assert "Pressure N/A" in langmuir_status_text(state)
+    assert "750.062" not in langmuir_status_text(state)
+
+
+def test_intensity_mode_choices_preserve_optional_single_point_recording():
+    assert settings_from_fields({"intensity_mode": "Full sweeps only"}).data["intensity_mode"] == "sweep"
+    value = settings_from_fields({"intensity_mode": "Sweeps and single-point tests"})
+    value.data["acquisition_mode"] = "single_point"
+    assert value.record_intensity
+    assert not settings_from_fields({"intensity_mode": "Off"}).record_intensity
+
+
+def test_calibration_selection_binds_observed_source_and_changed_source_blocks_start(gui):
+    app, _, interface, status = gui
+    profile = uuid.uuid4()
+    status.value["intensity_source"] = dict(source_kind="red_pitaya", source_id="pd")
+    app._tick()
+    app._preset_result.put(("Calibrations", {"Photodiode r2": (profile, 2)}, None))
+    app._poll_presets()
+    assert app._calibration_choice.get() == UNCALIBRATED_INTENSITY
+    app._calibration_choice.set("Photodiode r2")
+    app._select_calibration()
+    settings = app._settings()
+    assert settings.data["euv_calibration_profile_id"] == str(profile)
+    assert settings.data["euv_calibration_revision"] == 2
+    assert settings.data["euv_source_id"] == "pd"
+    status.value["intensity_source"]["source_id"] = "different-pd"
+    app._tick()
+    app._start()
+    assert "source changed" in app._feedback_text
+    assert not app._apply_queue and not interface.starts
+    assert app._settings().data["euv_source_id"] == "pd"
+    # Only an explicit selection permits rebinding to the new source.
+    app._select_calibration()
+    assert app._settings().data["euv_source_id"] == "different-pd"
+    app._start()
+    assert app._apply_queue
+
+
+def test_calibration_refresh_and_preset_load_preserve_binding(gui):
+    app, _, _, status = gui
+    profile = uuid.uuid4()
+    settings = LangmuirSettings()
+    settings.data.update(euv_calibration_profile_id=str(profile), euv_calibration_revision=3,
+        euv_source_kind="red_pitaya", euv_source_id="original-pd", intensity_mode="always", source_kind="simulated")
+    app._preset_result.put(("Load", settings, None))
+    app._poll_presets()
+    assert app._values["intensity_mode"].get() == "Sweeps and single-point tests"
+    assert "Saved calibration" in app._calibration_choice.get()
+    status.value["intensity_source"] = dict(source_kind="red_pitaya", source_id="other-pd")
+    app._tick()
+    app._preset_result.put(("Calibrations", {"Stored photodiode": (profile, 3)}, None))
+    app._poll_presets()
+    assert app._calibration_choice.get() == "Stored photodiode"
+    assert app._settings().data["euv_source_id"] == "original-pd"
+    app._start("single_point")
+    assert "source changed" in app._feedback_text
+    app._calibration_choice.set(UNCALIBRATED_INTENSITY)
+    app._select_calibration()
+    assert app._settings().intensity_calibration() is None
+    assert app._settings().data["euv_source_id"] == ""
+
+
+def test_calibration_loading_is_asynchronous_and_keeps_ui_available(gui, monkeypatch):
+    import threading
+    app, _, _, _ = gui
+    gate = threading.Event()
+    caller = threading.get_ident()
+    thread_ids = []
+    def load(_path):
+        thread_ids.append(threading.get_ident())
+        gate.wait(2)
+        return {"PD": (uuid.uuid4(), 1)}
+    monkeypatch.setattr("chamber_ctl.gui.langmuir.diagnostic_calibration_options", load)
+    app._data_path = "test-library"
+    app._refresh_calibrations()
+    try:
+        app._tick()
+        assert app._preset_busy
+        assert str(app._start_button["state"]) == "disabled"
+        assert not thread_ids or thread_ids[0] != caller
+    finally:
+        gate.set()
+    deadline = time.monotonic() + 2
+    while app._preset_result.empty() and time.monotonic() < deadline:
+        time.sleep(.01)
+    app._poll_presets()
+    assert not app._preset_busy and "PD" in app._calibration_choice["values"]
 
 
 def test_default_sweep_estimate_counts_every_shot_and_both_channels():
@@ -429,6 +530,20 @@ def test_status_interface_ignores_bad_payload_and_marks_old_data_stale():
     assert interface.snapshot()["connected"]
     interface._received -= 6
     assert not interface.snapshot()["connected"]
+
+
+def test_intensity_source_uses_configured_identity_and_expires():
+    import threading
+    interface = object.__new__(LangmuirStatusInterface)
+    interface._lock = threading.Lock()
+    interface._snapshot, interface._received = {}, 0.0
+    interface._receive_acquisition(json.dumps(dict(configured_source_kind="red_pitaya", configured_source_id="photodiode",
+                                                 source_kind="mxo", source_id="waveforms")).encode())
+    assert interface.snapshot()["intensity_source"] == dict(source_kind="red_pitaya", source_id="photodiode")
+    interface._intensity_received -= 6
+    assert interface.snapshot()["intensity_source"] is None
+    interface._receive_acquisition(b"invalid")
+    assert interface.snapshot()["intensity_source"] is None
 
 
 def hardware_discovery(gui, kind="scope"):

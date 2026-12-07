@@ -21,6 +21,9 @@ class OwnedWaveformSource:
         self.scope = session_factory(handle, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
                                     mode=b"activity", purpose="Langmuir waveform acquisition")
         self.provider = handle.add_event_provider(b"waveform_command")
+        self.intensity_provider = handle.add_event_provider(b"langmuir_intensity_command")
+        self._intensity_run_id = None
+        self._intensity_started = False
         self.capture_id = None
         self._stop = threading.Event()
         self._opened = False
@@ -30,9 +33,12 @@ class OwnedWaveformSource:
         self.recovery_status = None
 
     def _command(self, action, **payload):
-        event = self.scope.call(self.provider, json.dumps(dict(action=action, **payload)).encode(),
+        return self._call(self.provider, action, **payload)
+
+    def _call(self, provider, action, **payload):
+        event = self.scope.call(provider, json.dumps(dict(action=action, **payload)).encode(),
                                 target=[uuids.UUID_EUV_ACQUISITION_CONTROLLER])
-        timeout = max(300.0, self.settings.data["capture_timeout_seconds"]) if action == "fetch" else 30.0
+        timeout = max(300.0, self.settings.data["capture_timeout_seconds"]) if action in ("fetch", "stop") else 30.0
         deadline = time.monotonic() + timeout
         while event.is_in_progress():
             if time.monotonic() >= deadline:
@@ -43,6 +49,30 @@ class OwnedWaveformSource:
             raise RuntimeError(str(event.get_result(uuids.UUID_EUV_ACQUISITION_CONTROLLER)))
         value = event.get_result(uuids.UUID_EUV_ACQUISITION_CONTROLLER)
         return json.loads(bytes(value) if isinstance(value, list) else value)
+
+    def start_diagnostics(self, run_id):
+        self._intensity_run_id = str(run_id)
+        # Retain cleanup even if a start reply is lost after the board starts.
+        self._intensity_started = True
+        return self._call(self.intensity_provider, "start", run_id=self._intensity_run_id,
+                          calibration=self.settings.intensity_calibration())
+
+    def diagnostics_status(self):
+        if not getattr(self, "_intensity_started", False):
+            return None
+        value = self._call(self.intensity_provider, "status", run_id=self._intensity_run_id)
+        if value.get("state") != "running":
+            raise RuntimeError("EUV intensity recording stopped: " + str(value.get("error") or value.get("state")))
+        return value
+
+    def stop_diagnostics(self):
+        if getattr(self, "_intensity_started", False):
+            value = self._call(self.intensity_provider, "stop", run_id=self._intensity_run_id)
+            if value.get("state") not in ("idle", "completed") and value.get("cleanup_confirmed") is not True:
+                raise RuntimeError("EUV intensity cleanup failed: " + str(value.get("error") or value.get("state")))
+            self._intensity_started = False
+            return value
+        return None
 
     def open(self, recovery_capture_id=None):
         task = _Task("Acquire waveform ownership", None)
@@ -68,8 +98,16 @@ class OwnedWaveformSource:
         self._command("start", capture_id=self.capture_id, count=count, config=self.settings.capture_config().to_dict())
         deadline = time.monotonic() + self.settings.data["capture_timeout_seconds"] + 10
         stopping = False
+        diagnostic_error = None
+        next_diagnostic_check = 0.0
         while True:
-            if (cancel_event.is_set() or self._stop.is_set() or time.monotonic() >= deadline) and not stopping:
+            if not stopping and time.monotonic() >= next_diagnostic_check:
+                try:
+                    self.diagnostics_status()
+                except Exception as exc:
+                    diagnostic_error = str(exc)
+                next_diagnostic_check = time.monotonic() + 1.0
+            if (diagnostic_error or cancel_event.is_set() or self._stop.is_set() or time.monotonic() >= deadline) and not stopping:
                 self._command("stop", capture_id=self.capture_id)
                 stopping = True
                 deadline = time.monotonic() + 20
@@ -84,6 +122,8 @@ class OwnedWaveformSource:
         if state.get("manifest"):
             fetched = self._command("fetch", capture_id=self.capture_id)
             batch = read_waveforms(fetched["path"], manifest=WaveformManifest.from_dict(fetched["manifest"]))
+        if diagnostic_error:
+            raise WaveformCaptureError(diagnostic_error, batch)
         if state.get("state") != "completed":
             if batch is None and self._cleanup_confirmed:
                 # The reason is retained in this exception and in service logs;
@@ -149,6 +189,7 @@ class OwnedWaveformSource:
 
     def close(self):
         self.stop()
+        self.stop_diagnostics()
         if self.scope.is_active():
             self._command("close")
         task = _Task("Release waveform ownership", None)

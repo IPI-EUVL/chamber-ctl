@@ -15,6 +15,8 @@ class LangmuirSettings(RunSettings):
             name="Langmuir sweep", description="", operator="",
             acquisition_mode="sweep", test_bias_v=0.0, test_captures=50,
             waveform_mode="individual",
+            intensity_mode="sweep", euv_calibration_profile_id="", euv_calibration_revision=0,
+            euv_source_kind="", euv_source_id="",
             bias_start_v=-150.0, bias_stop_v=60.0, bias_step_v=1.0,
             captures_per_bias=500, settle_seconds=2.0,
             smu_resource="", current_limit_a="",
@@ -100,6 +102,19 @@ class LangmuirSettings(RunSettings):
     def waveforms_per_point(self):
         return 1 if self.data["waveform_mode"] == "average" else self.captures_per_point
 
+    @property
+    def record_intensity(self):
+        return self.data["intensity_mode"] == "always" or (
+            self.data["intensity_mode"] == "sweep" and self.data["acquisition_mode"] == "sweep")
+
+    def intensity_calibration(self):
+        if not self.data["euv_calibration_profile_id"]:
+            return None
+        import uuid
+        from chamber_ctl.data.calibration import SourceCalibrationBinding
+        return SourceCalibrationBinding(self.data["euv_source_kind"], self.data["euv_source_id"],
+            uuid.UUID(self.data["euv_calibration_profile_id"]), self.data["euv_calibration_revision"]).to_dict()
+
     def capture_config(self):
         channels = [self.data["current_channel"]]
         if self.data["voltage_channel"]:
@@ -118,6 +133,10 @@ class LangmuirSettings(RunSettings):
     def validate(self, *, simulated=False):
         self.bias_voltages()
         config = self.capture_config()
+        if self.data["intensity_mode"] not in ("sweep", "always", "off"):
+            raise ValueError("Select EUV recording for sweeps, all runs, or off.")
+        if self.record_intensity:
+            self.intensity_calibration()
         if self.data["source_kind"] not in ("mxo", "siglent", "red_pitaya", "simulated"):
             raise ValueError("Select MXO, Siglent, Red Pitaya, or simulated acquisition.")
         if self.data["waveform_mode"] == "average" and self.data["source_kind"] not in ("mxo", "simulated"):

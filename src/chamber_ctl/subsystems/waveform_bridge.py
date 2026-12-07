@@ -29,6 +29,7 @@ class WaveformBridge:
         self.owner, self.client_factory = owner, client_factory
         self.requests = queue.Queue()
         self.client = None
+        self.source_key = None
         self.borrowed = False
         self.capture_id = None
         self.directory = None
@@ -155,6 +156,13 @@ class WaveformBridge:
     def has_activity(self):
         return self.activity_used or self.client is not None or not self.requests.empty()
 
+    def uses_primary(self, primary):
+        if primary is None or self.client is None:
+            return False
+        configured = getattr(self.owner, "_source_key", None)
+        same_source = configured is not None and self.source_key == (configured.source_kind, configured.source_id)
+        return (self.client is primary or self.client.control_address == primary.control_address or same_source)
+
     def bind(self, handle):
         endpoint = handle.add_event_handler(b"waveform_command")
         endpoint.set_resources([ResourceRequirement(b"control", (b"activity",))])
@@ -247,7 +255,9 @@ class WaveformBridge:
             self.activity_used = True
             if self.client is not None:
                 raise RuntimeError("A waveform session is already open; finish cleanup first.")
-            if self.owner._run is not None or self.owner._diagnostic is not None:
+            diagnostic = self.owner._diagnostic
+            if (self.owner._run is not None or
+                    (diagnostic is not None and getattr(diagnostic, "recording", None) is None)):
                 raise RuntimeError("Exposure or diagnostic acquisition is already active.")
             request = self._resolve_endpoint(request)
             address = str(request["host"]), int(request["control_port"])
@@ -258,6 +268,9 @@ class WaveformBridge:
             if existing is not None and existing.control_address == address and not self.borrowed:
                 raise ValueError("The selected artifact port differs from the connected acquisition service.")
             candidate = existing if self.borrowed else self.client_factory(address, artifact)
+            if diagnostic is not None and (candidate is self.owner._capture_client
+                    or address == self.owner._capture_client.control_address):
+                raise ValueError("LP waveforms and EUV intensity require separate acquisition instruments.")
             try:
                 if not self.borrowed:
                     candidate.connect()
@@ -267,6 +280,8 @@ class WaveformBridge:
                 kind, identity = status.get("source_kind"), status.get("source_id")
                 if kind != request["source_kind"] or (request.get("source_id") and identity != request["source_id"]):
                     raise ValueError(f"Acquisition source mismatch: selected {request['source_kind']}/{request.get('source_id') or '*'}, service reports {kind}/{identity}.")
+                if diagnostic is not None and (kind, identity) == (diagnostic.source_kind, diagnostic.source_id):
+                    raise ValueError("LP waveforms and EUV intensity require separate acquisition instruments.")
                 retained = status.get("waveform_capture", {}).get("captures", [])
                 recovery_id = request.get("recovery_capture_id")
                 if recovery_id is not None:
@@ -281,6 +296,7 @@ class WaveformBridge:
                         raise ValueError("Selected acquisition service cannot select a VISA instrument; update its acquisition package or leave the scope field blank to keep its configured instrument.")
                     candidate.command("waveform_select_instrument", {"resource": selected})
                 self.client = candidate
+                self.source_key = kind, identity
                 self._local_connection = request.get("deployment") == "local"
                 self.capture_id = recovery_id
                 self.directory = Path(tempfile.mkdtemp(prefix="langmuir-waveforms-"))

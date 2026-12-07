@@ -922,6 +922,33 @@ point runs. A cancelled or incomplete point does not replace it. A single-point
 test updates it when that point finishes. Select a raw channel, derived probe
 current, or derived probe voltage; conversion uses the configuration saved with
 that point. Auto/manual vertical limits, pause, and clear affect only the view.
+The display identifies the channel used for derived current/voltage and reports
+its minimum, maximum, and peak-to-peak values. Constant displayed samples produce
+a channel/range warning. Check the selected channels against the actual wiring;
+the GUI does not infer or change wiring from a probe's attenuation readback.
+
+The **EUV intensity and pressure** section controls simultaneous photodiode
+recording. **Full sweeps only** is the default; **Sweeps and single-point tests**
+also enables it for instrument tests, and **Off** disables it. The photodiode
+source is the existing EUV Acquisition Controller's configured source (normally
+the Red Pitaya). It must be a different instrument from the LP waveform source.
+One LP activity owns both acquisitions, so a separate manual acquisition session
+is not needed. The scope transfer runs independently of the photodiode worker,
+allowing Pitaya pulse collection to continue during MXO downloads.
+
+Click **Refresh** beside **Intensity calibration** to select an existing library
+profile for the displayed photodiode source. A selection is bound to that source;
+changing sources requires selecting the matching calibration again. With
+**Raw pulse integrals (dose N/A)**, photodiode waveforms and uncalibrated pulse
+integrals are still saved. EUV recording is prepared before source startup and
+stopped/drained when the sweep ends or is cancelled. Single-point tests continue
+to leave source operation alone, including when EUV recording is enabled.
+
+Vacuum observations are recorded for every run without claiming or commanding
+the vacuum controller. They include pressure, MFC flow/setpoint and gas identity,
+gauge health, and controller state. Missing or stale readings are marked as such;
+they do not become zero pressure or interrupt a run merely because telemetry is
+unavailable. A storage failure is reported and stops acquisition.
 
 The display receives a bounded preview on the Langmuir controller's own DDS
 channel. Its label identifies the run, bias, trace count, sample stride, and
@@ -1079,6 +1106,25 @@ not retained. Counts in progress, capture manifests, indices, and results count
 stored records, not contributions to an average. Older files without these
 fields are individual waveforms. Recovery validates averaging metadata against
 the original run settings before acknowledging the retained artifact.
+
+When EUV recording is enabled, the same LP library record also contains the
+exposure-style raw photodiode HDF5 snapshots, `euv_intensity_session.json`
+(source/session identity and the complete selected calibration),
+`euv_intensity_pulses.jsonl` (pulse analysis and calibrated dose/dose rate when
+selected), and `euv_intensity_result.json`. `langmuir_pressure.jsonl` records the
+vacuum observation stream. Each LP capture's `acquisition_context` includes
+before/after pressure observations and EUV session/progress, plus UTC timestamps
+bounding the host capture request. These bounds include configuration and data
+transfer; they are not exact first/last laser-trigger timestamps. Instrument
+timestamps and host receipt times are retained, but the MXO and Pitaya clocks
+are not hardware synchronized and this does not claim pulse-by-pulse alignment.
+
+Photodiode snapshots are acknowledged only after durable library persistence.
+After a controller restart, use the Acquisition GUI's explicit **Recover orphaned
+capture** action to import a retained LP photodiode session into its original run.
+The durable run/session association is checked before release; ordinary manual
+diagnostics cannot discard a retained LP experiment capture. Finite LP waveform
+recovery remains the separate import procedure below.
 
 Existing generic experiment export includes these resources. A Python reader:
 

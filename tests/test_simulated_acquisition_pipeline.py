@@ -147,6 +147,7 @@ def test_orphaned_session_recovery_imports_reconciles_and_releases_spool(tmp_pat
     reader = ExperimentReader(str(records_path), "exposure")
     subsystem = object.__new__(EuvAcquisitionSubsystem)
     subsystem._reader = reader
+    subsystem._data_path = str(records_path)
     subsystem._capture_client = None
     subsystem._artifact_importer = None
     subsystem._temporary_directory = None

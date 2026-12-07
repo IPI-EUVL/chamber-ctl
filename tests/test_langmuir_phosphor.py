@@ -59,6 +59,40 @@ def test_current_and_voltage_use_captured_scaling_without_altering_raw_data():
     assert signals["CH2 raw (V)"][0] is data.channels[2]
 
 
+def test_display_identifies_channel_and_reports_selected_sample_range(view):
+    data = preview()
+    view.accept(data)
+    assert "Probe current from CH2" in view.scope.ax.get_title()
+    assert "displayed min -100, max -0, peak-to-peak 100 mA" in view._detail_label["text"]
+    assert "samples are constant" not in view._detail_label["text"]
+    view._selection.set("Probe voltage (V)")
+    view._redraw()
+    assert "Probe voltage from CH1" in view.scope.ax.get_title()
+    assert "displayed min 10, max 10, peak-to-peak 0 V" in view._detail_label["text"]
+    assert "samples are constant" in view._detail_label["text"]
+    assert "Check channel selection and scope range" in view._detail_label["text"]
+    view._selection.set("CH2 raw (V)")
+    view._redraw()
+    assert "displayed min 0, max 2, peak-to-peak 2 V" in view._detail_label["text"]
+    assert "samples are constant" not in view._detail_label["text"]
+
+
+def test_flat_current_and_pulsed_other_channel_remain_distinguishable(view):
+    data = preview()
+    data.channels[2].fill(-20.014659)
+    data.channels[1][:] = np.array([-.1, .2, .1, -.1], dtype=np.float32)
+    data.metadata["probe_configuration"]["current_waveform_scale"] = 1.
+    view.accept(data)
+    assert "Probe current from CH2" in view._detail_label["text"]
+    assert "peak-to-peak 0 mA" in view._detail_label["text"]
+    assert "samples are constant" in view._detail_label["text"]
+    view._selection.set("CH1 raw (V)")
+    view._redraw()
+    assert "peak-to-peak 0.3 V" in view._detail_label["text"]
+    assert "samples are constant" not in view._detail_label["text"]
+    assert len(np.flatnonzero(view.scope.buf.sum(axis=1))) > 1
+
+
 def test_average_preview_uses_confirmed_count_and_captured_conversion(view):
     data = preview()
     data = replace(data, channels={key: value[:1] for key, value in data.channels.items()},
