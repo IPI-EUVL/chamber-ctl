@@ -570,7 +570,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             if action not in ("start", "status", "stop", "recover") or set(value) - {"action", "run_id", "calibration"}:
                 raise ValueError("Unknown Langmuir intensity command.")
             calibration = None if value.get("calibration") is None else SourceCalibrationBinding.from_dict(value["calibration"])
-            self._begin_control_request(handle)
+            # The worker begins queued commands, rechecking authority there.
             self._control_requests.put(_AcquisitionControlRequest("intensity", dict(
                 action=action, run_id=run_id, calibration=calibration), handle))
             handle.feedback(b"Langmuir EUV intensity command queued.")

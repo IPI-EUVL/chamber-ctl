@@ -4,6 +4,7 @@ import queue
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from euv_acquisition.session import CaptureEngine, RotationConfig, SpoolReposito
 from euv_acquisition.snapshot import SnapshotStore, read_snapshot
 from euv_acquisition.waveform_service import build_server
 from ipi_ecs.db.db_library import Library
+from ipi_ecs.dds.resource_client import _CommandContext
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader, RunState
 from test_euv_acquisition import _profile
 from test_simulated_acquisition_pipeline import _QueuePulseSource
@@ -28,6 +30,37 @@ class Handle:
     def feedback(self, _value): pass
     def ret(self, value): self.returned.append(value)
     def fail(self, value): self.failed.append(value)
+
+
+class ProtectedHandle(Handle):
+    """Exercise ECS's real begin/check/finish contract at the public queue boundary."""
+    def __init__(self):
+        super().__init__()
+        authority = SimpleNamespace(lock=threading.RLock(), is_ready=lambda: True,
+            context_active=lambda _wire: True, command_finished=lambda _context: None)
+        self.context = _CommandContext(authority, object())
+
+    def get_context(self): return self.context
+
+    def ret(self, value):
+        super().ret(value)
+        self.context.finish()
+
+    def fail(self, value):
+        super().fail(value)
+        self.context.finish()
+
+
+def intensity_command(owner, action, run_id, calibration=None):
+    handle = ProtectedHandle()
+    payload = dict(action=action, run_id=str(run_id))
+    if calibration is not None:
+        payload["calibration"] = calibration.to_dict()
+    owner._on_intensity_command(uuid.uuid4(), json.dumps(payload).encode(), handle)
+    assert not handle.failed
+    owner._process_control_requests()
+    assert not handle.failed
+    return handle
 
 
 @pytest.fixture
@@ -104,15 +137,17 @@ def test_lp_and_photodiode_run_together_and_persist_before_release(acquisition, 
         repository.create(profile)
         repository.close()
         binding = SourceCalibrationBinding("simulated", "photodiode", profile.profile_id, profile.revision)
-    status = json.loads(owner._intensity_command(dict(action="start", run_id=run_id, calibration=binding), Handle()))
+    status = json.loads(intensity_command(owner, "start", run_id, binding).returned[-1])
     assert status["state"] == "running" and status["calibrated"] is calibrated
     assert spool.load().purpose.value == "experiment"
     identity = str(uuid.uuid4())
     owner._waveforms.command(dict(action="start", capture_id=identity, count=3, config=LangmuirSettings().capture_config().to_dict()))
     advance(owner, lambda: owner._diagnostic.report_count == 4)
     advance(owner, lambda: owner._waveforms.command(dict(action="status", capture_id=identity))["state"] == "completed")
-    handle = Handle()
-    assert owner._intensity_command(dict(action="stop", run_id=run_id), handle) is None
+    live = json.loads(intensity_command(owner, "status", run_id).returned[-1])
+    assert live["state"] == "running" and live["report_count"] == 4
+    handle = intensity_command(owner, "stop", run_id)
+    assert not handle.returned
     advance(owner, lambda: owner._diagnostic is None)
     assert not handle.failed and json.loads(handle.returned[-1])["state"] == "completed"
     assert spool.load() is None
@@ -134,7 +169,7 @@ def test_lp_and_photodiode_run_together_and_persist_before_release(acquisition, 
         assert (provenance["calibration"] is not None) == calibrated
     finally:
         reader.close()
-    assert json.loads(owner._intensity_command(dict(action="stop", run_id=run_id), Handle()))["state"] == "completed"
+    assert json.loads(intensity_command(owner, "stop", run_id).returned[-1])["state"] == "completed"
 
 
 def test_same_instrument_and_other_run_are_rejected(acquisition):
@@ -148,14 +183,14 @@ def test_same_instrument_and_other_run_are_rejected(acquisition):
         assert spool.load() is None
     finally:
         owner._waveforms.client = original
-    owner._intensity_command(dict(action="start", run_id=run_id, calibration=None), Handle())
+    intensity_command(owner, "start", run_id)
     with pytest.raises(ValueError, match="another Langmuir run"):
         owner._intensity_command(dict(action="stop", run_id=uuid.uuid4()), Handle())
 
 
 def test_failed_persistence_retains_photodiode_spool_for_recovery(acquisition):
     owner, run_id, _primary, _scope, spool, _library = acquisition
-    owner._intensity_command(dict(action="start", run_id=run_id, calibration=None), Handle())
+    intensity_command(owner, "start", run_id)
     original = owner._artifact_importer.import_snapshot
     owner._artifact_importer.import_snapshot = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full"))
     deadline = time.monotonic() + 3
@@ -170,13 +205,13 @@ def test_failed_persistence_retains_photodiode_spool_for_recovery(acquisition):
     assert spool.load() is not None
     assert not any(item.acknowledged for item in spool.load().snapshots)
     owner._artifact_importer.import_snapshot = original
-    handle = Handle()
-    assert owner._intensity_command(dict(action="recover", run_id=run_id), handle) is None
+    handle = intensity_command(owner, "recover", run_id)
+    assert not handle.returned
     advance(owner, lambda: owner._diagnostic is None)
     assert spool.load() is None
     status = json.loads(handle.returned[-1])
     assert status["state"] == "error" and status["cleanup_confirmed"]
-    assert json.loads(owner._intensity_command(dict(action="stop", run_id=run_id), Handle())) == status
+    assert json.loads(intensity_command(owner, "stop", run_id).returned[-1]) == status
 
 
 @pytest.mark.parametrize("direct_recovery", [False, True])
@@ -187,7 +222,7 @@ def test_restart_recovery_finds_original_lp_record_without_discarding_raw_data(a
     repository.create(profile)
     repository.close()
     binding = SourceCalibrationBinding("simulated", "photodiode", profile.profile_id, profile.revision)
-    owner._intensity_command(dict(action="start", run_id=run_id, calibration=binding), Handle())
+    intensity_command(owner, "start", run_id, binding)
     advance(owner, lambda: owner._diagnostic.report_count == 4)
     owner._capture_command("stop_capture", {"reason": "simulated process interruption"})
     owner._diagnostic.recording.close()
@@ -200,7 +235,7 @@ def test_restart_recovery_finds_original_lp_record_without_discarding_raw_data(a
     owner._reader = ExperimentReader(str(library_path), "exposure")
     try:
         if direct_recovery:
-            result = json.loads(owner._intensity_command(dict(action="recover", run_id=run_id), Handle()))
+            result = json.loads(intensity_command(owner, "recover", run_id).returned[-1])
             assert result["state"] == "recovered"
         else:
             message = owner._recover_orphaned_capture_session()
@@ -223,7 +258,7 @@ def test_restart_recovery_finds_original_lp_record_without_discarding_raw_data(a
 
 def test_ownership_cleanup_drains_primary_before_waiting_on_scope_transfer(acquisition):
     owner, run_id, _primary, _scope, _spool, _library = acquisition
-    owner._intensity_command(dict(action="start", run_id=run_id, calibration=None), Handle())
+    intensity_command(owner, "start", run_id)
     owner._ownership_cleanup_pending = (b"Controller disconnected", Handle())
     original = owner._waveforms.cleanup
     owner._waveforms.cleanup = lambda **_kwargs: pytest.fail("Scope cleanup must wait for primary drain")
@@ -238,7 +273,7 @@ def test_ownership_cleanup_drains_primary_before_waiting_on_scope_transfer(acqui
 
 def test_primary_ingestion_continues_during_blocked_waveform_worker(acquisition):
     owner, run_id, _primary, _scope, _spool, _library = acquisition
-    owner._intensity_command(dict(action="start", run_id=run_id, calibration=None), Handle())
+    intensity_command(owner, "start", run_id)
     entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
     original = owner._waveforms.process
     def blocked():

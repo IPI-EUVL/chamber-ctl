@@ -1,4 +1,5 @@
 """Ownership boundaries using the real controller paths and fake hardware."""
+import json
 import queue
 import threading
 import uuid
@@ -8,6 +9,7 @@ import pytest
 import segment_bytes
 
 from ipi_ecs.core.completion import Completion
+from ipi_ecs.dds.resource_client import _CommandContext
 from ipi_ecs.subsystems.experiment_client import ExperimentClient
 from chamber_ctl.cli import acquisition as acquisition_cli
 from chamber_ctl.gui import acquisition as acquisition_gui
@@ -254,6 +256,43 @@ def test_cancelled_queued_diagnostic_cannot_rearm_hardware():
 
     assert handle.error == b"claim was revoked"
     assert not subsystem._diagnostic_start_pending
+
+
+@pytest.mark.parametrize("action", ["start", "status", "stop", "recover"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_intensity_commands_begin_once_when_worker_executes(action, cancelled):
+    subsystem = controller()
+    active, calls = [True], []
+    owner = SimpleNamespace(lock=threading.RLock(), context_active=lambda _wire: active[0])
+    context = _CommandContext(owner, object())
+    handle = Handle(context)
+    handle.feedback = lambda _value: None
+    run_id = uuid.uuid4()
+    subsystem._intensity_command = lambda payload, _handle: calls.append(payload) or b"completed"
+
+    subsystem._on_intensity_command(uuid.uuid4(), json.dumps(dict(action=action, run_id=str(run_id))).encode(), handle)
+    assert handle.error is None and calls == []
+    # Authority can be revoked between receipt and execution. The worker must
+    # begin the queued command exactly once, checking its current authority.
+    active[0] = not cancelled
+    subsystem._process_control_requests()
+
+    if cancelled:
+        assert calls == [] and handle.result is None
+        assert b"cancelled or its claim is no longer active" in handle.error
+    else:
+        assert handle.error is None and handle.result == b"completed"
+        assert calls == [dict(action=action, run_id=run_id, calibration=None)]
+    assert subsystem._control_requests.empty()
+
+
+def test_malformed_intensity_request_is_rejected_before_execution():
+    subsystem = controller()
+    handle = Handle(SimpleNamespace(begin=lambda: pytest.fail("Malformed command began")))
+    handle.feedback = lambda _value: None
+    subsystem._on_intensity_command(uuid.uuid4(), b'{"action":"stop"}', handle)
+    assert handle.error is not None
+    assert subsystem._control_requests.empty()
 
 
 def test_cancelled_preinit_clears_queue_before_opening_capture():
