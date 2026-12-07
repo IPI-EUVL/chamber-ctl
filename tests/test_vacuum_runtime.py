@@ -270,6 +270,91 @@ def test_repeated_wall_timestamp_does_not_advance_pid_history_during_clock_drift
     assert model.state["i_term_sccm"] == first
 
 
+def test_missed_pressure_poll_holds_flow_then_expires_without_refreshing_last_good_time(monkeypatch):
+    model, provider, clock = runtime()
+    model.enable(provider.get_hardware_status())
+    good = observe(model, provider, clock, pressure=15)
+    model.tick(good)
+    history = (model.regulator._sample_time, model.regulator._integral, model.regulator._derivative)
+    gauge = replace(good.gauges[0], communication_error="Serial timeout", error="Serial timeout")
+    calls = []
+    monkeypatch.setattr(provider, "set_mfc_setpoint", lambda *args: calls.append(args))
+    clock.value += .5
+    held = replace(observe(model, provider, clock, pressure=15), gauges=(gauge,))
+    state = model.tick(held)
+    assert state["mode"] == "communication_hold" and not state["shutdown_requested"]
+    assert state["pressure_mtorr"] == pytest.approx(15)
+    assert state["communication_errors"] and not state["alarm_active"] and not state["faults"]
+    assert not calls
+    assert history == (model.regulator._sample_time, model.regulator._integral, model.regulator._derivative)
+    clock.value += 3
+    state = model.tick(replace(observe(model, provider, clock), gauges=(gauge,)))
+    assert state["mode"] == "pressure_trip" and state["shutdown_requested"]
+    assert "pressure_unavailable" in state["faults"]
+
+
+def test_uncertain_mfc_write_waits_for_reads_and_does_not_replay_or_request_shutdown(monkeypatch):
+    model, provider, clock = runtime()
+    model.configure(replace(model.settings, ki=0, kd=0), persist=False)
+    model.enable(provider.get_hardware_status())
+    snapshot = [observe(model, provider, clock, pressure=10)]
+    calls = []
+
+    def timeout(*args):
+        calls.append(args)
+        snapshot[0] = replace(snapshot[0], mfcs=(replace(snapshot[0].mfcs[0],
+            connected=False, measured_flow=None, setpoint=None, writes_enabled=False,
+            pid_ready=False, error="Write timed out", communication_error="Write timed out"),))
+        return False, "Write timed out; outcome unconfirmed"
+
+    monkeypatch.setattr(provider, "set_mfc_setpoint", timeout)
+    monkeypatch.setattr(provider, "get_hardware_status", lambda: snapshot[0])
+    state = model.tick(snapshot[0])
+    assert state["mode"] == "communication_hold" and state["command_sccm"] is None
+    assert state["communication_errors"] and not state["shutdown_requested"] and not state["faults"]
+    clock.value += .5
+    state = model.tick(snapshot[0])
+    assert state["mode"] == "communication_hold" and len(calls) == 1
+    assert not state["shutdown_requested"]
+    # A new read proves the command reached the device, without replaying it.
+    snapshot[0] = replace(snapshot[0],
+        gauges=(replace(snapshot[0].gauges[0], last_sample_time=clock()),),
+        mfcs=(replace(snapshot[0].mfcs[0], measured_flow=.3, setpoint=.3, connected=True,
+                      last_sample_time=clock(), pid_ready=True, writes_enabled=True,
+                      error=None, communication_error=None),))
+    state = model.tick(snapshot[0])
+    assert state["mode"] == "regulating" and state["command_sccm"] == pytest.approx(300)
+    assert not state["communication_errors"] and not state["shutdown_requested"]
+    assert len(calls) == 1
+
+
+def test_mfc_communication_grace_expires_to_shutdown_without_zeroing_good_pressure(monkeypatch):
+    model, provider, clock = runtime()
+    model.enable(provider.get_hardware_status())
+    good = observe(model, provider, clock)
+    missing = replace(good.mfcs[0], connected=False, measured_flow=None, setpoint=None,
+                      writes_enabled=False, pid_ready=False, communication_error="Serial timeout")
+    calls = []
+    monkeypatch.setattr(provider, "set_mfc_setpoint", lambda *args: calls.append(args))
+    monkeypatch.setattr(provider, "stop_mfc_flow", lambda *args: calls.append(args))
+    clock.value += 3.1
+    state = model.tick(replace(observe(model, provider, clock), mfcs=(missing,)))
+    assert state["mode"] == "fault_hold" and state["shutdown_requested"]
+    assert "flow_unavailable" in state["faults"] and "command_unavailable" in state["faults"]
+    assert not calls
+
+
+@pytest.mark.parametrize("kind", ["gauges", "mfcs"])
+def test_communication_recovery_is_required_before_new_regulation_start(kind):
+    model, provider, clock = runtime()
+    snapshot = observe(model, provider, clock)
+    channels = getattr(snapshot, kind)
+    snapshot = replace(snapshot, **{kind: (replace(channels[0], communication_error="Serial timeout"),)})
+    with pytest.raises(ValueError):
+        model.enable(snapshot)
+    assert not model.owns_output
+
+
 def test_lowering_active_pressure_limit_trips_immediately():
     model, provider, clock = runtime(two_mfcs=True)
     model.enable(provider.get_hardware_status())
@@ -339,18 +424,26 @@ def test_saved_legacy_profile_still_rejects_unknown_settings(tmp_path):
 
 
 @pytest.mark.parametrize("use_saved_limits", [False, True])
-def test_closed_loop_simulation_converges_and_stop_leaves_zero(use_saved_limits):
+@pytest.mark.parametrize("poll_interval", [.2, .5])
+def test_closed_loop_simulation_converges_and_stop_leaves_zero(use_saved_limits, poll_interval):
     settings = simulation_pressure_settings()
     if use_saved_limits:
         settings = replace(settings, pressure_min_mtorr=850,
                            pressure_max_mtorr=1150, flow_min_sccm=20, flow_max_sccm=50)
     model, provider, clock = runtime(settings=settings)
+    provider.config = replace(provider.config, poll_interval_s=poll_interval)
     model.enable(provider.get_hardware_status())
-    for _ in range(400):
-        clock.value += .5
+    started = clock()
+    settled = []
+    # Compare both rates over the same 200 seconds of physical plant time.
+    for index in range(1, round(200 / poll_interval) + 1):
+        clock.value = started + index * poll_interval
         model.tick(provider.refresh_hardware_status())
         assert model.state["mode"] != "pressure_trip"
+        if clock() - started >= 190:
+            settled.append(model.state["pressure_mtorr"])
     assert model.state["pressure_mtorr"] == pytest.approx(1000, abs=.1)
+    assert max(abs(value - 1000) for value in settled) < .1
     assert model.state["flow_sccm"] == pytest.approx(35, abs=.01)
     assert not model.state["faults"]
     assert not model.state["low_pressure_bypass"]

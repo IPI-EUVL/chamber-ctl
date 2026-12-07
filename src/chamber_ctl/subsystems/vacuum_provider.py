@@ -127,7 +127,7 @@ class VacuumConfig:
     mfc_bus: SerialBusConfig = field(default_factory=lambda: SerialBusConfig(baudrate=19200))
     gauges: tuple[GaugeConfig, ...] = ()
     mfcs: tuple[MFCConfig, ...] = ()
-    poll_interval_s: float = 0.5
+    poll_interval_s: float = 0.2
     stale_after_s: float = 3.0
 
     def __post_init__(self):
@@ -210,6 +210,13 @@ class GaugeStatus:
     connected: bool = False
     last_sample_time: float | None = None
     error: str | None = None
+    communication_error: str | None = None
+    pressure_raw: str | None = None
+    health_code: str | None = None
+    health_severity: str | None = None
+    health_message: str | None = None
+    health_sample_time: float | None = None
+    health_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +234,7 @@ class MFCStatus:
     reported_gas: str | None = None
     writes_enabled: bool = False
     pid_ready: bool = False
+    communication_error: str | None = None
 
 
 @dataclass(frozen=True)

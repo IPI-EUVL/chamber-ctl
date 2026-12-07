@@ -80,6 +80,7 @@ class VacuumControllerSubsystem:
         self._snapshot = self._provider.get_hardware_status()
         self._boot_id = str(uuid.uuid4())
         self._sequence = 0
+        self._poll_timing = {}
         self._control_error = None
         self._control_fault_recovered = False
         self._source_kv = None
@@ -181,7 +182,24 @@ class VacuumControllerSubsystem:
                     + (f": {error}" if error else ""),
                     "INFO" if healthy else "WARNING", throttle=not healthy,
                     event="vacuum_channel_state", channel_kind=kind, **channel)
+                if kind == "gauges" and (channel.get("health_sample_time") is not None or channel.get("health_error")):
+                    health_error = channel.get("health_error")
+                    severity = channel.get("health_severity")
+                    health_message = health_error or channel.get("health_message") or "Gauge health available"
+                    level = "WARNING" if health_error or severity in ("warning", "error") else "INFO"
+                    self._log_transition(("gauge_health", channel["channel_id"]),
+                        (channel.get("health_code"), severity, health_error),
+                        f"Vacuum {channel['channel_id']} health: {health_message}", level,
+                        event="vacuum_gauge_health", channel_id=channel["channel_id"],
+                        health_code=channel.get("health_code"), health_severity=severity,
+                        health_message=channel.get("health_message"), health_error=health_error)
         control = state["control"]
+        timing = state.get("polling", {})
+        if timing:
+            overrun = timing["overrun"]
+            self._log_transition("polling", overrun,
+                "Vacuum polling exceeds the configured interval" if overrun else "Vacuum polling meets the configured interval",
+                "WARNING" if overrun else "INFO", event="vacuum_poll_timing", **timing)
         faults = tuple(dict.fromkeys(control.get("faults", ())))
         alarms = tuple(dict.fromkeys(control.get("alarms", ())))
         level = "ERROR" if faults else "WARNING" if alarms else "INFO"
@@ -510,14 +528,28 @@ class VacuumControllerSubsystem:
             if hasattr(self, "_gas"):
                 self._control_tick()
             next_poll = 0.0
+            previous_poll = None
             while self._run and stop_flag.run():
                 if hasattr(self, "_gas_off_queue"):
                     self._drain_gas_off()
                 now = time.monotonic()
                 if now >= next_poll:
+                    poll_started = now
                     self._refresh()
                     self._control_tick()
-                    next_poll = time.monotonic() + self._config.poll_interval_s
+                    # The configured interval is start-to-start, not an extra
+                    # delay after serial I/O. Skip missed slots without bursts.
+                    finished = time.monotonic()
+                    interval = self._config.poll_interval_s
+                    elapsed_slots = max(1, math.ceil(max(0.0, finished - poll_started) / interval))
+                    next_poll = poll_started + elapsed_slots * interval
+                    actual_interval = None if previous_poll is None else poll_started - previous_poll
+                    self._poll_timing = dict(configured_interval_s=interval,
+                        cycle_duration_s=max(0.0, finished - poll_started),
+                        actual_interval_s=actual_interval,
+                        actual_rate_hz=1 / actual_interval if actual_interval and actual_interval > 0 else None,
+                        overrun=finished - poll_started > interval)
+                    previous_poll = poll_started
                 try:
                     kind, command, handle = self._queue.get(timeout=min(0.1, max(0.0, next_poll - time.monotonic())))
                 except queue.Empty:
@@ -583,6 +615,7 @@ class VacuumControllerSubsystem:
 
     def _publish(self):
         state = status_to_dict(self._snapshot, stale_after_s=self._config.stale_after_s)
+        state["polling"] = dict(getattr(self, "_poll_timing", {}))
         state["heartbeat"] = {"boot_id": self._boot_id, "sequence": self._sequence}
         control = {**self._control_state}
         if hasattr(self, "_gas"):
@@ -638,6 +671,9 @@ class VacuumControllerSubsystem:
         channels = state["gauges"] + state["mfcs"]
         unavailable = sum(not channel["connected"] for channel in channels)
         errors = [f"{channel['name']}: {channel['error']}" for channel in channels if channel["error"]]
+        health_warnings = [f"{channel['name']}: {channel.get('health_error') or channel.get('health_message')}"
+            for channel in state["gauges"] if channel.get("health_error")
+            or channel.get("health_severity") in ("warning", "error")]
         if control["faults"]:
             item = (StatusItem.STATE_ALARM, "; ".join(control["faults"]))
         elif control["alarms"]:
@@ -650,6 +686,12 @@ class VacuumControllerSubsystem:
             item = (StatusItem.STATE_WARN, f"{unavailable} vacuum channel(s) unavailable")
         elif errors:
             item = (StatusItem.STATE_WARN, errors[0])
+        elif health_warnings:
+            item = (StatusItem.STATE_WARN, health_warnings[0])
+        elif control.get("communication_errors"):
+            item = (StatusItem.STATE_WARN, "Communication delayed; holding flow for fresh readback")
+        elif state["polling"].get("overrun"):
+            item = (StatusItem.STATE_WARN, "Vacuum polling is slower than the configured interval")
         elif control.get("low_pressure_bypass") is True:
             item = (StatusItem.STATE_INFO, "Building pressure")
         else:

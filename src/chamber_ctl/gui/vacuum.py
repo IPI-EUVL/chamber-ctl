@@ -190,9 +190,36 @@ def format_channel_status(channel: dict, *, fresh: bool, now: float) -> str:
     timestamp = channel.get("last_sample_time")
     age = f"{max(0.0, now - timestamp):.1f} s ago" if _finite_number(timestamp) else "no sample yet"
     error = channel.get("error")
+    communication_error = channel.get("communication_error")
+    if communication_error and channel.get("connected") is True:
+        return f"Last good reading · {age} · communication retry: {communication_error}"
     if channel.get("connected") is not True:
         return f"Offline · {error or 'no device response'} · {age}"
     return f"{error} · {age}" if error else f"Live · {age}"
+
+
+def format_gauge_health(channel: dict, *, fresh: bool, now: float) -> str:
+    """Keep the slower diagnostic query distinct from the pressure sample."""
+    if not fresh or "health_code" not in channel:
+        return ""
+    timestamp = channel.get("health_sample_time")
+    age = now - timestamp if _finite_number(timestamp) else None
+    code = channel.get("health_code")
+    error = channel.get("health_error")
+    if code is None and error is None:
+        return ""
+    if error or age is None or not 0 <= age <= 15:
+        detail = f"last {code}: {channel.get('health_message')}" if code else "no health reply yet"
+        return f"Gauge health unavailable ({detail})" + (f" · {error}" if error else "")
+    return f"Gauge health: {code} · {channel.get('health_message') or 'Unknown status'} · {age:.1f} s ago"
+
+
+def format_poll_timing(timing: dict) -> str:
+    rate, interval = timing.get("actual_rate_hz"), timing.get("configured_interval_s")
+    if not _finite_number(rate) or not _finite_number(interval) or interval <= 0:
+        return ""
+    return f"Polling: {rate:.1f} Hz actual / {1 / interval:g} Hz requested" + \
+        (" · serial cycle exceeds requested interval" if timing.get("overrun") else "")
 
 
 def coalesce_vacuum_ui_updates(updates: list[tuple[str, object]]) -> tuple[tuple[str, object], ...]:
@@ -628,7 +655,9 @@ class VacuumControlGUI:
             else "HARDWARE · device pressure and flow"
         )
         if fresh:
-            self.__detail_text.set(self.__state.get("error") or "Readings update automatically. Flow commands apply to the selected controller.")
+            detail = self.__state.get("error") or "Readings update automatically. Flow commands apply to the selected controller."
+            timing = format_poll_timing(self.__state.get("polling", {}))
+            self.__detail_text.set(detail + ("\n" + timing if timing else ""))
         elif self.__received_at is not None:
             self.__detail_text.set("Vacuum readings are stale. Check the vacuum subsystem in Lifecycle and its device connections.")
         self.__render_gauges(self.__state["gauges"], fresh)
@@ -658,7 +687,10 @@ class VacuumControlGUI:
             self.__gauges_frame.columnconfigure(column, weight=1)
             name.configure(text=str(channel.get("name") or channel_id))
             pressure.configure(text=format_pressure(channel, fresh=fresh))
-            status.configure(text=format_channel_status(channel, fresh=fresh, now=time.time()))
+            now = time.time()
+            details = [format_channel_status(channel, fresh=fresh, now=now),
+                       format_gauge_health(channel, fresh=fresh, now=now)]
+            status.configure(text="\n".join(detail for detail in details if detail))
 
     def __render_mfcs(self, channels: list[dict], fresh: bool) -> None:
         identifiers = {channel["channel_id"] for channel in channels}
@@ -816,7 +848,10 @@ class VacuumControlGUI:
             f"Measured flow: {value('flow_sccm', 'SCCM')} "
             f"· command: {value('command_sccm', 'SCCM')} · source: {control.get('source_state', 'unknown')}"
         )
-        messages = list(dict.fromkeys(control.get("faults", []) + control.get("alarms", [])))
+        messages = list(dict.fromkeys(control.get("faults", []) + control.get("alarms", [])
+                                     + control.get("communication_errors", [])))
+        if control.get("mode") == "communication_hold":
+            messages.insert(0, "Holding flow while waiting for fresh instrument readback")
         if control.get("shutdown_requested"):
             messages.insert(0, "Safe source shutdown requested")
         if control.get("controller_fault_latched"):

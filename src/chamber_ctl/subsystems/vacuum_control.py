@@ -183,12 +183,17 @@ class PressureRegulator:
         self._derivative = 0.0
 
     def step(self, *, pressure_mtorr, flow_sccm, confirmed_command_sccm,
-             now, sample_time=None, source_running=None, safe_to_stop=False):
+             now, sample_time=None, source_running=None, safe_to_stop=False,
+             pressure_pending=False, flow_pending=False):
         """Evaluate a sample without performing I/O or acknowledging shutdown.
 
         ``safe_to_stop`` must be a fresh explicit source acknowledgement checked
         by the caller. False running state alone is insufficient permission to
         stop. Missing/stale source state is represented by ``None``.
+
+        Pending communication holds the actuator while the caller retries reads
+        within the last observation's freshness window. It never advances PID
+        history or masks a measured pressure limit or an expired pressure sample.
         """
         settings = self.settings
         faults = []
@@ -222,11 +227,11 @@ class PressureRegulator:
             faults.append("pressure_low")
         elif pressure is not None and pressure > settings.pressure_max_mtorr:
             faults.append("pressure_high")
-        if flow is None:
+        if flow is None and not flow_pending:
             faults.append("flow_unavailable")
-        elif flow < settings.flow_min_sccm:
+        elif flow is not None and flow < settings.flow_min_sccm:
             faults.append("flow_low")
-        elif flow > settings.flow_max_sccm:
+        elif flow is not None and flow > settings.flow_max_sccm:
             faults.append("flow_high")
         if pressure is not None:
             if pressure <= low_alarm_limit and not low_pressure_bypass:
@@ -257,6 +262,9 @@ class PressureRegulator:
         if not self._enabled and safe_stopped:
             self.reset_history()
             return decision("stopped", 0.0)
+        if pressure_pending or flow_pending:
+            return decision("communication_hold", None, i=self._integral,
+                            d=-settings.kd * self._derivative)
         if confirmed is None:
             faults.append("command_unavailable")
         if flow is None or confirmed is None:

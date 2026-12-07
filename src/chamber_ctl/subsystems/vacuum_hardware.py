@@ -12,8 +12,10 @@ import math
 import threading
 import time
 from dataclasses import replace
+from decimal import Decimal
 from typing import Callable
 
+from .vacuum_hpt import HPTFrameError, parse_hpt_health, parse_hpt_payload, parse_hpt_pressure_payload
 from .vacuum_provider import (
     GaugeConfig,
     GaugeStatus,
@@ -29,6 +31,10 @@ from .vacuum_provider import (
 
 class VacuumProtocolError(ValueError):
     """A device response cannot be used as a trustworthy observation."""
+
+
+class VacuumCommunicationError(VacuumProtocolError):
+    """A damaged frame is a missed observation, not a confirmed device fault."""
 
 
 # Alicat Serial Primer Rev. 2, p. 8: statuses may follow the ordinary frame.
@@ -57,30 +63,12 @@ def hpt_read_request(address: int, parameter: int = 740) -> bytes:
 
 def parse_hpt_pressure(response: bytes, address: int) -> float:
     """Validate the complete parameter-740 reply and decode pressure in mbar."""
-    if not response.endswith(b"\r"):
-        raise VacuumProtocolError("HPT200 reply is missing its terminator")
-    body, checksum = response[:-4], response[-4:-1]
-    if len(body) < 10 or not checksum.isdigit():
-        raise VacuumProtocolError("Malformed HPT200 reply")
-    if sum(body) % 256 != int(checksum):
-        raise VacuumProtocolError("HPT200 checksum mismatch")
-    if not body[:10].isdigit():
-        raise VacuumProtocolError("Malformed HPT200 header")
-    if body[:3] != f"{address:03d}".encode("ascii"):
-        raise VacuumProtocolError("HPT200 address mismatch")
-    if body[3:8] != b"10740":
-        raise VacuumProtocolError("Unexpected HPT200 action or parameter")
-    payload = body[10:]
-    if int(body[8:10]) != len(payload):
-        raise VacuumProtocolError("HPT200 payload length mismatch")
-    if payload in (b"NO_DEF", b"_RANGE", b"_LOGIC"):
-        raise VacuumProtocolError(f"HPT200 error: {payload.decode('ascii')}")
-    if len(payload) != 6 or not payload.isdigit():
-        raise VacuumProtocolError("Invalid HPT200 pressure payload")
-    pressure = int(payload[:4]) / 1000.0 * 10.0 ** (int(payload[4:]) - 20)
-    if not math.isfinite(pressure) or pressure <= 0:
-        raise VacuumProtocolError("HPT200 pressure is not a positive finite value")
-    return pressure
+    try:
+        return parse_hpt_pressure_payload(parse_hpt_payload(response, address, 740))
+    except HPTFrameError as exc:
+        raise VacuumCommunicationError(str(exc)) from exc
+    except ValueError as exc:
+        raise VacuumProtocolError(str(exc)) from exc
 
 
 def _finite_number(value: str, description: str) -> float:
@@ -131,6 +119,16 @@ def _flow_value(value: str, label: str, config: MFCConfig, description: str) -> 
     if not math.isfinite(converted) or (native != 0.0 and converted == 0.0):
         raise VacuumProtocolError(f"Alicat {description} cannot be represented in configured {config.units}")
     return converted
+
+
+def _flow_resolution(value: str, label: str, config: MFCConfig) -> float:
+    """Convert the last reported decimal place without assuming extra precision."""
+    exponent = Decimal(value).as_tuple().exponent
+    resolution = float("inf") if exponent > 308 else 10.0 ** exponent
+    resolution = convert_flow_units(resolution, label, config.units)
+    # The default Alicat format has five digits; a short or malformed precision
+    # field must not grant an arbitrarily large agreement tolerance.
+    return min(resolution, config.full_scale * 1e-4)
 
 
 def parse_alicat_setpoint(response: bytes, config: MFCConfig, *, operation="LS reply") -> tuple[float, float]:
@@ -260,6 +258,7 @@ class _SerialBus:
                     raise OSError("Incomplete serial write; command outcome is unknown")
                 received = 0
                 line = bytearray()
+                trace = bytearray()
                 while received < 1024:
                     remaining = deadline - self._monotonic()
                     if remaining <= 0:
@@ -269,6 +268,8 @@ class _SerialBus:
                     if not chunk or self._monotonic() > deadline:
                         break
                     received += len(chunk)
+                    if len(trace) < 160:
+                        trace.extend(chunk)
                     line.extend(chunk)
                     if len(line) > 256:
                         raise VacuumProtocolError("Serial reply exceeds the supported line length")
@@ -279,7 +280,11 @@ class _SerialBus:
                             continue  # Some USB adapters echo their own transmitted bytes.
                         if matches(response):
                             return response
-                raise TimeoutError("No complete matching reply before the serial timeout")
+                raise TimeoutError(
+                    f"No complete matching reply before the serial timeout "
+                    f"({self.config.port}, {self.config.timeout_s:g} s); "
+                    f"request {request[:80]!r}; received {bytes(trace)!r}"
+                    + ("..." if received > len(trace) else ""))
             except OSError as exc:
                 # A quiet device must not disconnect another unit on the same bus.
                 if not isinstance(exc, TimeoutError):
@@ -307,6 +312,8 @@ class HardwareVacuumProvider(VacuumProvider):
         self._mfc_bus = _SerialBus(config.mfc_bus, serial_factory, monotonic)
         self._started = False
         self._last_poll = float("-inf")
+        self._mfc_verified = {}
+        self._next_health_poll = {}
         self._gauges = {
             item.channel_id: GaugeStatus(item.channel_id, item.name, item.address)
             for item in config.gauges
@@ -322,12 +329,15 @@ class HardwareVacuumProvider(VacuumProvider):
         with self._lock:
             self._started = True
             self._last_poll = float("-inf")
+            self._mfc_verified.clear()
+            self._next_health_poll = {item.channel_id: self._monotonic() + 5.0 for item in self.config.gauges}
 
     def stop(self) -> None:
         # Serialize shutdown with a poll/command so it cannot reopen a closed port.
         with self._poll_lock:
             with self._mfc_bus.lock, self._gauge_bus.lock, self._lock:
                 self._started = False
+                self._mfc_verified.clear()
                 self._mfc_bus.close()
                 self._gauge_bus.close()
                 for key, status in self._gauges.items():
@@ -383,27 +393,48 @@ class HardwareVacuumProvider(VacuumProvider):
                     except (OSError, ValueError) as exc:
                         self._mfc_failure(config, exc)
             for config in self.config.gauges:
+                # Diagnostic reads run slowly and before pressure, so a missing
+                # health reply cannot replace or age the next pressure sample.
+                if self._monotonic() >= self._next_health_poll.get(config.channel_id, 0.0):
+                    self._read_gauge_health(config)
+                    self._next_health_poll[config.channel_id] = self._monotonic() + 5.0
                 try:
-                    pressure = self._read_gauge(config)
+                    pressure, raw = self._read_gauge(config)
                     with self._lock:
-                        self._gauges[config.channel_id] = GaugeStatus(
-                            config.channel_id, config.name, config.address,
-                            pressure_mbar=pressure, connected=True, last_sample_time=self._clock()
+                        self._gauges[config.channel_id] = replace(
+                            self._gauges[config.channel_id], pressure_mbar=pressure,
+                            pressure_raw=raw, connected=True, last_sample_time=self._clock(),
+                            error=None, communication_error=None,
                         )
                 except (OSError, ValueError) as exc:
                     with self._lock:
+                        previous = self._gauges[config.channel_id]
+                        retryable = isinstance(exc, (OSError, VacuumCommunicationError))
                         self._gauges[config.channel_id] = replace(
-                            self._gauges[config.channel_id], pressure_mbar=None,
-                            connected=False, error=str(exc)
+                            previous, pressure_mbar=previous.pressure_mbar if retryable else None,
+                            connected=previous.connected if retryable else False, error=str(exc),
+                            communication_error=str(exc) if retryable else None,
                         )
             return self.get_hardware_status()
 
-    def _read_gauge(self, config: GaugeConfig) -> float:
-        response = self._gauge_bus.exchange(
-            hpt_read_request(config.address),
-            lambda line: line.startswith(f"{config.address:03d}".encode("ascii")),
-        )
-        return parse_hpt_pressure(response, config.address)
+    def _gauge_exchange(self, config: GaugeConfig, parameter: int) -> bytes:
+        prefix = f"{config.address:03d}10{parameter:03d}".encode("ascii")
+        return self._gauge_bus.exchange(
+            hpt_read_request(config.address, parameter), lambda line: line.startswith(prefix))
+
+    def _read_gauge(self, config: GaugeConfig) -> tuple[float, str]:
+        response = self._gauge_exchange(config, 740)
+        return parse_hpt_pressure(response, config.address), parse_hpt_payload(response, config.address, 740)
+
+    def _read_gauge_health(self, config: GaugeConfig) -> None:
+        try:
+            health = parse_hpt_health(self._gauge_exchange(config, 303), config.address)
+            changes = dict(health_code=health.code, health_severity=health.severity,
+                           health_message=health.message, health_sample_time=self._clock(), health_error=None)
+        except (OSError, ValueError) as exc:
+            changes = dict(health_error=str(exc))
+        with self._lock:
+            self._gauges[config.channel_id] = replace(self._gauges[config.channel_id], **changes)
 
     def _mfc_exchange(self, config: MFCConfig, command: str) -> bytes:
         prefix = config.address.encode("ascii") + b" "
@@ -412,16 +443,26 @@ class HardwareVacuumProvider(VacuumProvider):
             lambda line: line.startswith(prefix),
         )
 
-    def _read_mfc(self, config: MFCConfig) -> tuple[MFCStatus, tuple[float, float]]:
+    def _read_mfc(self, config: MFCConfig, *, expected_setpoint=None) -> tuple[MFCStatus, tuple[float, float]]:
+        with self._lock:
+            self._mfc_verified.pop(config.channel_id, None)
         if config.protocol_mode != "ls" or config.unit_code is None:
             raise VacuumProtocolError("Only explicitly configured Alicat LS profiles are supported")
         limits = _parse_alicat_range(self._mfc_exchange(config, "LR"), config)
         setpoint_reply = self._mfc_exchange(config, "LS")
         actual, _ = parse_alicat_setpoint(setpoint_reply, config, operation="LS readback")
+        setpoint_fields = _alicat_fields(setpoint_reply, config.address, "LS readback")
+        actual_resolution = _flow_resolution(setpoint_fields[1], setpoint_fields[4], config)
         frame_reply = self._mfc_exchange(config, "")
         flow, frame_setpoint, gas = parse_alicat_frame(frame_reply, config)
-        if not self._same_setpoint(actual, frame_setpoint, config):
-            raw_setpoint = _alicat_fields(frame_reply, config.address)[config.setpoint_index]
+        raw_setpoint = _alicat_fields(frame_reply, config.address)[config.setpoint_index]
+        frame_resolution = _flow_resolution(raw_setpoint, config.frame_setpoint_units or config.units, config)
+        if expected_setpoint == 0 and (actual != 0 or frame_setpoint != 0):
+            raise _alicat_reply_error(frame_reply, "zero readback",
+                "Alicat independent readback does not confirm zero setpoint; "
+                f"LS reply {_alicat_reply_text(setpoint_reply)}")
+        if not self._same_setpoint(actual, frame_setpoint, config,
+                                   actual_resolution, frame_resolution):
             frame_units = (config.frame_setpoint_units if config.frame_setpoint_units is not None else
                            f"{config.units} assumed because frame_setpoint_units is unset")
             raise _alicat_reply_error(frame_reply, "setpoint comparison",
@@ -430,6 +471,18 @@ class HardwareVacuumProvider(VacuumProvider):
                 f"{raw_setpoint} ({frame_units}) -> {frame_setpoint:g} {config.units}. "
                 "Check frame_setpoint_units and setpoint_index in vacuum-settings.json; "
                 f"LS reply {_alicat_reply_text(setpoint_reply)}")
+        if expected_setpoint is not None and not self._same_setpoint(
+                actual, expected_setpoint, config, actual_resolution):
+            raise _alicat_reply_error(setpoint_reply, "LS readback",
+                "Alicat readback does not confirm the requested setpoint: "
+                f"requested {expected_setpoint:.12g} {config.units}, read back {actual:.12g} {config.units}")
+        status = self._mfc_status(config, flow, actual, gas)
+        if status.pid_ready:
+            with self._lock:
+                self._mfc_verified[config.channel_id] = (config, limits, self._monotonic())
+        return status, limits
+
+    def _mfc_status(self, config: MFCConfig, flow: float, setpoint: float, gas: str) -> MFCStatus:
         enabled = bool(
             config.writes_enabled and config.expected_gas
             and gas.casefold() == config.expected_gas.casefold()
@@ -441,25 +494,64 @@ class HardwareVacuumProvider(VacuumProvider):
             error = "Setpoint writes are disabled until this MFC is commissioned"
         return MFCStatus(
             config.channel_id, config.name, config.address, config.units, config.full_scale,
-            measured_flow=flow, setpoint=actual, connected=True,
+            measured_flow=flow, setpoint=setpoint, connected=True,
             last_sample_time=self._clock(), error=error, reported_gas=gas,
             writes_enabled=enabled,
             pid_ready=bool(
                 enabled and config.measurement_units and config.frame_setpoint_units
                 and {"sccm": 12, "slpm": 7}.get(config.units.casefold()) == config.unit_code
             ),
-        ), limits
+        )
+
+    def _read_mfc_command_result(self, config: MFCConfig, value: float,
+                                 acknowledged: float, acknowledged_resolution: float) -> MFCStatus:
+        reply = self._mfc_exchange(config, "")
+        flow, setpoint, gas = parse_alicat_frame(reply, config)
+        fields = _alicat_fields(reply, config.address)
+        resolution = _flow_resolution(fields[config.setpoint_index], config.frame_setpoint_units, config)
+        if (not self._same_setpoint(setpoint, value, config, resolution)
+                or not self._same_setpoint(setpoint, acknowledged, config,
+                                           resolution, acknowledged_resolution)):
+            raise _alicat_reply_error(reply, "ordinary-frame readback",
+                "Alicat readback does not confirm the requested setpoint: "
+                f"requested {value:.12g} {config.units}, read back {setpoint:.12g} {config.units}; "
+                f"acknowledged {acknowledged:.12g} {config.units}")
+        return self._mfc_status(config, flow, setpoint, gas)
+
+    def _verified_mfc_limits(self, config: MFCConfig, current: MFCStatus):
+        with self._lock:
+            verified = self._mfc_verified.get(config.channel_id)
+            if verified is not None:
+                previous_config, limits, checked_at = verified
+                age = self._monotonic() - checked_at
+                if (previous_config == config and current.pid_ready and not current.error
+                        and not current.communication_error
+                        and 0 <= age < min(self.config.poll_interval_s, self.config.stale_after_s)):
+                    return limits
+                self._mfc_verified.pop(config.channel_id, None)
+        return None
 
     @staticmethod
-    def _same_setpoint(left: float, right: float, config: MFCConfig) -> bool:
-        # Allow display quantization without accepting a materially clamped value.
-        return math.isclose(left, right, rel_tol=1e-6, abs_tol=config.full_scale * 1e-5)
+    def _same_setpoint(left: float, right: float, config: MFCConfig,
+                       left_resolution=0.0, right_resolution=0.0) -> bool:
+        # Each reported value represents a rounding interval of half its last
+        # digit. An unrounded requested value contributes no uncertainty.
+        tolerance = max(config.full_scale * 1e-5, (left_resolution + right_resolution) / 2)
+        tolerance += 4 * max(math.ulp(left), math.ulp(right), math.ulp(tolerance))
+        return math.isclose(left, right, rel_tol=1e-6, abs_tol=tolerance)
 
-    def _mfc_failure(self, config: MFCConfig, error: Exception) -> None:
+    def _mfc_failure(self, config: MFCConfig, error: Exception, *, message=None) -> None:
         with self._lock:
+            if isinstance(error, OSError) and not isinstance(error, TimeoutError):
+                # A transport failure closes the shared port; every controller
+                # must be verified again after that connection is reopened.
+                self._mfc_verified.clear()
+            else:
+                self._mfc_verified.pop(config.channel_id, None)
             self._mfcs[config.channel_id] = replace(
                 self._mfcs[config.channel_id], measured_flow=None, setpoint=None,
-                connected=False, writes_enabled=False, pid_ready=False, error=str(error)
+                connected=False, writes_enabled=False, pid_ready=False, error=message or str(error),
+                communication_error=(message or str(error)) if isinstance(error, OSError) else None,
             )
 
     def set_mfc_setpoint(self, channel_id: str, value: float) -> tuple[bool, str]:
@@ -479,10 +571,16 @@ class HardwareVacuumProvider(VacuumProvider):
                     return False, "MFC has no fresh connection; command was not queued"
             attempted = False
             try:
-                # Refresh gas, control variable and limits at execution, not GUI entry.
-                before, (lower, upper) = self._read_mfc(config)
-                with self._lock:
-                    self._mfcs[channel_id] = before
+                # A full poll verifies gas, control variable, units and limits.
+                # Reuse it for at most one polling interval; front-panel changes
+                # are detected by the next full poll, never postponed by writes.
+                limits = self._verified_mfc_limits(config, current) if value > 0 else None
+                before = current
+                if limits is None:
+                    before, limits = self._read_mfc(config)
+                    with self._lock:
+                        self._mfcs[channel_id] = before
+                lower, upper = limits
                 if not before.writes_enabled:
                     return False, before.error or "MFC setpoint writes are disabled"
                 if not lower <= value <= upper:
@@ -493,17 +591,23 @@ class HardwareVacuumProvider(VacuumProvider):
                     acknowledgement, config,
                     operation="LS command acknowledgment"
                 )
-                if not self._same_setpoint(requested, value, config):
+                fields = _alicat_fields(acknowledgement, config.address, "LS command acknowledgment")
+                requested_resolution = _flow_resolution(fields[2], fields[4], config)
+                actual_resolution = _flow_resolution(fields[1], fields[4], config)
+                if value == 0 and (actual != 0 or requested != 0):
+                    raise _alicat_reply_error(acknowledgement, "LS zero acknowledgment",
+                        "Alicat acknowledgement does not confirm zero setpoint")
+                if not self._same_setpoint(requested, value, config, requested_resolution):
                     raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
                         f"Alicat acknowledgement does not match the requested setpoint: "
-                        f"sent {value:g} {config.units}, acknowledged request {requested:g} {config.units}")
-                if not self._same_setpoint(actual, value, config):
+                        f"sent {value:.12g} {config.units}, acknowledged request {requested:.12g} {config.units}")
+                if not self._same_setpoint(actual, value, config, actual_resolution):
                     raise _alicat_reply_error(acknowledgement, "LS command acknowledgment",
-                        f"Alicat limited the setpoint to {actual:g} {config.units}; requested {value:g} {config.units}")
-                after, _ = self._read_mfc(config)
-                if not self._same_setpoint(after.setpoint, value, config):
-                    raise VacuumProtocolError("Alicat readback does not confirm the requested setpoint: "
-                        f"requested {value:g} {config.units}, read back {after.setpoint:g} {config.units}")
+                        f"Alicat limited the setpoint to {actual:.12g} {config.units}; requested {value:.12g} {config.units}")
+                if value > 0 and before.pid_ready:
+                    after = self._read_mfc_command_result(config, value, actual, actual_resolution)
+                else:
+                    after, _ = self._read_mfc(config, expected_setpoint=value)
                 if not after.writes_enabled:
                     raise VacuumProtocolError(after.error or "MFC configuration changed during the command")
                 with self._lock:
@@ -513,7 +617,7 @@ class HardwareVacuumProvider(VacuumProvider):
                 message = str(exc)
                 if attempted:
                     message += "; command outcome is unconfirmed and was not retried"
-                self._mfc_failure(config, VacuumProtocolError(message))
+                self._mfc_failure(config, exc, message=message)
                 return False, message
 
     def stop_mfc_flow(self, channel_id: str) -> tuple[bool, str]:
@@ -542,7 +646,7 @@ class HardwareVacuumProvider(VacuumProvider):
                 # must never turn a small positive demand into a confirmed stop.
                 if actual != 0.0 or requested != 0.0:
                     raise VacuumProtocolError("Alicat acknowledgement does not confirm zero setpoint")
-                after, _ = self._read_mfc(config)
+                after, _ = self._read_mfc(config, expected_setpoint=0)
                 if after.setpoint != 0.0:
                     raise VacuumProtocolError("Alicat independent readback does not confirm zero setpoint")
                 with self._lock:
@@ -550,5 +654,5 @@ class HardwareVacuumProvider(VacuumProvider):
                 return True, f"MFC zero setpoint confirmed in {config.units}"
             except (OSError, ValueError) as exc:
                 message = f"{exc}; zero command outcome is unconfirmed and was not retried"
-                self._mfc_failure(config, VacuumProtocolError(message))
+                self._mfc_failure(config, exc, message=message)
                 return False, message

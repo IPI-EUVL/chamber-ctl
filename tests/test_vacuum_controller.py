@@ -593,6 +593,38 @@ def test_provider_failure_is_not_replayed(monkeypatch):
     assert not handle.result()["ok"]
 
 
+@pytest.mark.parametrize("duration,expected", [(.2, [0, .5, 1]), (.5, [0, .5, 1]), (.75, [0, 1, 2])])
+def test_poll_interval_is_start_to_start_and_skips_missed_slots(monkeypatch, duration, expected):
+    ctl = controller()
+    ctl._config = replace(ctl._config, poll_interval_s=.5)
+    clock, starts = [0.0], []
+    monkeypatch.setattr(vacuum.time, "monotonic", lambda: clock[0])
+
+    class ClockQueue(queue.Queue):
+        def get(self, block=True, timeout=None):
+            if not block:
+                return super().get(block=False)
+            clock[0] += timeout
+            raise queue.Empty
+
+    ctl._queue = ClockQueue()
+    ctl._control_tick = lambda: None
+
+    def refresh():
+        starts.append(clock[0])
+        clock[0] += duration
+        if len(starts) == 3:
+            ctl._run = False
+
+    ctl._refresh = refresh
+    ctl._worker(SimpleNamespace(run=lambda: True))
+    assert starts == pytest.approx(expected)
+    assert ctl._poll_timing["cycle_duration_s"] == pytest.approx(duration)
+    assert ctl._poll_timing["actual_interval_s"] == pytest.approx(expected[1])
+    assert ctl._poll_timing["actual_rate_hz"] == pytest.approx(1 / expected[1])
+    assert ctl._poll_timing["overrun"] is (duration > .5)
+
+
 def test_release_barrier_waits_for_active_io_and_does_not_zero_flow():
     entered, release = threading.Event(), threading.Event()
     provider = SimulatedVacuumProvider()

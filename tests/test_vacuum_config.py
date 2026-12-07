@@ -42,6 +42,14 @@ def test_mfc_bus_default_baud_is_consistent_when_a_port_is_supplied(tmp_path):
     assert load_config(path).mfc_bus.baudrate == 19200
 
 
+def test_new_polling_default_preserves_existing_explicit_interval(tmp_path):
+    path = tmp_path / "vacuum-settings.json"
+    path.write_text('{}', encoding="utf-8")
+    assert load_config(path).poll_interval_s == 0.2
+    path.write_text('{"poll_interval_s":0.5}', encoding="utf-8")
+    assert load_config(path).poll_interval_s == 0.5
+
+
 @pytest.mark.parametrize("text", ['[]', '{', '{"gauges":null}', '{"poll_interval_s":NaN}',
     '{"unknown_setting":1}', '{"mfc_bus":{"timeot_s":0.2}}'])
 def test_malformed_config_identifies_file_and_never_falls_back(tmp_path, text):

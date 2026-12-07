@@ -108,6 +108,32 @@ def test_flow_formatting_separates_measured_flow_and_confirmed_setpoint():
     assert format_flow(_mfc(), "measured_flow", fresh=True) == "2400 SCCM"
     assert format_flow(_mfc(), "setpoint", fresh=True) == "2500 SCCM"
     assert format_flow(_mfc(), "setpoint", fresh=False) == "N/A SCCM"
+
+
+def test_transient_pressure_failure_shows_last_good_reading_and_its_true_age():
+    gauge = _state()["gauges"][0] | {"error": "timeout", "communication_error": "timeout"}
+    assert format_pressure(gauge, fresh=True) != "N/A mTorr"
+    assert format_channel_status(gauge, fresh=True, now=101.4) == \
+        "Last good reading · 1.4 s ago · communication retry: timeout"
+
+
+def test_gauge_health_is_separate_from_pressure_freshness():
+    gauge = _state()["gauges"][0] | dict(health_code="Wrn001", health_severity="warning",
+        health_message="Filament 1 defective; automatic fallback to filament 2", health_sample_time=100)
+    health = vacuum_gui.format_gauge_health(gauge, fresh=True, now=104)
+    assert "Wrn001" in health and "filament 2" in health and "4.0 s ago" in health
+    assert format_pressure(gauge, fresh=True) != "N/A mTorr"
+    assert "unavailable" in vacuum_gui.format_gauge_health(gauge, fresh=True, now=116)
+    assert "unavailable" in vacuum_gui.format_gauge_health(gauge, fresh=True, now=99)
+    assert "unavailable" in vacuum_gui.format_gauge_health(gauge | {"health_error": "timeout"}, fresh=True, now=101)
+    assert vacuum_gui.format_gauge_health(gauge, fresh=False, now=101) == ""
+
+
+def test_poll_timing_displays_achieved_rate_separately_from_requested_rate():
+    assert vacuum_gui.format_poll_timing({}) == ""
+    timing = dict(actual_rate_hz=3.1, configured_interval_s=0.2, overrun=True)
+    text = vacuum_gui.format_poll_timing(timing)
+    assert "3.1 Hz actual / 5 Hz requested" in text and "exceeds" in text
     assert format_flow(_mfc(connected=False), "setpoint", fresh=True) == "N/A SCCM"
 
 

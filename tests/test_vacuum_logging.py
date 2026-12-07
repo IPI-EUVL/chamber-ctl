@@ -151,6 +151,45 @@ def test_shutdown_and_gas_fault_logs_include_acknowledgement_identity():
     assert transition["shutdown_request_id"] == "request-1" and transition["source_state"] == "running"
 
 
+def test_gauge_health_reports_changes_independently_of_pressure_and_deduplicates():
+    ctl, records = controller()
+    state = status_to_dict(ctl._snapshot)
+    state["control"] = ctl._control_state
+    gauge = state["gauges"][0]
+    gauge.update(health_code=0, health_severity="info", health_message="Normal", health_sample_time=1000)
+    ctl._log_state(state)
+    records.clear()
+    gauge.update(health_code=1, health_severity="warning", health_message="Filament warning")
+    ctl._log_state(state)
+    ctl._log_state(state)
+    assert len(records) == 1 and records[0]["event"] == "vacuum_gauge_health"
+    assert records[0]["level"] == "WARNING" and records[0]["health_code"] == 1
+    assert gauge["connected"] and not state["control"]["faults"]
+    gauge.update(health_code=0, health_severity="info", health_message="Normal")
+    ctl._log_state(state)
+    assert records[-1]["level"] == "INFO"
+    gauge["health_error"] = "Health read timeout"
+    ctl._log_state(state)
+    assert records[-1]["health_error"] == "Health read timeout" and records[-1]["level"] == "WARNING"
+
+
+def test_poll_overrun_is_logged_once_until_recovery():
+    ctl, records = controller()
+    state = status_to_dict(ctl._snapshot)
+    state["control"] = ctl._control_state
+    state["polling"] = dict(configured_interval_s=.5, cycle_duration_s=.7,
+                            actual_interval_s=1, actual_rate_hz=1, overrun=True)
+    ctl._log_state(state)
+    for duration in (.8, .9, .75):
+        state["polling"]["cycle_duration_s"] = duration
+        ctl._log_state(state)
+    timing = [item for item in records if item["event"] == "vacuum_poll_timing"]
+    assert len(timing) == 1 and timing[0]["level"] == "WARNING"
+    state["polling"].update(cycle_duration_s=.2, actual_interval_s=.5, actual_rate_hz=2, overrun=False)
+    ctl._log_state(state)
+    assert records[-1]["event"] == "vacuum_poll_timing" and records[-1]["level"] == "INFO"
+
+
 def test_startup_reports_missing_frame_units_with_full_configuration():
     ctl, records = controller()
     ctl._snapshot = replace(ctl._snapshot, backend="hardware")

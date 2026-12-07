@@ -21,6 +21,14 @@ def sccm_factor(units):
     raise ValueError("Pressure control requires verified SCCM or SLPM units")
 
 
+def _communication_pending(item, now, timeout):
+    """A missed exchange gets only the remaining lifetime of its last good read."""
+    stamp = item.get("last_sample_time")
+    return bool(item.get("communication_error") and isinstance(stamp, (int, float))
+                and not isinstance(stamp, bool) and math.isfinite(stamp)
+                and 0 <= now - stamp <= timeout)
+
+
 class SourceInterlock:
     """Fresh advancing source reports; old safe-stop confirmations cannot release gas."""
 
@@ -127,7 +135,8 @@ class PressureRuntime:
                     settings=None, pressure_mtorr=None, setpoint_mtorr=None,
                     effective_setpoint_mtorr=None, flow_sccm=None, command_sccm=None,
                     alarm_active=False, alarms=[], faults=[], shutdown_requested=False,
-                    shutdown_request_id=None, source_state="unknown", low_pressure_bypass=False)
+                    shutdown_request_id=None, source_state="unknown", low_pressure_bypass=False,
+                    communication_errors=[])
 
     @property
     def owns_output(self):
@@ -201,9 +210,10 @@ class PressureRuntime:
         state = status_to_dict(snapshot, now=self.wall_clock(), stale_after_s=self.provider.config.stale_after_s)
         mfc = next(item for item in state["mfcs"] if item["channel_id"] == self.settings.mfc_id)
         gauge = next(item for item in state["gauges"] if item["channel_id"] == self.settings.gauge_id)
-        if not gauge["connected"] or gauge["pressure_mbar"] is None:
+        if not gauge["connected"] or gauge["pressure_mbar"] is None or gauge.get("communication_error"):
             raise ValueError("A fresh chamber pressure is required to start regulation")
-        if not mfc["connected"] or not mfc["writes_enabled"] or not mfc.get("pid_ready"):
+        if (not mfc["connected"] or not mfc["writes_enabled"] or not mfc.get("pid_ready")
+                or mfc.get("communication_error")):
             raise ValueError("Verify MFC measurement units, setpoint units, gas and full scale before pressure control")
         if self.settings.kp == self.settings.ki == self.settings.kd == 0:
             raise ValueError("At least one PID gain must be positive")
@@ -239,10 +249,14 @@ class PressureRuntime:
             return self.state
         now, wall = self.clock(), self.wall_clock()
         settings = self.settings
-        state = status_to_dict(snapshot, now=wall, stale_after_s=min(
-            self.provider.config.stale_after_s, settings.sample_timeout_s))
+        timeout = min(self.provider.config.stale_after_s, settings.sample_timeout_s)
+        state = status_to_dict(snapshot, now=wall, stale_after_s=timeout)
         gauge = next((item for item in state["gauges"] if item["channel_id"] == settings.gauge_id), {})
         mfc = next((item for item in state["mfcs"] if item["channel_id"] == settings.mfc_id), {})
+        pressure_pending = _communication_pending(gauge, wall, timeout)
+        flow_pending = _communication_pending(mfc, wall, timeout)
+        communication_errors = [f"{item.get('name', item.get('channel_id'))}: {item['communication_error']}"
+            for item, pending in ((gauge, pressure_pending), (mfc, flow_pending)) if pending]
         pressure = gauge.get("pressure_mbar")
         pressure = pressure * MBAR_TO_MTORR if pressure is not None and pressure >= 0 else None
         factor = sccm_factor(mfc.get("units", "SCCM"))
@@ -260,11 +274,13 @@ class PressureRuntime:
             self._gas_shutdown_requested = False
         decision = self.regulator.step(pressure_mtorr=pressure, flow_sccm=flow,
             confirmed_command_sccm=confirmed, now=now, sample_time=sample,
-            source_running=running, safe_to_stop=safe)
+            source_running=running, safe_to_stop=safe,
+            pressure_pending=pressure_pending, flow_pending=flow_pending)
         self._decision = decision
         faults, alarms = list(decision.faults), list(decision.alarms)
         self.emergency = self.owns_output and decision.mode == "pressure_trip"
         output = decision.command_sccm
+        mode = decision.mode
         self.error = None
         if self.emergency:
             if not self._last_trip:
@@ -304,8 +320,18 @@ class PressureRuntime:
                 except Exception as exc:
                     ok, message = False, str(exc)
                 if not ok:
-                    faults.append(f"Flow command failed: {message}")
-                    self.regulator.reset_history()
+                    observed = self.provider.get_hardware_status()
+                    failed = next((asdict(item) for item in observed.mfcs
+                                   if item.channel_id == settings.mfc_id), {})
+                    if _communication_pending(failed, self.wall_clock(), timeout):
+                        # The write may have reached the MFC. Leave its outcome
+                        # unknown and let the next ordinary read reconcile it;
+                        # do not replay the command or replace it with zero.
+                        communication_errors.append(f"Flow command awaiting readback: {message}")
+                        mode = "communication_hold"
+                    else:
+                        faults.append(f"Flow command failed: {message}")
+                        self.regulator.reset_history()
         self._last_trip = self.emergency
         request = self._gas_shutdown_requested or (self.owns_output and (
             bool(faults) or decision.shutdown_requested or (not self.regulator.enabled and not safe)))
@@ -315,12 +341,13 @@ class PressureRuntime:
         actual = next((item for item in observed.mfcs if item.channel_id == settings.mfc_id), None)
         actual_command = actual.setpoint * factor if actual and actual.connected and actual.setpoint is not None else None
         self.state = dict(configured=True, enabled=self.regulator.enabled, owns_output=self.owns_output,
-            settings=asdict(settings), mode=decision.mode, pressure_mtorr=decision.pressure_mtorr,
+            settings=asdict(settings), mode=mode, pressure_mtorr=decision.pressure_mtorr,
             setpoint_mtorr=settings.setpoint_mtorr, effective_setpoint_mtorr=decision.effective_setpoint_mtorr,
             flow_sccm=decision.flow_sccm, command_sccm=actual_command, requested_flow_sccm=output,
             p_term_sccm=decision.p_term_sccm, i_term_sccm=decision.i_term_sccm, d_term_sccm=decision.d_term_sccm,
             alarms=alarms, faults=faults, alarm_active=bool(faults or alarms), shutdown_requested=request,
             low_pressure_bypass=decision.low_pressure_bypass,
             shutdown_request_id=request_id,
+            communication_errors=communication_errors,
             source_state="unknown" if running is None else "running" if running else "stopped")
         return self.state

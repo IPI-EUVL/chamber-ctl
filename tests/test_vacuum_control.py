@@ -135,6 +135,38 @@ def test_duplicate_sample_does_not_advance_pid_history():
     assert second.command_sccm == repeated.command_sccm
 
 
+@pytest.mark.parametrize("pending", ["pressure_pending", "flow_pending"])
+def test_transient_communication_holds_output_without_advancing_pid(pending):
+    regulator = enabled(kp=2, ki=60, kd=3)
+    step(regulator)
+    step(regulator, now=.5, pressure_mtorr=12)
+    history = (regulator._sample_time, regulator._pressure, regulator._integral, regulator._derivative)
+    values = {pending: True, "now": 1, "sample_time": .5}
+    if pending == "flow_pending":
+        values.update(flow_sccm=None, confirmed_command_sccm=None)
+    held = step(regulator, **values)
+    assert held.mode == "communication_hold" and held.command_sccm is None
+    assert not held.faults and not held.shutdown_requested
+    assert history == (regulator._sample_time, regulator._pressure, regulator._integral, regulator._derivative)
+
+
+@pytest.mark.parametrize("pressure,sample_time", [(101, 0), (10, -4), (None, 0)])
+def test_communication_hold_never_masks_pressure_trip(pressure, sample_time):
+    decision = step(enabled(), pressure_mtorr=pressure, sample_time=sample_time,
+                    pressure_pending=True, flow_pending=True, flow_sccm=None)
+    assert decision.mode == "pressure_trip" and decision.command_sccm == 0
+
+
+def test_communication_hold_keeps_real_low_pressure_shutdown_request():
+    regulator = enabled()
+    step(regulator, pressure_mtorr=20)
+    decision = step(regulator, pressure_mtorr=4, now=.5, flow_sccm=None,
+                    confirmed_command_sccm=None, flow_pending=True,
+                    source_running=True, safe_to_stop=False)
+    assert decision.mode == "communication_hold" and decision.command_sccm is None
+    assert decision.shutdown_requested and "pressure_low" in decision.faults
+
+
 def test_long_sample_gap_reinitializes_from_confirmed_output():
     regulator = enabled(ki=60)
     step(regulator)

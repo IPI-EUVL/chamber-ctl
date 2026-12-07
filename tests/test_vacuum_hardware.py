@@ -332,6 +332,214 @@ class MixedUnitAlicat:
         return response.encode() + b"\r"
 
 
+class RoundedAlicat(MixedUnitAlicat):
+    """20 SLPM instrument reporting the documented finite numeric precision."""
+    def __init__(self, reply_code=12):
+        super().__init__(reply_code, "limits_first")
+        self.acknowledged_offset_sccm = 0.0
+        self.actual_offset_sccm = 0.0
+        self.readback_offset_sccm = 0.0
+
+    def __call__(self, request):
+        fields = super().__call__(request).decode().split()
+        command = request.decode().strip()[1:]
+        factor, places = (1000, 3) if self.reply_code == 7 else (1, 0)
+        if command.startswith("LS"):
+            writing = len(command.split()) > 1
+            actual_offset = self.actual_offset_sccm if writing else self.readback_offset_sccm
+            fields[1] = f"{float(fields[1]) + actual_offset / factor:+.{places}f}"
+            requested_offset = self.acknowledged_offset_sccm if writing else 0
+            fields[2] = f"{float(fields[2]) + requested_offset / factor:+.{places}f}"
+        elif command == "":
+            fields[5] = f"{float(fields[5]) + self.readback_offset_sccm:+.0f}"
+        return " ".join(fields).encode() + b"\r"
+
+
+@pytest.mark.parametrize("reply_code", [7, 12])
+@pytest.mark.parametrize("command_code", [7, 12])
+@pytest.mark.parametrize("requested_sccm", [35.25, 35.49, 35.5, 35.51, 50.0])
+def test_fractional_pid_setpoints_accept_rounded_ack_and_independent_readback(
+        reply_code, command_code, requested_sccm):
+    factor = 1000 if command_code == 7 else 1
+    config = mfc_config(units="SLPM" if command_code == 7 else "SCCM", unit_code=command_code,
+                        full_scale=20000 / factor, measurement_units="SCCM", frame_setpoint_units="SCCM")
+    device = RoundedAlicat(reply_code)
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(config,))
+    instance.start()
+    instance.refresh_hardware_status()
+    ok, message = instance.set_mfc_setpoint("hydrogen", requested_sccm / factor)
+    assert ok, message
+    state = instance.get_hardware_status().mfcs[0]
+    assert state.connected and state.pid_ready
+    assert state.setpoint * factor == pytest.approx(requested_sccm, abs=0.5 + 1e-9)
+    assert sum(request.startswith(b"ALS ") for request in serial.writes) == 1
+
+
+@pytest.mark.parametrize("offset_field,diagnostic", [
+    ("acknowledged_offset_sccm", "acknowledgement does not match"),
+    ("actual_offset_sccm", "limited the setpoint"),
+    ("readback_offset_sccm", "readback does not confirm"),
+])
+def test_rounded_reply_still_rejects_a_changed_setpoint_beyond_its_last_digit(offset_field, diagnostic):
+    device = RoundedAlicat()
+    instance, _, _, _, serial = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(mfc_config(
+        measurement_units="SCCM", frame_setpoint_units="SCCM"),))
+    instance.start()
+    instance.refresh_hardware_status()
+    setattr(device, offset_field, 1.0)
+    ok, message = instance.set_mfc_setpoint("hydrogen", 0.03525)
+    assert not ok and diagnostic in message
+    assert "reply b'A " in message
+    assert serial.writes.count(b"ALS 0.03525 7\r") == 1
+    assert not instance.get_hardware_status().mfcs[0].connected
+
+
+def test_small_positive_request_can_confirm_a_readback_rounded_to_zero():
+    device = RoundedAlicat()
+    instance, _, _, _, _ = provider(alicat=device)
+    instance.config = replace(instance.config, mfcs=(mfc_config(
+        measurement_units="SCCM", frame_setpoint_units="SCCM"),))
+    instance.start()
+    instance.refresh_hardware_status()
+    ok, message = instance.set_mfc_setpoint("hydrogen", 0.00025)
+    assert ok, message
+    assert instance.get_hardware_status().mfcs[0].setpoint == 0
+
+
+def pid_provider(device=None):
+    instance, clock, calls, gauge, serial = provider(alicat=device)
+    instance.config = replace(instance.config, poll_interval_s=0.5, mfcs=(mfc_config(
+        measurement_units="SLPM", frame_setpoint_units="SLPM"),))
+    instance.start()
+    instance.refresh_hardware_status()
+    serial.writes.clear()
+    return instance, clock, serial
+
+
+def test_fresh_commissioned_poll_needs_only_write_and_independent_frame():
+    instance, _, serial = pid_provider()
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2.5)
+    assert ok, message
+    assert serial.writes == [b"ALS 2.5 7\r", b"A\r"]
+    assert instance.get_hardware_status().mfcs[0].setpoint == 2.5
+
+
+def test_expired_full_validation_is_repeated_and_fast_writes_do_not_extend_it():
+    instance, clock, serial = pid_provider()
+    clock.value += 0.25
+    assert instance.set_mfc_setpoint("hydrogen", 1)[0]
+    clock.value += 0.25
+    assert instance.set_mfc_setpoint("hydrogen", 2)[0]
+    assert serial.writes == [b"ALS 1 7\r", b"A\r",
+                             b"ALR\r", b"ALS\r", b"A\r", b"ALS 2 7\r", b"A\r"]
+
+
+def test_normal_poll_revalidates_configuration_after_fast_write():
+    device = Alicat()
+    instance, clock, serial = pid_provider(device)
+    assert instance.set_mfc_setpoint("hydrogen", 1)[0]
+    device.variable = 36
+    clock.value += instance.config.poll_interval_s
+    state = instance.refresh_hardware_status().mfcs[0]
+    assert not state.connected and "variable" in state.error
+    count = len(serial.writes)
+    assert not instance.set_mfc_setpoint("hydrogen", 2)[0]
+    assert len(serial.writes) == count
+
+
+def test_config_change_requires_full_validation_even_with_fresh_cache():
+    device = Alicat()
+    instance, _, serial = pid_provider(device)
+    device.gas = "N2"
+    instance.config = replace(instance.config, mfcs=(replace(instance.config.mfcs[0], expected_gas="N2"),))
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2)
+    assert ok, message
+    assert serial.writes == [b"ALR\r", b"ALS\r", b"A\r", b"ALS 2 7\r", b"A\r"]
+
+
+def test_cached_range_is_checked_before_write_and_changed_range_on_expiry():
+    device = Alicat()
+    device.maximum = 3
+    instance, clock, serial = pid_provider(device)
+    ok, message = instance.set_mfc_setpoint("hydrogen", 4)
+    assert not ok and "allowable setpoints" in message
+    assert serial.writes == []
+    device.maximum = 1
+    clock.value += instance.config.poll_interval_s
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2)
+    assert not ok and "allowable setpoints 0 to 1" in message
+    assert serial.writes == [b"ALR\r", b"ALS\r", b"A\r"]
+
+
+@pytest.mark.parametrize("reply,diagnostic", [
+    (b"A 14.7 25 0 0 2 N2\r", "does not match expected gas"),
+    (b"A 14.7 25 0 0 2 H2 MOV\r", "device status: MOV"),
+    (b"A 14.7 25 0 0 1 H2\r", "readback does not confirm"),
+    (b"A 14.7 25 0 0 2 H2 extra\r", "configured layout"),
+])
+def test_fast_write_rejects_invalid_independent_frame_and_requires_full_recovery(reply, diagnostic):
+    device = Alicat()
+    instance, clock, serial = pid_provider(device)
+    device.override["A"] = reply
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2)
+    assert not ok and diagnostic in message
+    assert "outcome is unconfirmed and was not retried" in message
+    assert serial.writes == [b"ALS 2 7\r", b"A\r"]
+    assert not instance.get_hardware_status().mfcs[0].connected
+    device.override.clear()
+    assert not instance.set_mfc_setpoint("hydrogen", 3)[0]
+    clock.value += instance.config.poll_interval_s
+    assert instance.refresh_hardware_status().mfcs[0].pid_ready
+    assert serial.writes[-3:] == [b"ALR\r", b"ALS\r", b"A\r"]
+    assert instance.set_mfc_setpoint("hydrogen", 3)[0]
+    assert serial.writes[-2:] == [b"ALS 3 7\r", b"A\r"]
+
+
+def test_fast_write_rejects_material_device_clamp():
+    device = Alicat()
+    instance, _, serial = pid_provider(device)
+    device.clamp = 1
+    ok, message = instance.set_mfc_setpoint("hydrogen", 2)
+    assert not ok and "limited the setpoint" in message
+    assert serial.writes == [b"ALS 2 7\r"]
+
+
+def test_restarting_provider_requires_full_validation():
+    instance, _, serial = pid_provider()
+    instance.start()
+    assert instance.set_mfc_setpoint("hydrogen", 2)[0]
+    assert serial.writes == [b"ALR\r", b"ALS\r", b"A\r", b"ALS 2 7\r", b"A\r"]
+    instance.stop()
+    assert not instance.set_mfc_setpoint("hydrogen", 3)[0]
+    assert not instance._mfc_verified
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+@pytest.mark.parametrize("operation,reply", [
+    ("ALS 0 7", b"A 0.000001 0 7 SLPM\r"),
+    ("ALS 0 7", b"A 0 0.000001 7 SLPM\r"),
+    ("ALS", b"A 0.000001 0.000001 7 SLPM\r"),
+    ("A", b"A 14.7 25 0 0 0.000001 H2\r"),
+])
+def test_explicit_zero_remains_exact_in_ack_and_both_independent_readbacks(emergency, operation, reply):
+    device = Alicat()
+    instance, _, serial = pid_provider(device)
+    device.override[operation] = reply
+    ok, message = (instance.stop_mfc_flow("hydrogen") if emergency
+                   else instance.set_mfc_setpoint("hydrogen", 0))
+    assert not ok and "does not confirm zero setpoint" in message
+    assert serial.writes.count(b"ALS 0 7\r") == 1
+
+
+def test_zero_command_keeps_full_confirmation_despite_fresh_cache():
+    instance, _, serial = pid_provider()
+    assert instance.set_mfc_setpoint("hydrogen", 0)[0]
+    assert serial.writes == [b"ALR\r", b"ALS\r", b"A\r", b"ALS 0 7\r",
+                             b"ALR\r", b"ALS\r", b"A\r"]
+
+
 @pytest.mark.parametrize("command_code", [7, 12])
 @pytest.mark.parametrize("extended_range", [False, True, "limits_first"])
 def test_mixed_native_and_command_units_allow_verified_read_write_and_gas_off(command_code, extended_range):
@@ -561,6 +769,42 @@ def test_missing_mfc_does_not_hide_another_mfc_on_the_same_bus():
     assert state.mfcs[1].reported_gas == "H2"
     assert not serial.closed
     assert instance.set_mfc_setpoint("second", 1)[0]
+
+
+@pytest.mark.parametrize("failure,reconnect", [
+    (OSError("USB disconnected"), True),
+    (b"", False),
+    (b"A 0 0 99 UNKNOWN\r", False),
+])
+def test_shared_bus_reconnect_revalidates_other_mfc_but_quiet_unit_does_not(failure, reconnect):
+    clock = Clock()
+    devices = {"A": Alicat("A"), "B": Alicat("B")}
+    serials = []
+
+    def factory(**kwargs):
+        serial = Serial(lambda request: devices[request[:1].decode()](request))
+        serials.append(serial)
+        return serial
+
+    config = VacuumConfig(
+        mfc_bus=SerialBusConfig("TEST-MFC"), poll_interval_s=2, stale_after_s=4,
+        mfcs=tuple(mfc_config(channel_id=channel, address=address,
+                             measurement_units="SLPM", frame_setpoint_units="SLPM")
+                   for channel, address in (("first", "A"), ("second", "B"))),
+    )
+    instance = HardwareVacuumProvider(config, serial_factory=factory, clock=clock, monotonic=clock)
+    instance.start()
+    assert all(status.pid_ready for status in instance.refresh_hardware_status().mfcs)
+    devices["A"].override["ALS 1 7"] = failure
+    assert not instance.set_mfc_setpoint("first", 1)[0]
+    assert serials[0].closed is reconnect
+    serials[0].writes.clear()
+    clock.value += 1  # Reconnect delay has elapsed, but B's validation is still young.
+    ok, message = instance.set_mfc_setpoint("second", 2)
+    assert ok, message
+    verification = [b"BLR\r", b"BLS\r", b"B\r"] if reconnect else []
+    assert serials[-1].writes == verification + [b"BLS 2 7\r", b"B\r"]
+    assert len(serials) == (2 if reconnect else 1)
 
 
 def test_failed_serial_open_can_recover_without_writing_outputs():

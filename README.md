@@ -135,6 +135,7 @@ Once armed, the priority rules are:
 | Condition | Action |
 | --- | --- |
 | Explicit Gas OFF | Inhibit positive commands, disable regulation and verify zero on all MFCs regardless of source state. Request source shutdown if regulation/protection was active; no automatic restart. |
+| Brief instrument communication failure with a recent valid sample | Hold the current output and PID history while polling for readback. Show a communication warning, without a new gas-off command or audible fault alarm solely for that missed exchange. |
 | Pressure above maximum | Command and verify zero on **all configured MFCs**, alarm, request source shutdown. No fault latch: fresh pressure at/below maximum permits regulation to resume. Other MFCs remain at zero. |
 | Pressure missing, stale, invalid or out of time order | Same zero-all priority, including while source runs. Report any unconfirmed zero command. |
 | Pressure below minimum or measured flow outside bounds | Error/alarm and shutdown request; continue pressure regulation when usable measurements/actuator control remain available. |
@@ -147,6 +148,22 @@ setpoint. Stop / protect retains PID history and continues aiming for that targe
 until fresh source confirmation allows flow to stop. There is no separate
 protective-pressure setting or source-dependent target change. Overpressure,
 unavailable pressure and explicit Gas OFF take precedence.
+
+A failed pressure exchange retains its last good value and original timestamp,
+with **Last good reading** and the communication error visible in the GUI. It
+does not make that observation newer. Recovery is bounded by the smaller of
+`stale_after_s` and the pressure controller's `sample_timeout_s` (normally three
+seconds). An expired pressure sample still commands zero. Checksum/framing
+errors and serial timeouts receive this bounded treatment; a valid device error
+or invalid pressure value remains an immediate fault. Regulation cannot be
+started using a reading currently awaiting communication recovery.
+
+An MFC write with a lost reply has an unknown outcome: its displayed setpoint is
+unavailable until a subsequent read confirms the actual value. The controller
+holds while that read is pending, without replaying the write or substituting a
+zero command. Persistent loss reaches the existing actuator-unavailable fault
+and source-shutdown path. Wrong units, changed gas, or a materially different
+acknowledgment remain validation failures rather than communication grace.
 
 Controller exceptions remain latched even after a healthy control tick or a
 settings change. **Clear controller fault** in the Vacuum tab explicitly clears
@@ -290,6 +307,38 @@ The three exchanges use the configured 8N1 serial connection and CR-terminated
 commands. Gas selection, tare, streaming, and device-unit configuration commands
 are not part of this runtime driver.
 
+Numeric comparisons use the last decimal place actually returned by the MFC,
+converted into command units, with a bounded tolerance. This accommodates a
+fractional PID demand being reported at whole-SCCM precision; it does not accept
+an arbitrary clamped value. Zero confirmation remains exact.
+
+For commissioned ordinary-frame units, a full normal poll validates `LR`, `LS`
+and the ordinary frame. A setpoint change immediately following that poll uses
+its validated limits, sends the absolute `LS` command, then reads one independent
+ordinary frame to confirm the setpoint, gas and measured flow. This reduces the
+write from seven exchanges to two. The full-validation cache lasts at most one
+poll interval (also capped by `stale_after_s`); writes never extend it. Expiry
+requires full validation, and failures/restarts invalidate the cache. Legacy
+profiles without explicit frame units retain the full validation sequence.
+Gas OFF retains its independent exact-zero confirmation sequence.
+
+`poll_interval_s` is a start-to-start target, with a new default of **0.2 seconds
+(5 Hz)**. Existing JSON values remain authoritative; change an explicit `0.5`
+to `0.2` to request 5 Hz, then restart Vacuum Controller. Serial work counts
+toward the interval; missed slots are skipped without a burst of catch-up writes.
+The GUI displays actual and requested polling rates, and logs report interval
+overruns. The attainable rate depends on serial response times and device count;
+changing the rate does not change the time-based PID gain units.
+
+HPT200 pressure reads use parameter **740** and retain the exact mantissa/exponent
+payload as `pressure_raw` in channel telemetry. Parameter **303** is read every
+five seconds for independent gauge-health status. The GUI and logs report the
+code, its description and health-readback availability; `Wrn001` identifies
+automatic fallback after filament 1 failure. A missing health reply does not
+discard a valid pressure reading. No filament, degas, gas-correction or gauge
+configuration commands are sent. See the manufacturer's
+[HPT200 operating instructions, parameter and LED tables](https://www.shop.buschgroup.com/api/empolis/resource/environment/project1_p/documents/pfeifferSharepointProd/16734-PG0024BEN_D.pdf#page=27).
+
 Vacuum logs use subsystem `Vacuum Controller`. They include startup configuration,
 manual setpoint/pressure-command results, channel faults and recovery, gas-off
 confirmation, and changes to regulation/source-shutdown state. Setpoint records
@@ -297,6 +346,10 @@ include the channel, requested value, and command units. Repeated unchanged
 faults and ordinary polling do not produce repeated records; changing fault
 details are rate-limited while recovery is reported immediately. Logging failure
 does not interrupt a control command or the watchdog.
+Serial timeout errors include the port, timeout, request and bounded received
+bytes; setpoint validation errors include the requested/returned values and raw
+reply. These diagnostics distinguish missing bytes, wrong replies and genuine
+setpoint disagreement without logging every normal PID adjustment.
 
 ### Local and remote audible alarms
 
