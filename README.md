@@ -1209,14 +1209,32 @@ boundaries. This is context rather than a nominal pressure setting or a claim of
 pulse-matched pressure. Original per-capture pressure/EUV observations remain in
 the raw acquisition metadata.
 
-**Save analysis revisions** appends a separate `langmuir_iv_analysis` JSON
+The **Pressure / EUV** tab plots the selected runs' saved pressure and calibrated
+EUV intensity histories on two shared-time axes, in mTorr and mJ/cm²/min. Each
+run uses elapsed host time, allowing runs acquired at different times to be
+overlaid. Pressure uses the recorded vacuum observations; intensity uses the
+saved calibrated rolling dose rate, converted from per second to per minute.
+It is not recalibrated or normalized to match another run.
+
+The selected run and bias also highlight the saved host-side capture interval
+on both plots. These boundaries include configuration and waveform transfer;
+they are not exact laser-trigger times. Pressure recording and EUV host-receipt
+times provide context without assuming synchronized MXO/Pitaya instrument
+clocks. Invalid or unavailable observations appear as gaps, and missing or
+uncalibrated telemetry is explained in the tab. The I–V analysis remains
+available when a run has no auxiliary telemetry. Changing the I–V time window
+does not reload or replot these histories; selecting another bias updates its
+highlight while preserving the time-axis zoom.
+
+**Save I–V analysis revisions** appends a separate `langmuir_iv_analysis` JSON
 resource to each selected run. It records the algorithm version, time window,
 conversion overrides, point values/counts/warnings, original completion status,
 and raw-input identities and SHA-256 hashes. Raw hashes are checked again before
-the revision is written. **Export I–V comparison CSV** includes the selected
-curves and their reduction provenance; **Export figure PNG** saves the displayed
-figure. Merely browsing or adjusting the window does not write analysis results
-or change waveforms.
+the revision is written. **Export I–V CSV** includes the selected
+curves and their reduction provenance. **Export conditions CSV** saves the
+pressure/intensity observations with their units and time basis; **Export active
+plot PNG** saves the active plot tab. Merely browsing or adjusting the window does not
+write analysis results or change waveforms.
 
 The reusable numerical API is separate from the GUI:
 

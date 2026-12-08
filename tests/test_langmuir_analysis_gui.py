@@ -14,6 +14,7 @@ import pytest
 from chamber_ctl.data.langmuir_analysis import (
     LangmuirCapture, LangmuirRunData, analyze_langmuir_run,
 )
+from chamber_ctl.data.langmuir_conditions import TIMING_NOTE
 from chamber_ctl.gui.langmuir_analysis import (
     LangmuirAnalysisGUI, _analyze_requests, analysis_config_from_fields,
 )
@@ -32,6 +33,22 @@ def dataset(name="850 mTorr", pressure=850):
     ) for index, bias in enumerate((-2, -1, 0)))
     return LangmuirRunData(str(uuid.uuid4()), name, "", "completed",
         dict(captures_per_bias=200), captures, pressure_summary_mtorr=pressure)
+
+
+def conditions_dataset(name="850 mTorr", pressure=850):
+    data = dataset(name, pressure)
+    conditions = SimpleNamespace(
+        pressure=SimpleNamespace(elapsed_seconds=np.array([0., 1., 2., 3.]),
+            values=np.array([pressure, np.nan, pressure + 1, pressure - 1])),
+        intensity=SimpleNamespace(elapsed_seconds=np.array([0., .5, 1., 2., 3.]),
+            values=np.array([3., 3.5, np.nan, 4., 3.2])),
+        capture_intervals=tuple(SimpleNamespace(bias_index=i, bias_v=float(i - 2),
+            capture_id=capture.capture_id, start_seconds=i + .1, end_seconds=i + .4)
+            for i, capture in enumerate(data.captures)),
+        warnings=("A stale pressure observation and invalid EUV report remain gaps.",),
+        timing_note=TIMING_NOTE,
+    )
+    return replace(data, conditions=conditions)
 
 
 def fields(**changes):
@@ -146,6 +163,81 @@ def test_three_run_overlay_updates_window_without_reloading(make_gui):
     assert app._results[0].points[0].current_a == pytest.approx(.0031)
     assert len(loads) == 3
     assert "3.1 µs" in app._status["text"]
+
+
+def test_conditions_overlay_preserves_gaps_units_colors_and_capture_intervals(make_gui):
+    selected = tuple(conditions_dataset(f"{pressure} mTorr", pressure) for pressure in (850, 500, 100))
+    app, root, loads = make_gui(data=selected)
+    ready(app, root)
+    app._plots.select(app._conditions_tab)
+    root.update()
+    assert len(app.pressure_axes.lines) == len(app.intensity_axes.lines) == 3
+    assert app.pressure_axes.get_ylabel() == "Pressure (mTorr)"
+    assert app.intensity_axes.get_ylabel() == "EUV intensity (mJ/cm²/min)"
+    assert "Elapsed host time" in app.intensity_axes.get_xlabel()
+    for index in range(3):
+        assert app.pressure_axes.lines[index].get_color() == app.iv_axes.lines[index].get_color()
+        assert app.intensity_axes.lines[index].get_color() == app.iv_axes.lines[index].get_color()
+        assert np.isnan(app.pressure_axes.lines[index].get_ydata()[1])
+        assert app.intensity_axes.lines[index].get_ydata()[1] == 3.5
+    assert len(app._conditions_spans) == 2
+    assert "0.1–0.4 s" in app._details["text"]
+    assert "not hardware synchronized" in app._details["text"]
+    assert "Invalid/stale records remain gaps" in app._status["text"]
+    assert not app.toolbar.winfo_manager()
+    assert app.conditions_toolbar.winfo_manager() == "pack"
+    lines = tuple(app.pressure_axes.lines) + tuple(app.intensity_axes.lines)
+    app.pressure_axes.set_xlim(.2, 2.5)
+    app._fields["center_us"].set("3.1")
+    ready(app, root)
+    assert tuple(app.pressure_axes.lines) + tuple(app.intensity_axes.lines) == lines
+    assert app.pressure_axes.get_xlim() == pytest.approx((.2, 2.5))
+    app._run_choice.current(1)
+    app._select_run()
+    app._bias_choice.current(2)
+    app._select_bias()
+    assert "500 mTorr, 0 V" in app._details["text"]
+    assert "2.1–2.4 s" in app._details["text"]
+    assert app.pressure_axes.get_xlim() == pytest.approx((.2, 2.5))
+    assert tuple(app.pressure_axes.lines) + tuple(app.intensity_axes.lines) == lines
+    assert len(loads) == 3
+
+
+def test_missing_conditions_do_not_block_iv_and_are_explained(make_gui):
+    app, root, _ = make_gui()
+    ready(app, root)
+    assert len(app.iv_axes.lines) == 3
+    app._plots.select(app._conditions_tab)
+    root.update()
+    assert "no saved pressure/EUV telemetry" in app._status["text"]
+    assert "No valid saved pressure" in app.pressure_axes.texts[0].get_text()
+    assert "No valid saved EUV intensity" in app.intensity_axes.texts[0].get_text()
+    assert str(app._conditions_csv_button["state"]) == "disabled"
+
+
+def test_conditions_export_and_active_png_are_independent_of_iv_window(make_gui, monkeypatch, tmp_path):
+    exports, figures = [], []
+    def exporter(path, data):
+        assert threading.current_thread() is not threading.main_thread()
+        exports.append((path, data))
+    app, root, _ = make_gui(data=(conditions_dataset(),), conditions_exporter=exporter)
+    ready(app, root)
+    monkeypatch.setattr("chamber_ctl.gui.langmuir_analysis.filedialog.asksaveasfilename",
+        lambda **kwargs: str(tmp_path / kwargs["initialfile"]))
+    monkeypatch.setattr(app.figure, "savefig", lambda *args, **kwargs: figures.append("iv"))
+    monkeypatch.setattr(app.conditions_figure, "savefig", lambda *args, **kwargs: figures.append("conditions"))
+    app._export_png()
+    assert figures == ["iv"]
+    app._plots.select(app._conditions_tab)
+    root.update()
+    app._fields["width_ns"].set("invalid")
+    assert str(app._csv_button["state"]) == "disabled"
+    assert str(app._conditions_csv_button["state"]) == "normal"
+    app._export_conditions_csv()
+    wait(root, lambda: not app._saving)
+    assert len(exports) == 1 and exports[0][1] is app._data
+    app._export_png()
+    assert figures == ["iv", "conditions"]
 
 
 def test_plot_selection_and_channel_override(make_gui):
@@ -393,8 +485,9 @@ def test_destroying_viewer_during_analysis_cancels_worker(make_gui, tk_host, mon
 
 
 @pytest.mark.parametrize("geometry", ["1280x850", "850x600"])
-def test_footer_actions_and_long_status_stay_visible_at_supported_sizes(make_gui, geometry):
-    original = dataset("100 mTorr", 100)
+@pytest.mark.parametrize("tab", ["iv", "conditions"])
+def test_footer_actions_and_long_status_stay_visible_at_supported_sizes(make_gui, geometry, tab):
+    original = conditions_dataset("100 mTorr", 100)
     data = replace(original, status="ABORTED", warnings=(
         "Run status is ABORTED; saved points may be incomplete.",
         "Saved 203 of 211 expected bias points; 8 are missing.",
@@ -402,13 +495,16 @@ def test_footer_actions_and_long_status_stay_visible_at_supported_sizes(make_gui
     ))
     app, root, _ = make_gui(data=(data,))
     ready(app, root)
+    if tab == "conditions":
+        app._plots.select(app._conditions_tab)
     root.geometry(geometry)
     root.deiconify()
     root.update()
     root.update()
     bottom = app._outer.winfo_rooty() + app._outer.winfo_height()
-    for widget in (app._save_button, app._csv_button, app._png_button, app._status, app._details):
+    for widget in (app._save_button, app._csv_button, app._conditions_csv_button, app._png_button, app._status, app._details):
         assert widget.winfo_height() >= 15
         assert widget.winfo_rooty() + widget.winfo_height() <= bottom
-    assert app.canvas.get_tk_widget().winfo_height() > 60
+    canvas = app.conditions_canvas if tab == "conditions" else app.canvas
+    assert canvas.get_tk_widget().winfo_height() > 60
     root.withdraw()

@@ -20,6 +20,7 @@ from chamber_ctl.data.langmuir_analysis import (
     waveform_for_bias,
     write_langmuir_analysis_revision,
 )
+from chamber_ctl.data.langmuir_conditions import export_langmuir_conditions_csv
 
 
 def analysis_config_from_fields(values):
@@ -106,10 +107,12 @@ class LangmuirAnalysisGUI:
     def __init__(self, root, data_path, run_ids, *, loader=load_langmuir_run,
                  analyzer=analyze_langmuir_run, waveform=waveform_for_bias,
                  writer=write_langmuir_analysis_revision, exporter=export_langmuir_csv,
+                 conditions_exporter=export_langmuir_conditions_csv,
                  own_window=True):
         self.root, self.data_path = root, data_path
         self._loader, self._analyzer, self._waveform = loader, analyzer, waveform
         self._writer, self._exporter = writer, exporter
+        self._conditions_exporter = conditions_exporter
         self._closed = False
         self._cancel = threading.Event()
         self._messages = Queue()
@@ -123,6 +126,10 @@ class LangmuirAnalysisGUI:
         self._run_index = 0
         self._bias_index = None
         self._line_points = {}
+        self._conditions_data_key = self._conditions_selection_key = None
+        self._conditions_spans = []
+        self._iv_status = self._iv_details = ""
+        self._conditions_status = self._conditions_details = ""
         self._build()
         root.bind("<Destroy>", self._destroyed, add="+")
         if own_window:
@@ -148,7 +155,7 @@ class LangmuirAnalysisGUI:
         footer.pack(side=tk.BOTTOM, fill=tk.X)
         ttk.Label(outer, text="Langmuir I–V analysis", font=("Segoe UI", 17, "bold")).pack(anchor=tk.W)
         ttk.Label(outer, text="Offline analysis of saved waveforms. Editing the window updates every selected run; raw data stays unchanged.").pack(anchor=tk.W)
-        controls = ttk.LabelFrame(outer, text="Time window", padding=6)
+        controls = self._time_controls = ttk.LabelFrame(outer, text="Time window", padding=6)
         controls.pack(fill=tk.X, pady=(8, 4))
         self._fields = {}
         for column, (key, label, default, unit) in enumerate((
@@ -163,7 +170,8 @@ class LangmuirAnalysisGUI:
             ttk.Label(group, text=unit).pack(side=tk.LEFT)
         ttk.Label(controls, text="Click the waveform to move the window center. No interpolation or nearest-sample substitution.").grid(
             row=1, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
-        conversion = ttk.LabelFrame(outer, text="Current conversion — Saved uses each capture's recorded configuration", padding=6)
+        conversion = self._conversion_controls = ttk.LabelFrame(outer,
+            text="Current conversion — Saved uses each capture's recorded configuration", padding=6)
         conversion.pack(fill=tk.X, pady=4)
         for column, (key, label, choices) in enumerate((
             ("current_channel", "Channel", ("Saved", "1", "2", "3", "4")),
@@ -178,9 +186,9 @@ class LangmuirAnalysisGUI:
             widget.grid(row=0, column=column * 2 + 1, sticky=tk.W)
         ttk.Label(conversion, text="Blank resistance/scale uses saved values. Scope-applied probe attenuation is not applied a second time.").grid(
             row=1, column=0, columnspan=8, sticky=tk.W, pady=(5, 0))
-        selected = ttk.Frame(outer)
+        selected = self._selectors = ttk.Frame(outer)
         selected.pack(fill=tk.X, pady=4)
-        ttk.Label(selected, text="Waveform run:").pack(side=tk.LEFT)
+        ttk.Label(selected, text="Selected run:").pack(side=tk.LEFT)
         self._run_choice = ttk.Combobox(selected, state="readonly", width=52)
         self._run_choice.pack(side=tk.LEFT, padx=(5, 12), fill=tk.X, expand=True)
         self._run_choice.bind("<<ComboboxSelected>>", self._select_run)
@@ -188,20 +196,33 @@ class LangmuirAnalysisGUI:
         self._bias_choice = ttk.Combobox(selected, state="readonly", width=22)
         self._bias_choice.pack(side=tk.LEFT, padx=5)
         self._bias_choice.bind("<<ComboboxSelected>>", self._select_bias)
+        self._plots = ttk.Notebook(outer)
+        self._plots.pack(fill=tk.BOTH, expand=True, pady=5)
+        self._iv_tab, self._conditions_tab = ttk.Frame(self._plots), ttk.Frame(self._plots)
+        self._plots.add(self._iv_tab, text="Waveforms / I–V")
+        self._plots.add(self._conditions_tab, text="Pressure / EUV")
         self.figure = Figure(figsize=(11, 5), dpi=100, constrained_layout=True)
         self.waveform_axes, self.iv_axes = self.figure.subplots(1, 2)
-        self.canvas = FigureCanvasTkAgg(self.figure, master=outer)
-        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, pady=5)
-        self.toolbar = NavigationToolbar2Tk(self.canvas, footer, pack_toolbar=False)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self._iv_tab)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self.conditions_figure = Figure(figsize=(11, 5), dpi=100, constrained_layout=True)
+        self.pressure_axes, self.intensity_axes = self.conditions_figure.subplots(2, 1, sharex=True)
+        self.conditions_canvas = FigureCanvasTkAgg(self.conditions_figure, master=self._conditions_tab)
+        self.conditions_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        toolbar_frame = ttk.Frame(footer)
+        toolbar_frame.pack(fill=tk.X)
+        self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame, pack_toolbar=False)
         self.toolbar.pack(fill=tk.X)
+        self.conditions_toolbar = NavigationToolbar2Tk(self.conditions_canvas, toolbar_frame, pack_toolbar=False)
         self.canvas.mpl_connect("button_press_event", self._plot_click)
         self.canvas.mpl_connect("pick_event", self._pick_point)
         actions = ttk.Frame(footer)
         actions.pack(fill=tk.X, pady=4)
-        self._save_button = ttk.Button(actions, text="Save analysis revisions", command=self._save)
-        self._csv_button = ttk.Button(actions, text="Export I–V comparison CSV…", command=self._export_csv)
-        self._png_button = ttk.Button(actions, text="Export figure PNG…", command=self._export_png)
-        for button in (self._save_button, self._csv_button, self._png_button):
+        self._save_button = ttk.Button(actions, text="Save I–V analysis revisions", command=self._save)
+        self._csv_button = ttk.Button(actions, text="Export I–V CSV…", command=self._export_csv)
+        self._conditions_csv_button = ttk.Button(actions, text="Export conditions CSV…", command=self._export_conditions_csv)
+        self._png_button = ttk.Button(actions, text="Export active plot PNG…", command=self._export_png)
+        for button in (self._save_button, self._csv_button, self._conditions_csv_button, self._png_button):
             button.pack(side=tk.LEFT, padx=(0, 6))
         self._status = ttk.Label(footer, text="Loading saved LP waveforms…", wraplength=1150, justify=tk.LEFT)
         self._status.pack(fill=tk.X, pady=(4, 0))
@@ -210,8 +231,10 @@ class LangmuirAnalysisGUI:
         outer.bind("<Configure>", lambda event: [label.configure(wraplength=max(300, event.width - 20))
                    for label in (self._status, self._details)])
         self._traces = [(variable, variable.trace_add("write", self._edited)) for variable in self._fields.values()]
+        self._plots.bind("<<NotebookTabChanged>>", self._tab_changed)
         self._set_actions(False)
         self._draw_empty()
+        self._label_conditions_axes()
 
     def _draw_empty(self):
         self.waveform_axes.set(title="Selected bias waveform", xlabel="Time after trigger (µs)", ylabel="Probe current (mA)")
@@ -222,15 +245,50 @@ class LangmuirAnalysisGUI:
 
     def _set_actions(self, enabled):
         state = tk.NORMAL if enabled and not self._saving else tk.DISABLED
-        for button in (self._save_button, self._csv_button, self._png_button):
+        for button in (self._save_button, self._csv_button):
             button.configure(state=state)
+        conditions_enabled = bool(self._data) and not self._saving
+        has_conditions = any(data.conditions is not None and
+            (len(data.conditions.pressure.values) or len(data.conditions.intensity.values)) for data in self._data)
+        self._conditions_csv_button.configure(state=tk.NORMAL if conditions_enabled and has_conditions else tk.DISABLED)
+        self._png_button.configure(state=(tk.NORMAL if conditions_enabled else tk.DISABLED)
+            if self._conditions_selected() else state)
+
+    def _conditions_selected(self):
+        return self._plots.select() == str(self._conditions_tab)
+
+    def _tab_changed(self, _event=None):
+        if self._closed:
+            return
+        conditions = self._conditions_selected()
+        if conditions:
+            self._time_controls.pack_forget()
+            self._conversion_controls.pack_forget()
+        else:
+            self._time_controls.pack(before=self._selectors, fill=tk.X, pady=(8, 4))
+            self._conversion_controls.pack(before=self._selectors, fill=tk.X, pady=4)
+        self.toolbar.pack_forget()
+        self.conditions_toolbar.pack_forget()
+        (self.conditions_toolbar if conditions else self.toolbar).pack(fill=tk.X)
+        self._set_actions(bool(self._results) and self._display_generation == self._generation)
+        self._show_plot_status()
+
+    def _show_plot_status(self):
+        if self._loading:
+            return
+        if self._conditions_selected():
+            self._status.configure(text=self._conditions_status)
+            self._details.configure(text=self._conditions_details)
+        elif self._iv_status:
+            self._status.configure(text=self._iv_status)
+            self._details.configure(text=self._iv_details)
 
     def _edited(self, *_args):
         if self._closed:
             return
         self._generation += 1
         self._set_actions(False)
-        if not self._loading:
+        if not self._loading and not self._conditions_selected():
             self._status.configure(text="Updating analysis; the previous result remains visible until ready.")
         if self._debounce is not None:
             self.root.after_cancel(self._debounce)
@@ -243,11 +301,13 @@ class LangmuirAnalysisGUI:
         try:
             config = analysis_config_from_fields({key: value.get() for key, value in self._fields.items()})
         except ValueError as exc:
-            self._status.configure(text=str(exc))
+            self._iv_status = str(exc)
+            self._show_plot_status()
             return
         if not self._data:
             return
-        self._status.configure(text="Updating I–V curves…")
+        if not self._conditions_selected():
+            self._status.configure(text="Updating I–V curves…")
         try:
             self._requests.get_nowait()
         except Empty:
@@ -269,6 +329,7 @@ class LangmuirAnalysisGUI:
                 self._loading = False
                 self._data, self._load_errors = message[1:]
                 self._run_choice.configure(values=tuple(run_label(data) for data in self._data))
+                self._redraw_conditions()
                 if self._data:
                     self._run_choice.current(0)
                     self._edited()
@@ -276,7 +337,8 @@ class LangmuirAnalysisGUI:
                     self._status.configure(text="No LP waveforms could be loaded. " + "; ".join(self._load_errors))
             elif kind == "analysis" and message[1] == self._generation:
                 if message[3]:
-                    self._status.configure(text="Analysis failed: " + message[3])
+                    self._iv_status = "Analysis failed: " + message[3]
+                    self._show_plot_status()
                     self._set_actions(False)
                 else:
                     self._display_generation, self._results = message[1], message[2]
@@ -323,7 +385,7 @@ class LangmuirAnalysisGUI:
             points = sorted(result.points, key=lambda point: (point.bias_v, point.bias_index))
             line, = self.iv_axes.plot([point.bias_v for point in points],
                 [np.nan if point.current_a is None else point.current_a * 1000 for point in points],
-                ".-", label=run_label(data), picker=5)
+                ".-", color=f"C{index % 10}", label=run_label(data), picker=5)
             self._line_points[line] = (index, points)
             valid += sum(point.current_a is not None for point in points)
             total += len(points)
@@ -380,9 +442,90 @@ class LangmuirAnalysisGUI:
                 message += f"; {len(warnings) - 5} additional warnings in analysis output."
         if self._display_generation != self._generation:
             message = "Previous analysis shown while settings update. " + message
-        self._status.configure(text=message)
-        self._details.configure(text=details + " Pressure labels summarize recorded context, not exact pulse-matched conditions.")
+        self._iv_status = message
+        self._iv_details = details + " Pressure labels summarize recorded context, not exact pulse-matched conditions."
         self._draw_empty()
+        self._redraw_conditions()
+        self._show_plot_status()
+
+    def _label_conditions_axes(self):
+        self.pressure_axes.set(title="Recorded chamber pressure", ylabel="Pressure (mTorr)")
+        self.intensity_axes.set(title="Recorded EUV intensity", ylabel="EUV intensity (mJ/cm²/min)",
+            xlabel="Elapsed host time from each run origin (s)")
+        for axes in (self.pressure_axes, self.intensity_axes):
+            axes.grid(True, alpha=.25)
+
+    def _redraw_conditions(self):
+        # Telemetry does not depend on the I–V time window. Keep its full traces
+        # and pan/zoom intact while only moving the selected capture highlight.
+        data_key = tuple(id(data) for data in self._data)
+        selection_key = (self._run_index, self._bias_index)
+        data_changed = data_key != self._conditions_data_key
+        if not data_changed and selection_key == self._conditions_selection_key:
+            return
+        if data_changed:
+            self._conditions_spans.clear()
+            self.pressure_axes.clear()
+            self.intensity_axes.clear()
+            warnings, timing_notes, counts = list(self._load_errors), [], [0, 0]
+            for index, data in enumerate(self._data):
+                conditions = data.conditions
+                if conditions is None:
+                    warnings.append(f"{data.name}: no saved pressure/EUV telemetry.")
+                    continue
+                warnings.extend(f"{data.name}: {warning}" for warning in conditions.warnings)
+                timing_notes.append(conditions.timing_note)
+                for channel, (axes, series) in enumerate(((self.pressure_axes, conditions.pressure),
+                                                         (self.intensity_axes, conditions.intensity))):
+                    if not len(series.values):
+                        continue
+                    counts[channel] += int(np.isfinite(series.values).sum())
+                    axes.plot(series.elapsed_seconds, series.values, color=f"C{index % 10}",
+                        label=run_label(data), linewidth=1)
+            for channel, axes in enumerate((self.pressure_axes, self.intensity_axes)):
+                if counts[channel] == 0:
+                    name = "pressure" if channel == 0 else "EUV intensity"
+                    axes.text(.5, .5, f"No valid saved {name} telemetry", transform=axes.transAxes,
+                        ha="center", va="center", color="#666666")
+                if axes.lines:
+                    axes.legend(fontsize=7, loc="best")
+            self._label_conditions_axes()
+            self._conditions_timing = " ".join(dict.fromkeys(timing_notes))
+            message = (f"Saved conditions: {counts[0]} valid pressure observations; "
+                       f"{counts[1]} valid EUV intensity reports. Invalid/stale records remain gaps.")
+            warnings = list(dict.fromkeys(warnings))
+            if warnings:
+                message += " " + "; ".join(warnings[:4])
+                if len(warnings) > 4:
+                    message += f"; {len(warnings) - 4} additional warnings in conditions CSV."
+            self._conditions_status = message
+            self._conditions_data_key = data_key
+        for span in self._conditions_spans:
+            span.remove()
+        self._conditions_spans.clear()
+        details = "Select a bias point to highlight its host capture interval."
+        if self._data and self._bias_index is not None:
+            data = self._data[self._run_index]
+            conditions = data.conditions
+            intervals = () if conditions is None else tuple(interval for interval in conditions.capture_intervals
+                if interval.bias_index == self._bias_index)
+            if intervals:
+                color = f"C{self._run_index % 10}"
+                for interval in intervals:
+                    for axes in (self.pressure_axes, self.intensity_axes):
+                        # Do not let selection highlighting alter an operator's zoom.
+                        limits = axes.get_xlim()
+                        span = axes.axvspan(interval.start_seconds, interval.end_seconds, color=color, alpha=.18)
+                        axes.set_xlim(limits)
+                        self._conditions_spans.append(span)
+                ranges = ", ".join(f"{interval.start_seconds:.6g}–{interval.end_seconds:.6g} s" for interval in intervals)
+                details = (f"Highlighted {data.name}, {intervals[0].bias_v:g} V (point {self._bias_index}): "
+                           f"host capture request interval {ranges}.")
+            else:
+                details = f"{data.name}, point {self._bias_index}: no saved host capture interval."
+        self._conditions_details = details + " " + self._conditions_timing
+        self._conditions_selection_key = selection_key
+        self.conditions_canvas.draw_idle()
 
     def _plot_click(self, event):
         if (event.inaxes is self.waveform_axes and event.xdata is not None
@@ -445,19 +588,37 @@ class LangmuirAnalysisGUI:
             self._background_save(export)
 
     def _export_png(self):
-        try:
-            self._current_results()
-        except ValueError as exc:
-            self._status.configure(text=str(exc))
-            return
-        path = filedialog.asksaveasfilename(parent=self.root, title="Export I–V comparison figure", defaultextension=".png",
-            initialfile="langmuir_iv_comparison.png", filetypes=[("PNG", "*.png")])
+        conditions = self._conditions_selected()
+        if conditions:
+            if not self._data:
+                return
+        else:
+            try:
+                self._current_results()
+            except ValueError as exc:
+                self._status.configure(text=str(exc))
+                return
+        figure = self.conditions_figure if conditions else self.figure
+        path = filedialog.asksaveasfilename(parent=self.root, title="Export active Langmuir plot", defaultextension=".png",
+            initialfile="langmuir_conditions.png" if conditions else "langmuir_iv_comparison.png", filetypes=[("PNG", "*.png")])
         if path:
             try:
-                self.figure.savefig(Path(path), dpi=180)
+                figure.savefig(Path(path), dpi=180)
                 self._status.configure(text="Exported figure: " + str(path))
             except Exception as exc:
                 self._status.configure(text=f"Figure export failed: {exc}")
+
+    def _export_conditions_csv(self):
+        if not self._data:
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title="Export recorded pressure and EUV intensity",
+            defaultextension=".csv", initialfile="langmuir_conditions.csv", filetypes=[("CSV", "*.csv")])
+        if path:
+            exporter, datasets = self._conditions_exporter, self._data
+            def export():
+                exporter(path, datasets)
+                return "Exported recorded conditions: " + str(path)
+            self._background_save(export)
 
     def _destroyed(self, event):
         if event.widget is self.root:
@@ -488,4 +649,5 @@ class LangmuirAnalysisGUI:
             return
         self._cleanup()
         self.figure.clear()
+        self.conditions_figure.clear()
         self.root.destroy()

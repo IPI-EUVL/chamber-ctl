@@ -24,6 +24,7 @@ from euv_acquisition.waveforms import WaveformCaptureConfig, validate_averaging_
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 
 from chamber_ctl.data.langmuir import WAVEFORM_RESOURCE
+from chamber_ctl.data.langmuir_conditions import LangmuirConditions, load_langmuir_conditions
 from chamber_ctl.langmuir import LangmuirSettings
 
 
@@ -124,6 +125,7 @@ class LangmuirRunData:
     lifecycle_status: str | None = None
     capture_status: str | None = None
     end_reason: str | None = None
+    conditions: LangmuirConditions | None = None
 
 
 @dataclass(frozen=True)
@@ -336,9 +338,12 @@ def load_langmuir_run(data_path, run_id, *, cancel=None, progress=None):
                 warnings.append(f"Saved {len(positions)} of {len(expected_biases)} expected bias points; {len(missing)} are missing.")
             if any(c.bias_index >= len(expected_biases) or c.bias_v != expected_biases[c.bias_index] for c in captures):
                 warnings.append("Some saved bias identities differ from the original sweep settings.")
+        created_at = (record.get_metadata() or {}).get("created_at")
+        origin = int(created_at * 1e9) if _finite(created_at) and 0 <= created_at <= np.iinfo(np.int64).max / 1e9 else None
+        conditions = load_langmuir_conditions(entry, run_id, captures, origin_unix_ns=origin, cancel=cancel)
         return LangmuirRunData(run_id, record.get_name() or run_id, record.get_description() or "", status,
             settings, tuple(captures), tuple(warnings), _pressure_summary(captures),
-            lifecycle_status, capture_status, end.get("end_reason"))
+            lifecycle_status, capture_status, end.get("end_reason"), conditions)
     finally:
         reader.close()
 
