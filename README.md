@@ -1154,6 +1154,87 @@ back from a failed hardware connection into simulation. Short sweeps are useful
 for local tests; the default full sweep deliberately retains 105500 shots.
 Presets saved from the Langmuir tab also use the selected library.
 
+### Browsing and analyzing saved Langmuir runs
+
+In **Experiments**, select **Langmuir** in the experiment-type selector. The
+shared browser keeps the name/date/operator filters, metadata editor, tags, and
+experiment export. Langmuir adds acquisition-source/mode/bias filters, capture
+and probe details, and **Langmuir I–V / waveforms (Selected)**. Select multiple
+runs with Ctrl/Shift to compare their curves. Aborted runs remain available:
+successfully saved points can be analyzed even if a later point was cancelled.
+The viewer distinguishes the LP acquisition result from the generic experiment
+lifecycle, which records normal completion as `STOPPED`.
+
+The same browser can run offline without launching chamber services:
+
+```powershell
+chamber-ctl browse --type langmuir
+chamber-ctl browse --type langmuir --data-path 'C:\path\to\datasets'
+```
+
+Without `--data-path`, it uses `EUVL_PATH/datasets`. The directory must already
+contain an experiment library. The type selector also provides the existing
+exposure analysis tools.
+
+The analysis window contains a selected-bias waveform and overlaid I–V curves.
+Change **Center** (microseconds relative to the saved trigger) and **Total
+width** (nanoseconds), or click the waveform to move the center. Curves update
+automatically after a brief debounce. Select a run and bias to inspect its
+waveform, or click an I–V point. Loading happens in a worker; subsequent edits
+use cached full-resolution means rather than rereading every waveform.
+Box or another cloud provider may download cloud-only waveform files during the
+first load. A progress indicator stays active during this read; locally available
+files and later time-window changes do not require that download again.
+
+At each commanded bias, the reduction takes the arithmetic mean of saved time
+samples inside the inclusive centered window, then combines acquisitions with
+their recorded weights. Individual waveforms have weight one; a scope average
+has its confirmed contributor count. Current is `voltage * sign * waveform_scale
+/ sense_resistance_ohm` using the capture's saved current channel and conversion.
+Scope-applied probe attenuation is not applied again. Optional channel, sign,
+resistance, and scale overrides affect the derived analysis and are recorded
+with it. The horizontal axis is commanded bias voltage.
+
+The initial window is centered at 2.1 µs with a total width of 10 ns. A 10 ns
+window in a capture sampled every 10 ns usually contains only one time sample;
+this is reported explicitly even if that waveform is already an average of
+200 acquisitions. The viewer reports actual sample counts, spacing, saved
+records, contributing acquisitions, and partial points. It does not interpolate
+or silently substitute a nearby sample. Windows outside the saved range, or
+between samples with no sample inside, produce gaps and explanatory warnings.
+No uncertainty bars are inferred from scope averages.
+
+Run labels include the median of fresh recorded pressure observations at capture
+boundaries. This is context rather than a nominal pressure setting or a claim of
+pulse-matched pressure. Original per-capture pressure/EUV observations remain in
+the raw acquisition metadata.
+
+**Save analysis revisions** appends a separate `langmuir_iv_analysis` JSON
+resource to each selected run. It records the algorithm version, time window,
+conversion overrides, point values/counts/warnings, original completion status,
+and raw-input identities and SHA-256 hashes. Raw hashes are checked again before
+the revision is written. **Export I–V comparison CSV** includes the selected
+curves and their reduction provenance; **Export figure PNG** saves the displayed
+figure. Merely browsing or adjusting the window does not write analysis results
+or change waveforms.
+
+The reusable numerical API is separate from the GUI:
+
+```python
+from chamber_ctl.data.langmuir_analysis import (
+    LangmuirAnalysisConfig, load_langmuir_run, analyze_langmuir_run,
+    waveform_for_bias, export_langmuir_csv,
+)
+
+data = load_langmuir_run(r'C:\path\to\datasets', 'your-run-uuid')
+config = LangmuirAnalysisConfig(center_seconds=2.1e-6, width_seconds=10e-9)
+result = analyze_langmuir_run(data, config)
+traces = waveform_for_bias(data, bias_index=0, config=config)
+export_langmuir_csv('langmuir_iv.csv', result)
+```
+
+### Hardware validation and capture recovery
+
 Hardware adapters have fake-instrument protocol tests and the complete workflow
 has simulator tests. Actual MXO/Keithley operation still needs a chamber test.
 An abrupt controller/process power loss cannot establish that the SMU received

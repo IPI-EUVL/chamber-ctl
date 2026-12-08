@@ -4,6 +4,9 @@ import os
 import time
 import threading
 import uuid
+import json
+import math
+from dataclasses import dataclass
 from queue import Queue, Empty
 import plotly.graph_objects as go
 
@@ -22,6 +25,56 @@ from chamber_ctl.data.dose_analysis import (
 from chamber_ctl.data.capture_cadence_graph import ensure_capture_cadence_graph
 from chamber_ctl.gui.capture_cadence_plot import show_capture_cadence_figure
 from ipi_ecs.util.export_experiment import export_experiment_data
+
+
+@dataclass(frozen=True)
+class ExperimentView:
+    label: str
+    filters: tuple
+    columns: tuple
+    development_metrics: bool = False
+
+
+EXPERIMENT_VIEWS = {
+    "exposure": ExperimentView("Exposure", (
+        ("Min Dose", "dose", "min"), ("Min Target Dose", "target_dose", "min"),
+        ("Min Time (s)", "state_time", "min"), ("Max Time (s)", "state_time", "max"),
+        ("ZR", "zr_filter", "text"), ("Sample", "sample", "text"),
+    ), ("name", "description", "sample", "target_dose", "date", "uuid", "dose", "runtime",
+        "effective_dose_rate", "avg_exposed_thickness", "avg_blank_thickness", "percent_development", "status"), True),
+    "langmuir": ExperimentView("Langmuir", (
+        ("Source kind", "source_kind", "text"), ("Mode", "acquisition_mode", "text"),
+        ("Saved waveforms", "waveform_mode", "text"), ("Status", "status", "text"),
+        ("Min start bias (V)", "bias_start_v", "min"), ("Max stop bias (V)", "bias_stop_v", "max"),
+    ), ("name", "description", "date", "uuid", "source_kind", "acquisition_mode", "bias_range",
+        "waveform_mode", "acquisitions", "current_channel", "status")),
+}
+
+
+def _langmuir_details(settings, entry):
+    single = settings.get("acquisition_mode") == "single_point"
+    bias = (f"{settings.get('test_bias_v', '?')} V" if single else
+            f"{settings.get('bias_start_v', '?')} to {settings.get('bias_stop_v', '?')} V; step {settings.get('bias_step_v', '?')} V")
+    details = {
+        "Requested bias": bias,
+        "Acquisition source": f"{settings.get('source_kind', '?')}/{settings.get('source_id') or '(default)'}",
+        "Saved waveforms": settings.get("waveform_mode", "individual"),
+        "Requested acquisitions / point": settings.get("test_captures" if single else "captures_per_bias", "?"),
+        "Current channel": settings.get("current_channel", "?"),
+        "Voltage channel": settings.get("voltage_channel", "?"),
+        "Sense resistance (ohm)": settings.get("sense_resistance_ohm", "?"),
+        "Current sign / waveform scale": f"{settings.get('current_sign', '?')} / {settings.get('current_waveform_scale', '?')}",
+    }
+    resources = dict(entry.list_resources())
+    details["Saved waveform batches"] = sum(kind == "langmuir_waveforms" for kind in resources.values())
+    if resources.get("langmuir_result.json") == "langmuir_result":
+        with entry.resource("langmuir_result.json", "langmuir_result", "r") as source:
+            result = json.load(source)
+        details["Capture result"] = result.get("status", "unknown")
+        details["Saved waveform records / channel"] = result.get("captured", "?")
+        details["Result reason"] = result.get("reason", "")
+    details["Pressure / EUV context"] = "Pressure summary is shown in I–V analysis. Per-capture pressure and EUV metadata are retained with the raw data; telemetry is not pulse matched."
+    return details
 
 
 def _fmt_timestamp(ts) -> str:
@@ -66,16 +119,26 @@ class ExperimentReaderThread:
         self.__daemon.start()
 
     def __lib_thread(self, stop_flag: daemon.StopFlag):
-        self.__reader = ExperimentReader(self.__data_path, self.__exp_name)
-        while stop_flag.run():
-            try:
-                fn, result_queue = self.__in_queue.get(timeout=0.1)
+        error = None
+        try:
+            self.__reader = ExperimentReader(self.__data_path, self.__exp_name)
+        except Exception as exc:
+            error = exc
+        try:
+            while stop_flag.run():
                 try:
-                    result_queue.put(("ok", fn()))
-                except Exception as e:
-                    result_queue.put(("err", e))
-            except Empty:
-                pass
+                    fn, result_queue = self.__in_queue.get(timeout=0.1)
+                    try:
+                        if error is not None:
+                            raise error
+                        result_queue.put(("ok", fn()))
+                    except Exception as exc:
+                        result_queue.put(("err", exc))
+                except Empty:
+                    pass
+        finally:
+            if self.__reader is not None:
+                self.__reader.close()
 
     def __enqueue(self, fn) -> Queue:
         rq: Queue = Queue()
@@ -114,6 +177,11 @@ class ExperimentReaderThread:
         try:
             state = record.get_state()
             details["settings"] = ("ok", state.get_settings().get_dict() if state else {})
+            if state and state.get_type() == "langmuir":
+                try:
+                    details["specific"] = ("ok", _langmuir_details(state.get_settings().get_dict(), record.get_record()))
+                except Exception as exc:
+                    details["specific"] = ("err", exc)
         except Exception as e:
             details["settings"] = ("err", e)
 
@@ -142,144 +210,80 @@ class ExperimentReaderThread:
 
 
 class QueryFrame(ttk.LabelFrame):
-    def __init__(self, parent, on_search, on_list_all):
+    def __init__(self, parent, on_search, on_list_all, exp_name="exposure"):
         super().__init__(parent, text="Query / Filter", padding=8)
-        self.__on_search = on_search
-        self.__on_list_all = on_list_all
+        self.__on_search, self.__on_list_all = on_search, on_list_all
+        self.__view = EXPERIMENT_VIEWS[exp_name]
+        self.__name_var, self.__date_var = tk.StringVar(self), tk.StringVar(self)
+        self.__operator_var = tk.StringVar(self)
+        self.__filters = []
         self.__build()
 
     def __build(self):
-        r = 0
-        ttk.Label(self, text="Name:").grid(row=r, column=0, sticky=tk.W, padx=2, pady=2)
-        self.__name_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__name_var, width=18).grid(row=r, column=1, sticky=tk.EW, padx=2, pady=2)
-
-        ttk.Label(self, text="Date (YYYY-MM-DD):").grid(row=r, column=2, sticky=tk.W, padx=(10, 2), pady=2)
-        self.__date_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__date_var, width=12).grid(row=r, column=3, sticky=tk.EW, padx=2, pady=2)
-        ttk.Button(self, text="Today", command=self.__set_today).grid(row=r, column=4, padx=2, pady=2)
-
-        r += 1
-        ttk.Label(self, text="Min Dose:").grid(row=r, column=0, sticky=tk.W, padx=2, pady=2)
-        self.__min_dose_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__min_dose_var, width=10).grid(row=r, column=1, sticky=tk.EW, padx=2, pady=2)
-
-        ttk.Label(self, text="Min Target Dose:").grid(row=r, column=2, sticky=tk.W, padx=(10, 2), pady=2)
-        self.__min_target_dose_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__min_target_dose_var, width=10).grid(row=r, column=3, sticky=tk.EW, padx=2, pady=2)
-
-        r += 1
-        ttk.Label(self, text="Min Time (s):").grid(row=r, column=0, sticky=tk.W, padx=2, pady=2)
-        self.__min_time_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__min_time_var, width=10).grid(row=r, column=1, sticky=tk.EW, padx=2, pady=2)
-
-        ttk.Label(self, text="Max Time (s):").grid(row=r, column=2, sticky=tk.W, padx=(10, 2), pady=2)
-        self.__max_time_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__max_time_var, width=10).grid(row=r, column=3, sticky=tk.EW, padx=2, pady=2)
-
-        r += 1
-        ttk.Label(self, text="ZR:").grid(row=r, column=0, sticky=tk.W, padx=2, pady=2)
-        self.__zr_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__zr_var, width=12).grid(row=r, column=1, sticky=tk.EW, padx=2, pady=2)
-
-        ttk.Label(self, text="Sample:").grid(row=r, column=2, sticky=tk.W, padx=(10, 2), pady=2)
-        self.__sample_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__sample_var, width=12).grid(row=r, column=3, sticky=tk.EW, padx=2, pady=2)
-
-        r += 1
-        ttk.Label(self, text="Operator:").grid(row=r, column=0, sticky=tk.W, padx=2, pady=2)
-        self.__operator_var = tk.StringVar()
-        ttk.Entry(self, textvariable=self.__operator_var, width=12).grid(row=r, column=1, sticky=tk.EW, padx=2, pady=2)
-
-        r += 1
-        btn_frame = ttk.Frame(self)
-        btn_frame.grid(row=r, column=0, columnspan=5, sticky=tk.W, pady=(6, 2))
-        ttk.Button(btn_frame, text="Search", command=self.__do_search).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="List All", command=self.__on_list_all).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="Clear", command=self.__clear_fields).pack(side=tk.LEFT, padx=2)
-
+        ttk.Label(self, text="Name:").grid(row=0, column=0, sticky=tk.W, padx=2, pady=2)
+        ttk.Entry(self, textvariable=self.__name_var, width=18).grid(row=0, column=1, sticky=tk.EW, padx=2, pady=2)
+        ttk.Label(self, text="Date (YYYY-MM-DD):").grid(row=0, column=2, sticky=tk.W, padx=(10, 2), pady=2)
+        ttk.Entry(self, textvariable=self.__date_var, width=12).grid(row=0, column=3, sticky=tk.EW, padx=2, pady=2)
+        ttk.Button(self, text="Today", command=lambda: self.__date_var.set(time.strftime("%Y-%m-%d"))).grid(row=0, column=4, padx=2)
+        for index, (label, key, kind) in enumerate(self.__view.filters):
+            row, column = 1 + index // 2, index % 2 * 2
+            variable = tk.StringVar(self)
+            self.__filters.append((label, key, kind, variable))
+            ttk.Label(self, text=label + ":").grid(row=row, column=column, sticky=tk.W, padx=2, pady=2)
+            choices = {"source_kind": ("", "mxo", "siglent", "red_pitaya", "simulated"),
+                       "acquisition_mode": ("", "sweep", "single_point"),
+                       "waveform_mode": ("", "individual", "average")}.get(key)
+            entry = (ttk.Combobox(self, textvariable=variable, values=choices, state="readonly", width=12)
+                     if choices else ttk.Entry(self, textvariable=variable, width=12))
+            entry.grid(row=row, column=column + 1, sticky=tk.EW, padx=2, pady=2)
+        row = 1 + (len(self.__view.filters) + 1) // 2
+        ttk.Label(self, text="Operator:").grid(row=row, column=0, sticky=tk.W, padx=2, pady=2)
+        ttk.Entry(self, textvariable=self.__operator_var, width=12).grid(row=row, column=1, sticky=tk.EW, padx=2, pady=2)
+        buttons = ttk.Frame(self)
+        buttons.grid(row=row + 1, column=0, columnspan=5, sticky=tk.W, pady=(6, 2))
+        ttk.Button(buttons, text="Search", command=self.__do_search).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons, text="List All", command=self.__on_list_all).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons, text="Clear", command=self.__clear_fields).pack(side=tk.LEFT, padx=2)
         self.columnconfigure(1, weight=1)
         self.columnconfigure(3, weight=1)
 
-    def __set_today(self):
-        self.__date_var.set(time.strftime("%Y-%m-%d"))
-
     def __clear_fields(self):
-        for var in (self.__name_var, self.__date_var, self.__min_dose_var,
-                    self.__min_target_dose_var, self.__min_time_var, self.__max_time_var,
-                    self.__zr_var, self.__sample_var, self.__operator_var):
-            var.set("")
+        for variable in (self.__name_var, self.__date_var, self.__operator_var,
+                         *(item[3] for item in self.__filters)):
+            variable.set("")
 
     def __do_search(self):
-        query = {}
-
-        name = self.__name_var.get().strip()
-        if name:
-            query["name"] = name
-
-        date = self.__date_var.get().strip()
-        if date:
-            try:
-                ts_min = time.mktime(time.strptime(date, "%Y-%m-%d"))
-                query["created_min"] = ts_min
-                query["created_max"] = ts_min + 86400.0
-            except ValueError:
-                messagebox.showerror("Invalid Input", f"Invalid date: '{date}'. Use YYYY-MM-DD.")
-                return
-
-        tag_filters = {}
-
-        min_dose = self.__min_dose_var.get().strip()
-        if min_dose:
-            try:
-                tag_filters["dose"] = {"min": float(min_dose), "max": 1e9}
-            except ValueError:
-                messagebox.showerror("Invalid Input", f"Invalid dose value: '{min_dose}'.")
-                return
-
-        min_target_dose = self.__min_target_dose_var.get().strip()
-        if min_target_dose:
-            try:
-                tag_filters["target_dose"] = {"min": float(min_target_dose), "max": 1e9}
-            except ValueError:
-                messagebox.showerror("Invalid Input", f"Invalid target dose: '{min_target_dose}'.")
-                return
-
-        time_range = {}
-        min_time = self.__min_time_var.get().strip()
-        if min_time:
-            try:
-                time_range["min"] = float(min_time)
-            except ValueError:
-                messagebox.showerror("Invalid Input", f"Invalid min time: '{min_time}'.")
-                return
-
-        max_time = self.__max_time_var.get().strip()
-        if max_time:
-            try:
-                time_range["max"] = float(max_time)
-            except ValueError:
-                messagebox.showerror("Invalid Input", f"Invalid max time: '{max_time}'.")
-                return
-
-        if time_range:
-            tag_filters["state_time"] = time_range
-
-        zr = self.__zr_var.get().strip()
-        if zr:
-            tag_filters["zr_filter"] = zr
-
-        sample = self.__sample_var.get().strip()
-        if sample:
-            tag_filters["sample"] = sample
-
-        operator = self.__operator_var.get().strip()
-        if operator:
-            tag_filters["operator"] = operator
-
-        if tag_filters:
-            query["tags"] = tag_filters
-
+        query, tags = {}, {}
+        if self.__name_var.get().strip():
+            query["name"] = self.__name_var.get().strip()
+        try:
+            date = self.__date_var.get().strip()
+            if date:
+                from datetime import datetime, timedelta
+                start = datetime.strptime(date, "%Y-%m-%d")
+                query["created_min"] = start.timestamp()
+                query["created_max"] = (start + timedelta(days=1)).timestamp()
+            for label, key, kind, variable in self.__filters:
+                value = variable.get().strip()
+                if not value:
+                    continue
+                if kind == "text":
+                    tags[key] = value
+                else:
+                    number = float(value)
+                    if not math.isfinite(number):
+                        raise ValueError(f"{label} must be finite.")
+                    tags.setdefault(key, {})[kind] = number
+            for key, limits in tags.items():
+                if isinstance(limits, dict) and limits.get("min", -math.inf) > limits.get("max", math.inf):
+                    raise ValueError(f"Minimum {key} cannot exceed maximum.")
+        except ValueError as exc:
+            messagebox.showerror("Invalid Input", str(exc))
+            return
+        if self.__operator_var.get().strip():
+            tags["operator"] = self.__operator_var.get().strip()
+        if tags:
+            query["tags"] = tags
         self.__on_search(query)
 
 
@@ -300,9 +304,11 @@ class ResultsFrame(ttk.LabelFrame):
         "status",
     )
 
-    def __init__(self, parent, on_selection_changed):
+    def __init__(self, parent, on_selection_changed, exp_name="exposure"):
         super().__init__(parent, text="Results", padding=5)
         self.__on_selection_changed = on_selection_changed
+        self.__exp_name = exp_name
+        self.__columns = EXPERIMENT_VIEWS[exp_name].columns
         self.__records: dict = {}
         self.__build()
 
@@ -317,7 +323,8 @@ class ResultsFrame(ttk.LabelFrame):
 
         self.__tree = ttk.Treeview(
             tree_frame,
-            columns=self._COLS,
+            columns=self._COLS + tuple(column for column in self.__columns if column not in self._COLS),
+            displaycolumns=self.__columns,
             show="headings",
             yscrollcommand=vsb.set,
             xscrollcommand=hsb.set,
@@ -340,7 +347,7 @@ class ResultsFrame(ttk.LabelFrame):
         self.__tree.heading("percent_development", text="% Development")
         self.__tree.heading("status", text="Status")
 
-        self.__tree.column("name", width=140, minwidth=70)
+        self.__tree.column("name", width=210, minwidth=70)
         self.__tree.column("description", width=200, minwidth=80)
         self.__tree.column("sample", width=130, minwidth=80)
         self.__tree.column("target_dose", width=110, minwidth=80)
@@ -353,6 +360,12 @@ class ResultsFrame(ttk.LabelFrame):
         self.__tree.column("avg_blank_thickness", width=130, minwidth=90)
         self.__tree.column("percent_development", width=120, minwidth=90)
         self.__tree.column("status", width=80, minwidth=60)
+        for column, label in (("source_kind", "Acquisition source"), ("acquisition_mode", "Mode"),
+                ("bias_range", "Requested bias (V)"), ("waveform_mode", "Saved waveforms"),
+                ("acquisitions", "Requested acquisitions / point"), ("current_channel", "Current CH")):
+            if column in self.__columns:
+                self.__tree.heading(column, text=label)
+                self.__tree.column(column, width=160, minwidth=70)
 
         self.__tree.grid(row=0, column=0, sticky=tk.NSEW)
         vsb.grid(row=0, column=1, sticky=tk.NS)
@@ -371,7 +384,7 @@ class ResultsFrame(ttk.LabelFrame):
             iid = self.__tree.insert(
                 "",
                 tk.END,
-                values=self.__row_values(record),
+                values=self.row_values(record),
             )
             self.__records[iid] = record
 
@@ -383,9 +396,23 @@ class ResultsFrame(ttk.LabelFrame):
             if rec is record:
                 self.__tree.item(
                     iid,
-                    values=self.__row_values(record),
+                    values=self.row_values(record),
                 )
                 break
+
+    def row_values(self, record):
+        values = self.__row_values(record)
+        if self.__exp_name == "langmuir":
+            tags = record.get_tags() or {}
+            single = tags.get("acquisition_mode") == "single_point"
+            bias = (str(tags.get("test_bias_v", "")) if single else
+                    f"{tags.get('bias_start_v', '?')} to {tags.get('bias_stop_v', '?')}")
+            extra = dict(source_kind=tags.get("source_kind", ""), acquisition_mode=tags.get("acquisition_mode", ""),
+                bias_range=bias, waveform_mode=tags.get("waveform_mode", "individual"),
+                acquisitions=tags.get("test_captures" if single else "captures_per_bias", ""),
+                current_channel=tags.get("current_channel", ""))
+            values += tuple(extra[column] for column in self.__columns if column not in self._COLS)
+        return values
 
     @staticmethod
     def __row_values(record: RunRecord) -> tuple:
@@ -567,7 +594,7 @@ class ResultsFrame(ttk.LabelFrame):
 
 
 class DetailFrame(ttk.LabelFrame):
-    def __init__(self, parent, reader: ExperimentReaderThread, on_saved, on_read_metrics, on_save_metrics, on_read_details):
+    def __init__(self, parent, reader: ExperimentReaderThread, on_saved, on_read_metrics, on_save_metrics, on_read_details, exp_name="exposure"):
         super().__init__(parent, text="Experiment Detail", padding=8)
         self.__reader = reader
         self.__on_saved = on_saved
@@ -576,6 +603,18 @@ class DetailFrame(ttk.LabelFrame):
         self.__on_read_details = on_read_details
         self.__record: RunRecord = None
         self.__build()
+        self.set_experiment_type(exp_name, reader)
+
+    def set_experiment_type(self, exp_name, reader):
+        self.__reader = reader
+        self.__exp_name = exp_name
+        if EXPERIMENT_VIEWS[exp_name].development_metrics:
+            self.__specific_lf.pack_forget()
+            self.__metrics_lf.pack(fill=tk.X, padx=2, pady=4)
+        else:
+            self.__metrics_lf.pack_forget()
+            self.__specific_lf.pack(fill=tk.X, padx=2, pady=4, before=self.__settings_lf)
+        self.load_record(None)
 
     def __build(self):
         edit_frame = ttk.Frame(self)
@@ -625,6 +664,8 @@ class DetailFrame(ttk.LabelFrame):
         self.__settings_lf.pack(fill=tk.X, padx=2, pady=4)
         self.__settings_lf.columnconfigure(0, minsize=120)
         self.__settings_lf.columnconfigure(1, weight=1)
+        self.__specific_lf = ttk.LabelFrame(self.__scroll_frame, text="Langmuir capture", padding=5)
+        self.__specific_lf.columnconfigure(1, weight=1)
 
         self.__tags_lf = ttk.LabelFrame(self.__scroll_frame, text="Tags", padding=5)
         self.__tags_lf.pack(fill=tk.X, padx=2, pady=4)
@@ -704,6 +745,10 @@ class DetailFrame(ttk.LabelFrame):
 
     @staticmethod
     def __clear_frame(frame: ttk.Frame):
+        binding = getattr(frame, "_kv_wrap_binding", None)
+        if binding is not None:
+            frame.unbind("<Configure>", binding)
+            frame._kv_wrap_binding = None
         for child in frame.winfo_children():
             child.destroy()
 
@@ -713,10 +758,25 @@ class DetailFrame(ttk.LabelFrame):
         if not items:
             ttk.Label(frame, text=empty_text, foreground="gray").grid(row=0, column=0, sticky=tk.W)
             return
+        rows = []
+        frame.columnconfigure(0, minsize=0)
         for i, (k, v) in enumerate(items.items()):
-            ttk.Label(frame, text=f"{k}:", font=("TkDefaultFont", 9, "bold")).grid(
-                row=i, column=0, sticky=tk.W, padx=2, pady=1)
-            ttk.Label(frame, text=str(v)).grid(row=i, column=1, sticky=tk.W, padx=2, pady=1)
+            key = ttk.Label(frame, text=f"{k}:", font=("TkDefaultFont", 9, "bold"), justify=tk.LEFT, wraplength=140)
+            key.grid(row=i, column=0, sticky=tk.NW, padx=2, pady=1)
+            value = ttk.Label(frame, text=str(v), justify=tk.LEFT, wraplength=220)
+            value.grid(row=i, column=1, sticky=tk.NW, padx=2, pady=1)
+            rows.append((key, value))
+
+        def resize(_event=None):
+            available = max(80, frame.winfo_width() - 24)
+            key_width = min(180, round(available * 0.4))
+            for key, value in rows:
+                key.configure(wraplength=key_width)
+                value.configure(wraplength=available - key_width)
+
+        frame._kv_wrap_binding = frame.bind("<Configure>", resize, add="+")
+        if frame.winfo_width() > 1:
+            resize()
 
     @staticmethod
     def __populate_read_error_frame(frame: ttk.Frame, err: Exception, on_retry):
@@ -755,6 +815,7 @@ class DetailFrame(ttk.LabelFrame):
             self.__set_metrics_state(False)
             self.__clear_metrics_fields()
             self.__clear_frame(self.__settings_lf)
+            self.__clear_frame(self.__specific_lf)
             self.__tags_tree.delete(*self.__tags_tree.get_children())
             self.__clear_frame(self.__meta_lf)
             return
@@ -775,6 +836,8 @@ class DetailFrame(ttk.LabelFrame):
             self.__tags_tree.insert("", tk.END, values=(str(k), str(v)))
 
         self.__populate_reading_frame(self.__settings_lf)
+        if self.__exp_name == "langmuir":
+            self.__populate_reading_frame(self.__specific_lf)
         self.__populate_reading_frame(self.__meta_lf)
         self.__on_read_details(record)
 
@@ -789,6 +852,11 @@ class DetailFrame(ttk.LabelFrame):
                 self.__on_read_details(record)
 
         settings_status, settings_data = details.get("settings", ("ok", {}))
+        specific_status, specific_data = details.get("specific", ("ok", {}))
+        if specific_status == "ok":
+            self.__populate_kv_frame(self.__specific_lf, specific_data)
+        else:
+            self.__populate_read_error_frame(self.__specific_lf, specific_data, _retry)
         if settings_status == "ok":
             self.__populate_kv_frame(self.__settings_lf, settings_data)
         else:
@@ -811,6 +879,7 @@ class DetailFrame(ttk.LabelFrame):
                 self.__on_read_details(record)
 
         self.__populate_read_error_frame(self.__settings_lf, err, _retry)
+        self.__populate_read_error_frame(self.__specific_lf, err, _retry)
         self.__populate_read_error_frame(self.__meta_lf, err, _retry)
 
     def set_metrics_values(self, data: dict):
@@ -828,7 +897,7 @@ class DetailFrame(ttk.LabelFrame):
         self.__gof_var.set("")
 
     def __set_metrics_state(self, enabled: bool):
-        state = tk.NORMAL if enabled else tk.DISABLED
+        state = tk.NORMAL if enabled and EXPERIMENT_VIEWS[self.__exp_name].development_metrics else tk.DISABLED
         self.__exposed_entry.config(state=state)
         self.__blank_entry.config(state=state)
         self.__gof_entry.config(state=state)
@@ -985,7 +1054,10 @@ class DetailFrame(ttk.LabelFrame):
 
 class ExperimentsGUI:
     def __init__(self, root, data_path: str, exp_name: str, own_window: bool = True):
+        if exp_name not in EXPERIMENT_VIEWS:
+            raise ValueError(f"Unsupported experiment type {exp_name!r}.")
         self.root = root
+        self.__closed, self.__after_id = False, None
         self.__own_window = own_window
         if self.__own_window and hasattr(root, "title"):
             root.title("Experiments Browser")
@@ -997,7 +1069,7 @@ class ExperimentsGUI:
         self.__data_path = data_path
         self.__exp_name = exp_name
         self.__reader = ExperimentReaderThread(data_path, exp_name)
-        self.__dev_metrics = DevelopmentMetrics(self.__data_path)
+        self.__dev_metrics = DevelopmentMetrics(self.__data_path) if EXPERIMENT_VIEWS[exp_name].development_metrics else None
         self.__pending_query: Queue = None
         self.__dose_recalc_queue: Queue = Queue()
         self.__dose_recalc_cancel = threading.Event()
@@ -1037,58 +1109,34 @@ class ExperimentsGUI:
         ttk.Label(root, textvariable=self.__status_var, anchor=tk.W, relief=tk.SUNKEN, padding=(4, 2)).pack(
             side=tk.BOTTOM, fill=tk.X)
 
-        paned = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
+        paned = self.__paned = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
+        self.__initial_sash_binding = paned.bind("<Configure>", self.__set_initial_sash)
         paned.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
         left = ttk.Frame(paned)
-        paned.add(left, weight=2)
+        paned.add(left, weight=3)
 
-        self.__query_frame = QueryFrame(left, on_search=self.__on_search, on_list_all=self.__on_list_all)
+        self.__left = left
+        picker = ttk.Frame(left)
+        picker.pack(fill=tk.X, padx=2, pady=(2, 4))
+        ttk.Label(picker, text="Experiment type:").pack(side=tk.LEFT, padx=(0, 6))
+        self.__type_var = tk.StringVar(root, value=EXPERIMENT_VIEWS[exp_name].label)
+        self.__type_choice = ttk.Combobox(picker, textvariable=self.__type_var,
+            values=tuple(view.label for view in EXPERIMENT_VIEWS.values()), state="readonly", width=18)
+        self.__type_choice.pack(side=tk.LEFT)
+        self.__type_choice.bind("<<ComboboxSelected>>", self.__change_type)
+        self.__query_frame = QueryFrame(left, on_search=self.__on_search, on_list_all=self.__on_list_all, exp_name=exp_name)
         self.__query_frame.pack(fill=tk.X, padx=2, pady=(2, 4))
 
         self.__actions_frame = ttk.Frame(left)
         self.__actions_frame.pack(fill=tk.X, padx=2, pady=(0, 4))
-        ttk.Button(
-            self.__actions_frame,
-            text="Export Experiments To...",
-            command=self.__on_export_selected_experiments,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Recalculate Selected Dose",
-            command=self.__on_recalculate_selected_dose,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Recalculate Doses (Listed)",
-            command=self.__on_recalculate_listed_doses,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Combined Dose/Runtime (Selected)",
-            command=self.__on_combined_selected_dose_runtime,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Plot Dose Graph (Selected)",
-            command=self.__on_plot_selected_dose_graph,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Plot Volts Graph (Selected)",
-            command=self.__on_plot_selected_volts_graph,
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.__actions_frame,
-            text="Capture Integrity (Selected)",
-            command=self.__on_plot_selected_capture_cadence,
-        ).pack(side=tk.LEFT, padx=2)
+        self.__build_actions()
 
-        self.__results_frame = ResultsFrame(left, on_selection_changed=self.__on_selection_changed)
+        self.__results_frame = ResultsFrame(left, on_selection_changed=self.__on_selection_changed, exp_name=exp_name)
         self.__results_frame.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
 
         right = ttk.Frame(paned)
-        paned.add(right, weight=3)
+        paned.add(right, weight=2)
 
         self.__detail_frame = DetailFrame(
             right,
@@ -1097,12 +1145,89 @@ class ExperimentsGUI:
             on_read_metrics=self.__on_read_metrics,
             on_save_metrics=self.__on_save_metrics,
             on_read_details=self.__on_read_details,
+            exp_name=exp_name,
         )
         self.__detail_frame.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
 
         if self.__own_window and hasattr(root, "protocol"):
             root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.__updater()
+        self.list_all()
+
+    def __set_initial_sash(self, event):
+        if event.width <= 1:
+            return
+        # Tree columns request a wide pane; reserve visible space for details on
+        # the first layout, then leave the sash position under operator control.
+        self.__paned.sashpos(0, round(event.width * 0.6))
+        self.__paned.unbind("<Configure>", self.__initial_sash_binding)
+        self.__initial_sash_binding = None
+
+    def list_all(self):
+        """Refresh the currently selected experiment type."""
+        self.__on_list_all()
+
+    def __build_actions(self):
+        for child in self.__actions_frame.winfo_children():
+            child.destroy()
+        actions = [("Export Experiments To...", self.__on_export_selected_experiments)]
+        if self.__exp_name == "langmuir":
+            actions.append(("Langmuir I–V / waveforms (Selected)", self.__on_langmuir_analysis))
+        elif self.__exp_name == "exposure":
+            actions.extend((
+                ("Recalculate Selected Dose", self.__on_recalculate_selected_dose),
+                ("Recalculate Doses (Listed)", self.__on_recalculate_listed_doses),
+                ("Combined Dose/Runtime (Selected)", self.__on_combined_selected_dose_runtime),
+                ("Plot Dose Graph (Selected)", self.__on_plot_selected_dose_graph),
+                ("Plot Volts Graph (Selected)", self.__on_plot_selected_volts_graph),
+                ("Capture Integrity (Selected)", self.__on_plot_selected_capture_cadence),
+            ))
+        for index, (label, callback) in enumerate(actions):
+            ttk.Button(self.__actions_frame, text=label, command=callback).grid(
+                row=index // 2, column=index % 2, sticky=tk.EW, padx=2, pady=2)
+        for column in range(2):
+            self.__actions_frame.columnconfigure(column, weight=1)
+
+    def __background_busy(self):
+        workers = (self.__dose_recalc_worker, self.__export_worker, self.__plot_worker,
+                   self.__volts_plot_worker, self.__cadence_plot_worker,
+                   self.__metrics_read_worker, self.__metrics_save_worker)
+        queues = (self.__dose_recalc_queue, self.__export_queue, self.__plot_queue,
+                  self.__volts_plot_queue, self.__cadence_plot_queue, self.__metrics_queue)
+        return any(worker is not None and worker.is_alive() for worker in workers) or any(not q.empty() for q in queues)
+
+    def __change_type(self, _event=None):
+        selected = next((key for key, view in EXPERIMENT_VIEWS.items() if view.label == self.__type_var.get()), None)
+        if selected is None or selected == self.__exp_name:
+            return
+        if self.__background_busy():
+            self.__type_var.set(EXPERIMENT_VIEWS[self.__exp_name].label)
+            messagebox.showinfo("Experiment type", "Wait for the current export or analysis to finish before changing experiment type.")
+            return
+        self.__pending_query = self.__detail_queue = self.__detail_record = None
+        self.__hide_loading_dialog()
+        self.__reader.close()
+        self.__exp_name = selected
+        self.__reader = ExperimentReaderThread(self.__data_path, selected)
+        if EXPERIMENT_VIEWS[selected].development_metrics and self.__dev_metrics is None:
+            self.__dev_metrics = DevelopmentMetrics(self.__data_path)
+        self.__query_frame.destroy()
+        self.__query_frame = QueryFrame(self.__left, self.__on_search, self.__on_list_all, exp_name=selected)
+        self.__query_frame.pack(fill=tk.X, padx=2, pady=(2, 4), before=self.__actions_frame)
+        self.__results_frame.destroy()
+        self.__results_frame = ResultsFrame(self.__left, self.__on_selection_changed, exp_name=selected)
+        self.__results_frame.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
+        self.__detail_frame.set_experiment_type(selected, self.__reader)
+        self.__build_actions()
+        self.list_all()
+
+    def __on_langmuir_analysis(self):
+        records = self.__results_frame.get_selected_records()
+        if not records:
+            messagebox.showinfo("Langmuir analysis", "Select one or more Langmuir runs to compare their waveforms and I–V curves.")
+            return
+        from chamber_ctl.gui.langmuir_analysis import show_langmuir_analysis
+        show_langmuir_analysis(self.root, self.__data_path, [_record_run_uuid(record) for record in records])
 
     def __on_search(self, query: dict):
         self.__pending_query = self.__reader.query_async(query)
@@ -1161,6 +1286,8 @@ class ExperimentsGUI:
             self.__detail_record = None
             return
 
+        if not EXPERIMENT_VIEWS[self.__exp_name].development_metrics:
+            return
         # Clear stale values immediately, then try loading metrics for the new selection.
         self.__detail_frame.set_metrics_values({})
         self.__on_read_metrics(record, notify_if_busy=False)
@@ -1589,6 +1716,8 @@ class ExperimentsGUI:
         self.__dose_recalc_queue.put(("done", processed, total, errors, canceled))
 
     def __updater(self):
+        if self.__closed:
+            return
         if self.__pending_query is not None:
             try:
                 status, result = self.__pending_query.get_nowait()
@@ -1849,7 +1978,7 @@ class ExperimentsGUI:
         except Empty:
             pass
 
-        self.root.after(200, self.__updater)
+        self.__after_id = self.root.after(200, self.__updater)
 
     def __close_dose_dialog(self):
         if self.__dose_dialog is not None and self.__dose_dialog.winfo_exists():
@@ -1857,9 +1986,16 @@ class ExperimentsGUI:
         self.__dose_dialog = None
 
     def on_close(self):
+        if self.__closed:
+            return
+        self.__closed = True
+        if self.__after_id is not None:
+            self.root.after_cancel(self.__after_id)
+            self.__after_id = None
         self.__hide_loading_dialog()
         self.__reader.close()
-        self.__dev_metrics.close()
+        if self.__dev_metrics is not None:
+            self.__dev_metrics.close()
         if self.__own_window and hasattr(self.root, "destroy"):
             self.root.destroy()
 
