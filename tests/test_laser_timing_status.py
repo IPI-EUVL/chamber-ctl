@@ -1,4 +1,7 @@
-from chamber_ctl.subsystems.laser import DummyLaserSyncProvider, LaserSyncSubsystem
+import uuid
+
+from chamber_ctl.subsystems import uuids
+from chamber_ctl.subsystems.laser import DummyLaserSyncProvider, LaserSyncStatus, LaserSyncSubsystem
 
 
 class _StoppedChopperProvider:

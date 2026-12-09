@@ -24,7 +24,7 @@ ROTATION_LIMIT_PIN = 1
 ENABLE_DELAY_SECONDS = 2.0
 IDLE_DISABLE_SECONDS = 10.0
 CONTROLLER_INTERVAL_SECONDS = 0.1
-LIMIT_POLL_SECONDS = 0.001
+LIMIT_POLL_SECONDS = 0.01
 WORKER_JOIN_TIMEOUT_SECONDS = 2.0
 
 
@@ -377,11 +377,17 @@ class LimitSwitchController:
 
             for stepper, pin in self._steppers:
                 while not self._shutdown_event.is_set():
+                    self._shutdown_event.wait(LIMIT_POLL_SECONDS)
                     try:
                         value = pin.value
+                        print(f"Limit switch value: {value}")
+                        if not value:
+                            if not pin.value: # Reread to debounce
+                                print(f"Limit switch reread value: {pin.value}, home triggered")
+                                stepper.trig_home()
+                            else:
+                                print("Debounced, no home triggered")
                     except OSError:
-                        self._shutdown_event.wait(LIMIT_POLL_SECONDS)
+                        print("I2C READ FAIL")
                         continue
-                    if value:
-                        stepper.trig_home()
                     break

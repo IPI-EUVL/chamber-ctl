@@ -6,6 +6,7 @@ import queue
 import struct
 import time
 import traceback
+import threading
 import uuid
 import sys
 import mt_events
@@ -23,18 +24,16 @@ import ipi_ecs.core.tcp as tcp
 import ipi_ecs.db.db_library as db_library
 
 from ipi_ecs.logging.client import LogClient
-from ipi_ecs.subsystems.experiment_client import ExperimentClient, RunState
+from ipi_ecs.dds.command_watchdog import CommandWatchdog
+from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, RESOURCE_ACTIVITY, RESOURCE_OPERATOR
 
 from chamber_ctl.subsystems import uuids
-from chamber_ctl.subsystems.laser import LaserSyncStatus
 from chamber_ctl.subsystems.target_motion import TargetMotion, TargetMotionConfig, TargetMotionProfile, MotionSegment, MotionState
 from chamber_ctl.subsystems.ljs_target_motion import LJSerialTargetMotion
-from chamber_ctl.subsystems.exposure_controller import ExposureSettings
-from euv_acquisition.health import AcquisitionHealth
-
 
 class MockTargetMotion(TargetMotion):
     def __init__(self, config: TargetMotionConfig = None):
+        self.__lock = threading.RLock()
         self.__current_l = 0.0
         self.__current_r = 0.0
 
@@ -49,7 +48,7 @@ class MockTargetMotion(TargetMotion):
 
         self.__homing = False
 
-        self.__config = config
+        self.__config = config or TargetMotionConfig(max_l_size=300.0)
 
         self.__daemon = daemon.Daemon()
         self.__daemon.add(target=self.__motion_thread)
@@ -61,122 +60,112 @@ class MockTargetMotion(TargetMotion):
         self.__daemon.stop()
 
     def set_raw_position(self, l_pos, r_pos):
-        self.__current_l = l_pos
-        self.__current_r = r_pos
-
+        with self.__lock:
+            self.__current_l = float(l_pos)
+            self.__current_r = float(r_pos)
+            self.stop()
         return True
 
     def __motion_thread(self, stop_flag: daemon.StopFlag):
         last_t = time.monotonic()
-        last_print_t = last_t
         while stop_flag.run():
             time.sleep(0.1)
-
             cur_t = time.monotonic()
-            dt = cur_t - last_t
+            self.__advance(max(0.0, cur_t - last_t))
             last_t = cur_t
 
-            if self.__jog_l != 0.0:
-                self.__target_l += self.__jog_l * dt
+    def __advance(self, dt):
+        with self.__lock:
+            if self.__jog_l or self.__jog_r:
+                self.__current_l += self.__jog_l * dt
+                self.__current_r += self.__jog_r * dt
+                self.__target_l, self.__target_r = self.__current_l, self.__current_r
+            else:
+                self.__current_l = self.__step(self.__current_l, self.__target_l, self.__l_speed * dt)
+                self.__current_r = self.__step(self.__current_r, self.__target_r, self.__r_speed * dt)
+            if self.__homing and self.__current_l == 0.0 and self.__current_r == 0.0:
+                self.__homing = False
 
-            if self.__jog_r != 0.0:
-                self.__target_r += self.__jog_r * dt
-
-            if self.__homing:
-                self.__target_l = 0.0
-                self.__target_r = 0.0
-
-                self.__l_speed = self.__config.traverse_speed_l
-                self.__r_speed = self.__config.traverse_speed_r
-
-                if self.__current_l == 0.0 and self.__current_r == 0.0:
-                    self.__homing = False
-
-            if self.__current_l < self.__target_l:
-                self.__current_l += self.__l_speed * dt
-                if self.__current_l > self.__target_l:
-                    self.__current_l = self.__target_l
-            elif self.__current_l > self.__target_l:
-                self.__current_l -= self.__l_speed * dt
-                if self.__current_l < self.__target_l:
-                    self.__current_l = self.__target_l
-
-            if self.__current_r < self.__target_r:
-                self.__current_r += self.__r_speed * dt
-                if self.__current_r > self.__target_r:
-                    self.__current_r = self.__target_r
-            elif self.__current_r > self.__target_r:
-                self.__current_r -= self.__r_speed * dt
-                if self.__current_r < self.__target_r:
-                    self.__current_r = self.__target_r
-
-            if cur_t - last_print_t > 0.025:
-                last_print_t = cur_t
-                #print(f"MockTargetMotion @ L={self.__current_l:.3f}/{self.__target_l:.3f} R={self.__current_r:.3f}/{self.__target_r:.3f}")
+    @staticmethod
+    def __step(current, target, distance):
+        delta = target - current
+        if abs(delta) <= distance:
+            return target
+        return current + (distance if delta > 0 else -distance)
 
     def move_to_position(self, l_pos: float, r_pos: float, speed_l: float, speed_r: float):
-        self.__target_l = l_pos
-        self.__target_r = r_pos
-
-        self.__l_speed = speed_l
-        self.__r_speed = speed_r
-
-        self.__jog_l = 0.0
-        self.__jog_r = 0.0
+        with self.__lock:
+            self.__target_l = float(l_pos)
+            self.__target_r = float(r_pos)
+            self.__l_speed = abs(speed_l)
+            self.__r_speed = abs(speed_r)
+            self.__jog_l = self.__jog_r = 0.0
+            self.__homing = False
 
     def get_position(self):
-        return self.__current_l, self.__current_r
+        with self.__lock:
+            return self.__current_l, self.__current_r
     
     def get_target_position(self):
-        return self.__target_l, self.__target_r
+        with self.__lock:
+            return self.__target_l, self.__target_r
     
     def is_moving(self):
-        return not (self.__current_l == self.__target_l and self.__current_r == self.__target_r)
+        with self.__lock:
+            return self.is_jogging() or self.__homing or self.get_position() != self.get_target_position()
     
     def jog(self, delta_l: float, delta_r: float):
-        self.__jog_l = delta_l
-        self.__jog_r = delta_r
-
-        self.__l_speed = abs(self.__jog_l)
-        self.__r_speed = abs(self.__jog_r)
+        with self.__lock:
+            self.stop()
+            self.__jog_l = float(delta_l)
+            self.__jog_r = float(delta_r)
 
     def is_jogging(self):
-        return not (self.__jog_l == 0.0 and self.__jog_r == 0.0)
+        with self.__lock:
+            return self.__jog_l != 0.0 or self.__jog_r != 0.0
     
     def ready_for_move(self):
         return not self.is_homing()
     
     def home(self):
-        self.__homing = True
+        with self.__lock:
+            self.stop()
+            self.__target_l = self.__target_r = 0.0
+            self.__l_speed = self.__config.traverse_speed_l
+            self.__r_speed = self.__config.traverse_speed_r
+            self.__homing = self.__current_l != 0.0 or self.__current_r != 0.0
 
     def is_homing(self):
-        return self.__homing
+        with self.__lock:
+            return self.__homing
     
     def stop(self):
-        self.__target_l = self.__current_l
-        self.__target_r = self.__current_r
+        with self.__lock:
+            self.__target_l = self.__current_l
+            self.__target_r = self.__current_r
+            self.__jog_l = self.__jog_r = 0.0
+            self.__l_speed = self.__r_speed = 0.0
+            self.__homing = False
 
     def get_status(self) -> tuple[bool, str]:
         return True, "OK"
     
     def reset(self):
-        self.__current_l = 0.0
-        self.__current_r = 0.0
-        self.__target_l = 0.0
-        self.__target_r = 0.0
-        self.__l_speed = 0.0
-        self.__r_speed = 0.0
-        self.__jog_l = 0.0
-        self.__jog_r = 0.0
-        self.__homing = False
+        self.set_raw_position(0.0, 0.0)
     
+def create_hardware_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:
+    return LJSerialTargetMotion(config, logger, port="COM3")
+
+def create_simulated_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:
+    return MockTargetMotion(config)
+
 class TargetMotionController:
-    def __init__(self, logger: LogClient = None):
+    def __init__(self, logger: LogClient = None, motion_factory=None):
         self.__config = TargetMotionConfig(max_l_size=300.0)
 
         self.__state = MotionState()
-        self.__motion = LJSerialTargetMotion(self.__config, logger, port="COM3")
-        #self.__motion = MockTargetMotion(self.__config)
+        factory = create_hardware_provider if motion_factory is None else motion_factory
+        self.__motion = factory(self.__config, logger)
         self.__start_l = 0.0
         self.__start_r = 0.0
         self.__offset_l = 0.0
@@ -376,7 +365,6 @@ class TargetMotionController:
         eff_start_l, eff_start_r = self.__effective_start()
         return abs(l_pos - (l_c + eff_start_l)) < 1e-3 and abs(r_pos - (r_c + eff_start_r)) < 1e-3
 
-
     def set_time_position(self, time_pos: float):
         if self.__is_running or self.__should_start:
             return False # Can't modify while running
@@ -415,6 +403,7 @@ class TargetMotionController:
         return True
 
     def stop(self):
+        self.__jog_speed = (0.0, 0.0)
         self.__motion.stop()
         self.__is_running = False
         self.__should_start = False
@@ -513,10 +502,17 @@ class TargetMotionControllerState:
     def __str__(self):
         return f"TargetMotionControllerState(position={self.position}, target_position={self.target_position}, is_running={self.is_running}, is_jogging={self.is_jogging}, is_homing={self.is_homing}, is_moving_to_start={self.is_moving_to_start}, current_time={self.current_time}, current_segment={self.current_segment}, start_position={self.start_position}, offset_position={self.offset_position})"
 
+class TargetController:
+    COMMAND_TIMEOUT_SECONDS = 1.5
 
-class TargetController(ExperimentClient):
-    def __init__(self):
+    def __init__(self, motion_factory=None):
         self.__run = True
+        self.__control_lock = threading.RLock()
+        self.__control_claims = {}
+        self.__control_used = set()
+        self.__command_watchdog = CommandWatchdog(self.COMMAND_TIMEOUT_SECONDS)
+        self.__control_cleanup_queue = queue.Queue()
+        self.__control_cleanups = []
 
         c_uuid = uuid.uuid4()
 
@@ -541,9 +537,6 @@ class TargetController(ExperimentClient):
 
             self.__on_got_subsystem(sh)
 
-        super().__init__("exposure", "Target", self.__logger)
-        self.register_experiment_settings_type(ExposureSettings)
-
         #print("Registering subsystem...")
         self.__client = client.DDSClient(c_uuid, logger=self.__logger)
         self.__client.when_ready().then(_on_ready)
@@ -552,22 +545,12 @@ class TargetController(ExperimentClient):
 
         self.__SAVE_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
 
-        self.__preinit_handle = None
-        self.__start_handle = None
-        self.__stop_handle = None
-
         self.__home_handle = None
         self.__jog_value = None
 
         self.__status_publisher = None
         self.__status_item_cache = dict()
         self.__last_status_update = time.monotonic()
-        self.__acquisition_health = None
-        self.__acquisition_health_received_at = 0.0
-        self.__laser_status = None
-        self.__interlock_paused = False
-        self.__interlock_resume_pending = False
-
         self.__last_jog_write = 0.0
         self.__exp_name = None
         self.__last_running_state = False
@@ -579,7 +562,7 @@ class TargetController(ExperimentClient):
         self.__config_save_queue = queue.Queue()
         self.__config_save_in_progress = False
 
-        self.__motion_controller = TargetMotionController(self.__logger)
+        self.__motion_controller = TargetMotionController(self.__logger, motion_factory=motion_factory)
 
         self.__config_daemon = daemon.Daemon()
         self.__config_daemon.add(target=self.__config_saver_thread)
@@ -822,6 +805,7 @@ class TargetController(ExperimentClient):
 
     def __thread(self, stop_flag: daemon.StopFlag):
         while stop_flag.run() and self.__run:
+            self.__service_control_cleanup()
             e = self.__event_queue.get(timeout=0.5)
 
             if (time.monotonic() - self.__last_periodic_save) >= self.__config_save_interval_s:
@@ -832,31 +816,7 @@ class TargetController(ExperimentClient):
                 self.__request_profile_save()
                 self.__last_running_state = is_running
 
-            if self.__preinit_handle is not None:
-                # Continue already handles this
-                #if not self.__motion_controller.is_running() and self.__motion_controller.at_path_position():
-                #    self.__motion_controller.continue_move()
-
-                if time.time() - self.__last_preinit_feedback > 5.0:
-                    self.__preinit_handle.feedback(b"Moving to position...")
-                    self.__logger.log("Moving to position...", level="INFO", l_type="CTRL", subsystem="Target Controller", event="motion_start")
-                    self.__last_preinit_feedback = time.time()
-                
-                if self.__motion_controller.is_running():
-                    self.__logger.log("Started motion.", level="INFO", l_type="CTRL", subsystem="Target Controller", event="motion_start")
-                    self._on_did_preinit(OP_OK + b": motion started successfully.")
-                    self.__preinit_handle = None
-
-            if self.__start_handle is not None:
-                self._on_did_start(OP_OK + b": motion is running.")
-                self.__start_handle = None
-
-            if self.__stop_handle is not None and not self.__motion_controller.is_moving():
-                self.__logger.log("Stopped motion.", level="INFO", l_type="CTRL", subsystem="Target Controller", event="motion_stop")
-                self._on_did_stop(OP_OK + b": motion stopped successfully.")
-                self.__stop_handle = None
-
-            self.__update_acquisition_interlock()
+            self.__service_command_watchdog()
 
             if self.__home_handle is not None:
                 if not self.__motion_controller.is_homing():
@@ -903,7 +863,7 @@ class TargetController(ExperimentClient):
 
         if self.__motion_controller.is_homing():
             self.__put_status_item_if_changed(0, subsystem.StatusItem.STATE_INFO, "Homing")
-        elif self.__motion_controller.is_moving_to_start() or self.__preinit_handle is not None or self.__start_handle is not None:
+        elif self.__motion_controller.is_moving_to_start():
             self.__put_status_item_if_changed(0, subsystem.StatusItem.STATE_INFO, "Starting")
         elif self.__motion_controller.is_running():
             self.__put_status_item_if_changed(0, subsystem.StatusItem.STATE_INFO, "Running")
@@ -954,53 +914,11 @@ class TargetController(ExperimentClient):
         
         return True, b""
     
-    def _on_continue_state(self):
-        if self.__interlock_paused or self.__interlock_resume_pending:
-            return True, b""
-
-        status, reason = self.__motion_controller.get_motion().get_status()
-        if not status:
-            return False, f"Motion controller error: {reason}".encode("utf-8")
-        
-        if self.__motion_controller.is_running():
-            return True, b""
-        else:
-            return False, b"Motion controller is not running."
             
     
-    def _can_start(self, settings: ExposureSettings, state: RunState) -> tuple[bool, bytes]:
-        t_len = settings.get_target_time() if settings.get_target_time() else 0.0
-        
-        if t_len > self.__motion_controller.get_state().get_remaining_time():
-            return False, f"Exposure target time {t_len} exceeds remaining motion time {self.__motion_controller.get_state().get_remaining_time()}".encode("utf-8")
-        
-        # Not sure if we can allow the system to move back to start position by itself or to force operator to do it
-        # Will leave this commented out for now
-        #if not self.__motion_controller.at_path_position():
-        #    return False, "Target motion controller is not at start or path position"
 
-        state, reason = self.__can_start_motion()
-        return state, reason
-
-    def _on_preinit(self, handle) -> bytes:
-        self.__interlock_paused = False
-        self.__interlock_resume_pending = False
-        self.__motion_controller.continue_move()
-        self.__preinit_handle = handle
-
-        return b"Continuing motion."
     
-    def _on_start(self, handle):
-        self.__start_handle = handle
-        return super()._on_start(handle)
     
-    def _on_stop(self, handle) -> bytes:
-        self.__interlock_paused = False
-        self.__interlock_resume_pending = False
-        self.__motion_controller.stop()
-        self.__stop_handle = handle
-
-        return b"Motion stopping."
 
     def __on_set_start_position(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Set start position event called by:", s_uuid, param)
@@ -1010,6 +928,7 @@ class TargetController(ExperimentClient):
             return
 
         l_pos, r_pos = self.__motion_controller.get_current_position()
+        self.__mark_control_use(handle)
         self.__motion_controller.set_start_position(l_pos, 0)
         self.__request_profile_save()
 
@@ -1024,6 +943,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot set offset while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.set_offset_position_to_current()
         if not ok:
             handle.fail(b"Failed to set offset position.")
@@ -1043,6 +963,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot clear offset while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.clear_offset_position()
         if not ok:
             handle.fail(b"Failed to clear offset position.")
@@ -1054,7 +975,9 @@ class TargetController(ExperimentClient):
         handle.ret(OP_OK + b": offset position cleared.")
 
     def __on_start_move_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
-        print("Start move event called by:", s_uuid, param)
+        if not self.__command_watchdog.is_permitted():
+            handle.fail(b"Target profile start requires a fresh activity command heartbeat.")
+            return
 
         if self.__motion_controller.is_running():
             handle.fail(b"Cannot start motion while motion is already running.")
@@ -1064,6 +987,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot start motion; controller is not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.continue_move()
         if not ok:
             handle.fail(b"Failed to begin move - motion controller is not ready.")
@@ -1077,9 +1001,10 @@ class TargetController(ExperimentClient):
         print("Stop move event called by:", s_uuid, param)
 
         if (not self.__motion_controller.is_running()) and (not self.__motion_controller.is_moving_to_start()):
-            handle.fail(b"Cannot stop motion while motion is not running or is moving to start position.")
+            handle.ret(OP_OK + b": target profile is already stopped.")
             return
 
+        self.__mark_control_use(handle)
         self.__motion_controller.stop()
 
         self.__logger.log("Stopped motion.", level="INFO", l_type="CTRL", subsystem="Target Controller", event="stop_move")
@@ -1093,6 +1018,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot reset motion while motion is running or is moving to start position.")
             return
 
+        self.__mark_control_use(handle)
         self.__motion_controller.set_time_position(param)
         self.__request_profile_save()
 
@@ -1107,6 +1033,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot reset motion while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.reset_motion()
         if not ok:
             handle.fail(b"Failed to reset motion state.")
@@ -1125,6 +1052,7 @@ class TargetController(ExperimentClient):
             handle.fail(b"Cannot clear motion error while motion is running or not ready.")
             return
 
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.clear_motion_error()
         if not ok:
             handle.fail(b"Failed to clear motion error.")
@@ -1137,6 +1065,11 @@ class TargetController(ExperimentClient):
     def __on_home_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Home event called by:", s_uuid, param)
 
+        if self.__home_handle is not None:
+            handle.fail(b"Target homing is already in progress.")
+            return
+
+        self.__mark_control_use(handle)
         ok = self.__motion_controller.home()
         if not ok:
             handle.fail(b"Failed to begin homing - motion controller is not ready.")
@@ -1149,93 +1082,161 @@ class TargetController(ExperimentClient):
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        control = handle.add_resource(b"control", ActivityResourcePolicy())
+        control.on_claim(self.__on_control_claim).on_release(self.__on_control_release).on_recover(self.__on_control_recover)
+        ordinary = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY, RESOURCE_OPERATOR))]
+        activity = [ResourceRequirement(b"control", (RESOURCE_ACTIVITY,))]
+        heartbeat = handle.add_kv_handler(b"control_heartbeat")
+        heartbeat.set_type(types.ByteTypeSpecifier())
+        heartbeat.set_write_resources(activity).on_set_request(self.__on_control_heartbeat)
 
-        handle.add_event_handler(b"start_target_motion").on_called(self.__on_start_move_event)
-        handle.add_event_handler(b"stop_target_motion").on_called(self.__on_stop_move_event)
-        handle.add_event_handler(b"set_target_start").on_called(self.__on_set_start_position)
-        handle.add_event_handler(b"set_target_offset_here").on_called(self.__on_set_offset_here_event)
-        handle.add_event_handler(b"clear_target_offset").on_called(self.__on_clear_offset_event)
-        handle.add_event_handler(b"home_target").on_called(self.__on_home_event)
-        handle.add_event_handler(b"reset_target_motion").on_called(self.__on_reset_motion_event)
-        handle.add_event_handler(b"clear_target_error").on_called(self.__on_clear_error_event)
-        handle.add_event_handler(b"set_target_position").on_called(self.__on_reset_move_event).set_types(types.FloatTypeSpecifier(), types.ByteTypeSpecifier())
+        handle.add_event_handler(b"start_target_motion").set_resources(activity).on_called(self.__control_event(self.__on_start_move_event))
+        handle.add_event_handler(b"stop_target_motion").set_resources(ordinary).on_called(self.__control_event(self.__on_stop_move_event))
+        handle.add_event_handler(b"set_target_start").set_resources(ordinary).on_called(self.__control_event(self.__on_set_start_position))
+        handle.add_event_handler(b"set_target_offset_here").set_resources(ordinary).on_called(self.__control_event(self.__on_set_offset_here_event))
+        handle.add_event_handler(b"clear_target_offset").set_resources(ordinary).on_called(self.__control_event(self.__on_clear_offset_event))
+        handle.add_event_handler(b"home_target").set_resources(ordinary).on_called(self.__control_event(self.__on_home_event))
+        handle.add_event_handler(b"reset_target_motion").set_resources(ordinary).on_called(self.__control_event(self.__on_reset_motion_event))
+        handle.add_event_handler(b"clear_target_error").set_resources(ordinary).on_called(self.__control_event(self.__on_clear_error_event))
+        handle.add_event_handler(b"set_target_position").set_resources(ordinary).on_called(self.__control_event(self.__on_reset_move_event)).set_types(types.FloatTypeSpecifier(), types.ByteTypeSpecifier())
 
-        self.__jog_value= handle.get_kv_property(b"jog", True, False, False)
+        self.__jog_value = handle.add_kv_handler(b"jog")
         self.__jog_value.set_type(types.VectorTypeSpecifier(types.FloatTypeSpecifier(), 2))
-        self.__jog_value.on_new_data_received(self.__on_jog_write)
+        self.__jog_value.set_write_resources(ordinary).on_set_request(self.__on_jog_request)
 
         self.__status_publisher= handle.get_kv_property(b"status", False, True, True)
         self.__status_publisher.set_type(types.VectorTypeSpecifier(types.ByteTypeSpecifier(), 2))
 
-        acquisition_health_kv = handle.add_remote_kv(
-            uuids.UUID_EUV_ACQUISITION_CONTROLLER,
-            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"acquisition_health", True, True, False),
-        )
-        acquisition_health_kv.on_new_data_received(self.__on_acquisition_health)
-        laser_status_kv = handle.add_remote_kv(
-            uuids.UUID_LASER_CONTROLLER,
-            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"status", True, True, False),
-        )
-        laser_status_kv.on_new_data_received(self.__on_laser_status)
-
         self.__profile_publisher= handle.add_kv_handler(b"profile")
         self.__profile_publisher.on_set(self.__on_profile_write)
+        self.__profile_publisher.set_write_resources(ordinary).on_set_request(self.__on_profile_request)
         self.__profile_publisher.on_get(self.__on_profile_read)
         self.__profile_publisher.set_type(types.ByteTypeSpecifier())
 
-        self._setup_subsystem(handle)
+        handle.register_resources().catch(lambda *args, **kwargs: self.__logger.log(f"Target control registration failed: {args} {kwargs}", level="ERROR"))
 
-    def __on_acquisition_health(self, payload: bytes) -> None:
+    def __control_event(self, callback):
+        def invoke(requester, value, handle):
+            with self.__control_lock:
+                context = handle.get_context()
+                if context is not None:
+                    context.begin()
+                callback(requester, value, handle)
+        return invoke
+
+    def __on_profile_request(self, requester, value, handle):
+        with self.__control_lock:
+            context = handle.get_context()
+            if context is not None:
+                context.begin()
+            if self.__motion_controller.can_modify():
+                self.__mark_control_use(handle)
+            state, result = self.__on_profile_write(None, requester, value)
+            handle.ret(result) if state == magics.TRANSOP_STATE_OK else handle.fail(result)
+
+    def __on_jog_request(self, _requester, value, handle):
+        with self.__control_lock:
+            context = handle.get_context()
+            if context is not None:
+                context.begin()
+            if not self.__motion_controller.can_jog():
+                handle.fail(b"Target motion controller cannot jog in its current state.")
+                return
+            self.__mark_control_use(handle)
+            self.__on_jog_write(value)
+            handle.ret(OP_OK)
+
+    def __on_control_heartbeat(self, _requester, payload, handle):
         try:
-            self.__acquisition_health = AcquisitionHealth.decode(payload)
-        except ValueError:
-            return
-        self.__acquisition_health_received_at = time.monotonic()
+            with self.__control_lock:
+                context = handle.get_context()
+                if context is not None:
+                    context.begin()
+                self.__command_watchdog.accept(context, payload)
+                if (self.__command_watchdog.needs_stop() and self.__motion_controller.can_modify()
+                        and not self.__motion_controller.is_moving()):
+                    self.__command_watchdog.acknowledge_stop()
+            handle.ret(OP_OK)
+        except Exception as exc:
+            handle.fail(str(exc).encode())
 
-    def __on_laser_status(self, payload: bytes) -> None:
-        try:
-            self.__laser_status = LaserSyncStatus.decode(payload)
-        except Exception:
-            return
+    def __service_command_watchdog(self):
+        with self.__control_lock:
+            if not self.__command_watchdog.needs_stop():
+                return
+            self.__motion_controller.stop()
+            if not self.__motion_controller.is_moving():
+                self.__command_watchdog.acknowledge_stop()
 
-    def __laser_sample_is_closed(self) -> bool:
-        status = self.__laser_status
-        if status is None:
-            return False
-        try:
-            return abs(float(status.current_phase) - float(status.preinit_phase)) <= 1e-2
-        except (AttributeError, TypeError, ValueError):
-            return False
+    def __on_control_claim(self, _requester, claim, handle):
+        with self.__control_lock:
+            self.__control_claims[claim.get_uuid()] = claim
+        handle.ret()
 
-    def __update_acquisition_interlock(self) -> None:
-        health = self.__acquisition_health
-        if health is None or time.monotonic() - self.__acquisition_health_received_at > 1.0:
+    def __mark_control_use(self, handle):
+        context = handle.get_context() if hasattr(handle, "get_context") else None
+        if context is None:
             return
-        if health.pulse_loss and not self.__interlock_paused and not self.__interlock_resume_pending:
-            if self.__laser_sample_is_closed() and self.__motion_controller.is_running():
+        with self.__control_lock:
+            context.check_active()
+            if hasattr(context, "get_wire"):
+                self.__control_used.update(claim.get_uuid() for claim in context.get_wire().get_claims()
+                                           if claim.get_mode() == RESOURCE_ACTIVITY and claim.get_uuid() in self.__control_claims)
+
+    def __on_control_release(self, claim, _reason, handle):
+        with self.__control_lock:
+            self.__command_watchdog.invalidate(claim.get_uuid())
+            self.__control_claims.pop(claim.get_uuid(), None)
+            used = claim.get_uuid() in self.__control_used
+            self.__control_used.discard(claim.get_uuid())
+            cleanup = ((claim.get_mode() == RESOURCE_ACTIVITY and used)
+                       or (claim.get_mode() == RESOURCE_OPERATOR and not self.__control_claims))
+        if cleanup:
+            self.__control_cleanup_queue.put((handle, claim.get_mode() == RESOURCE_ACTIVITY))
+        else:
+            handle.ret()
+
+    def __on_control_recover(self, _action, handle):
+        with self.__control_lock:
+            self.__command_watchdog.invalidate()
+            self.__control_claims.clear()
+            self.__control_used.clear()
+        self.__control_cleanup_queue.put((handle, True))
+
+    def __service_control_cleanup(self):
+        with self.__control_lock:
+            # Cancel waiting acknowledgements as well as future motion intents.
+            for name in ("home",):
+                attribute = "_TargetController__" + name + "_handle"
+                pending = getattr(self, attribute, None)
+                context = pending.get_context() if pending is not None and hasattr(pending, "get_context") else None
+                if context is not None:
+                    try:
+                        context.check_active()
+                    except RuntimeError as exc:
+                        pending.fail(str(exc).encode())
+                        setattr(self, attribute, None)
+            while not self.__control_cleanup_queue.empty():
+                handle, activity_cleanup = self.__control_cleanup_queue.get_nowait()
+                if not activity_cleanup and self.__control_claims:
+                    handle.ret()
+                    continue
                 self.__motion_controller.stop()
-                self.__interlock_paused = True
-                self.__logger.log(
-                    "Target motion paused after acquisition interlock confirmed sample closure.",
-                    level="WARNING",
-                    l_type="CTRL",
-                    subsystem="Target Controller",
-                    event="acquisition_interlock_pause",
-                )
-            return
-        if self.__interlock_paused and health.recovery_ready and health.resume_authorized:
-            if self.__motion_controller.continue_move():
-                self.__interlock_resume_pending = True
-                self.__logger.log(
-                    "Target motion resuming after acquisition interlock recovery authorization.",
-                    level="INFO",
-                    l_type="CTRL",
-                    subsystem="Target Controller",
-                    event="acquisition_interlock_resume",
-                )
-        if self.__interlock_resume_pending and self.__motion_controller.is_running():
-            self.__interlock_paused = False
-            self.__interlock_resume_pending = False
+                self.__motion_controller.jog(0.0, 0.0)
+                self.__control_cleanups.append((time.monotonic() + 25.0, handle))
+            remaining = []
+            for deadline, handle in self.__control_cleanups:
+                ok, reason = self.__motion_controller.get_motion().get_status()
+                if not ok:
+                    handle.fail(f"Target cleanup cannot confirm hardware state: {reason}".encode())
+                elif self.__motion_controller.can_modify() and not self.__motion_controller.is_jogging():
+                    self.__command_watchdog.acknowledge_stop()
+                    handle.ret()
+                elif time.monotonic() >= deadline:
+                    handle.fail(b"Target motion did not stop before ownership cleanup timed out.")
+                else:
+                    remaining.append((deadline, handle))
+            self.__control_cleanups = remaining
 
     def __on_profile_write(self, h, requester, v):
         try:
@@ -1311,9 +1312,8 @@ class TargetController(ExperimentClient):
         
         self.__logger.log(msg, level=level, l_type="SW", subsystem="Target Controller", **data)
 
-
-def main(stop_event=None):
-    m_target_controller = TargetController()
+def main(stop_event=None, *, motion_factory=None):
+    m_target_controller = TargetController(motion_factory=motion_factory)
     print("Target Controller started.")
 
     try:
@@ -1326,7 +1326,6 @@ def main(stop_event=None):
     finally:
         print("Shutting down Target Controller...")
         m_target_controller.close()
-
 
 if __name__ == "__main__":
     main(None)

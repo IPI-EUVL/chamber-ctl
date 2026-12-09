@@ -10,7 +10,6 @@ from chamber_ctl.data.acquisition_runtime import LiveDoseAccumulator
 from chamber_ctl.data.calibration import CalibrationProfile
 from chamber_ctl.subsystems import euv_acquisition_controller as controller
 from euv_acquisition.health import AcquisitionHealth
-from euv_acquisition.models import NativePulseAnalysis, PulseQuality, PulseReport
 from euv_acquisition.service import ReportActivity
 from euv_acquisition.timing import LaserTimingState
 
@@ -26,9 +25,6 @@ def fixture(monkeypatch):
     run.session_id = uuid.uuid4()
     run.last_sequence = 12
     run.last_pulse_monotonic = 99.2
-    # HEAD and the inherited work-in-progress use different startup-grace anchors.
-    run.running_started_monotonic = 90.0
-    run.transmitting_started_monotonic = 90.0
     capture = SimpleNamespace(activity=ReportActivity(run.session_id, 88, 99.99))
     capture.get_report_activity = lambda _session: capture.activity
     owner = object.__new__(controller.EuvAcquisitionSubsystem)
@@ -38,7 +34,6 @@ def fixture(monkeypatch):
     owner._last_publish = float("-inf")
     owner._last_health_payload = AcquisitionHealth(False, None, None, None, False, False, False).encode()
     owner._last_health_context = None
-    owner._pending_health_loss = None
     owner._timing_status_lock = threading.Lock()
     owner._timing_status = LaserTimingState(True, False, True, False, 10.0, 0.0, 10.0, 190.0)
     owner._timing_status_received_at = 100.0
@@ -60,7 +55,10 @@ def fixture(monkeypatch):
 def publish(owner):
     owner._last_publish = float("-inf")
     owner._publish_values()
-    return AcquisitionHealth.decode(owner._health_publisher.value)
+    health = AcquisitionHealth.decode(owner._health_publisher.value)
+    assert not health.pulse_loss and not health.recovery_ready and not health.resume_authorized
+    assert health.reason is None
+    return health
 
 
 def hold_run_lock(owner):
@@ -77,160 +75,121 @@ def hold_run_lock(owner):
     return release, thread
 
 
-def test_healthy_receipts_prevent_false_loss_after_slow_import(monkeypatch):
+def test_health_reports_receipt_progress_separately_from_imported_dose(monkeypatch):
     owner, run, _capture, _clock = fixture(monkeypatch)
     health = publish(owner)
     status = json.loads(owner._status_publisher.value)
-    assert not health.pulse_loss
-    assert not run.pulse_loss_active
-    assert health.last_sequence == 12
+    assert health.last_sequence == 88
     assert health.last_pulse_age_seconds == pytest.approx(0.01)
+    assert status["last_sequence"] == run.last_sequence == 12
     assert status["last_received_sequence"] == 88
     assert status["last_report_received_age_seconds"] == pytest.approx(0.01)
     assert status["last_pulse_age_seconds"] == pytest.approx(0.8)
     assert status["dose_rate_mj_cm2_s"] is None
+    assert not hasattr(run, "pulse_loss_active")
+    assert not hasattr(run, "resume_authorized")
 
 
 @pytest.mark.parametrize("receipt", ["silence", "foreign", "none"])
-def test_true_receipt_loss_still_trips_at_250ms(monkeypatch, receipt):
-    owner, run, capture, _clock = fixture(monkeypatch)
+def test_missing_reports_are_observations_without_acquisition_interlock_policy(monkeypatch, receipt):
+    owner, run, capture, clock = fixture(monkeypatch)
     capture.activity = {
-        "silence": ReportActivity(run.session_id, 88, 99.749),
+        "silence": ReportActivity(run.session_id, 88, 90.0),
         "foreign": ReportActivity(uuid.uuid4(), 1000, 100.0),
         "none": None,
     }[receipt]
-    assert publish(owner).pulse_loss
-    assert run.pulse_loss_active
-    assert not run.resume_authorized
+    clock[0] = 110.0
+    health = publish(owner)
+    assert health.last_pulse_age_seconds == (20.0 if receipt == "silence" else None)
+    assert health.last_sequence == (88 if receipt == "silence" else 12)
+    assert health.capture_active
+    assert not json.loads(owner._status_publisher.value)["pulse_loss_latched"]
 
 
-def test_lock_busy_publication_detects_and_retains_real_loss(monkeypatch):
+def test_health_keeps_aging_and_observing_new_receipts_while_import_lock_is_busy(monkeypatch):
     owner, run, capture, clock = fixture(monkeypatch)
-    assert not publish(owner).pulse_loss
+    publish(owner)
     release, thread = hold_run_lock(owner)
     try:
         clock[0] = 100.3
-        assert publish(owner).pulse_loss
+        stale = publish(owner)
+        assert stale.last_pulse_age_seconds == pytest.approx(0.31)
+        assert stale.last_sequence == 88
         capture.activity = ReportActivity(run.session_id, 89, clock[0])
-        assert publish(owner).pulse_loss  # pending alarm survives new reports
+        fresh = publish(owner)
+        assert fresh.last_pulse_age_seconds == 0.0
+        assert fresh.last_sequence == 89
+        assert run.last_sequence == 12
     finally:
         release.set()
         thread.join(1)
-    assert not publish(owner).pulse_loss  # stream recovered, authorization has not
-    assert run.pulse_loss_active
-    assert not run.recovery_ready
-    assert not run.resume_authorized
-    assert run.consecutive_timed_pulses == 0
+    assert publish(owner).last_sequence == 89
 
 
-def test_each_loss_episode_requires_new_stable_recovery_reports(monkeypatch):
-    owner, run, capture, clock = fixture(monkeypatch)
-    assert not publish(owner).pulse_loss
-    clock[0] += 0.3
-    run.consecutive_timed_pulses = 1000
-    assert publish(owner).pulse_loss
-    assert run.consecutive_timed_pulses == 0
-
-    capture.activity = ReportActivity(run.session_id, 100, clock[0])
-    assert not publish(owner).pulse_loss
-    run.consecutive_timed_pulses = 10
-    run.recovery_ready = True
-    run.resume_authorized = True
-    assert run.pulse_loss_active  # historical fault flag remains intact
-
-    clock[0] += 0.3
-    assert publish(owner).pulse_loss
-    assert run.consecutive_timed_pulses == 0
-    assert not run.recovery_ready and not run.resume_authorized
-
-    # Captured timestamps can be contiguous across a network/reporting pause.
-    run.last_report_monotonic_ns = 1_000_000_000
-    report = PulseReport(
-        run.session_id, 101, 2_000_000_000, 1_010_526_315,
-        NativePulseAnalysis(0.0, 0.0, 0.0, 0.1, 0.1, PulseQuality.OK, "native-v1"),
-    )
-    owner._ingest_report(report)
-    assert run.consecutive_timed_pulses == 1
-    assert not run.recovery_ready and not run.resume_authorized
-
-
-def test_receipts_remain_healthy_during_and_after_import_lock(monkeypatch):
-    owner, run, capture, clock = fixture(monkeypatch)
-    assert not publish(owner).pulse_loss
-    release, thread = hold_run_lock(owner)
-    try:
-        for index in range(1, 5):
-            clock[0] += 0.6
-            capture.activity = ReportActivity(run.session_id, 88 + index, clock[0] - 0.01)
-            assert not publish(owner).pulse_loss
-    finally:
-        release.set()
-        thread.join(1)
-    assert not publish(owner).pulse_loss
-    assert not run.pulse_loss_active
-    assert json.loads(owner._status_publisher.value)["last_pulse_age_seconds"] > 3
-
-
-@pytest.mark.parametrize("already_lost", [False, True])
-def test_timing_off_during_import_does_not_create_or_erase_alarm(monkeypatch, already_lost):
-    owner, run, _capture, clock = fixture(monkeypatch)
-    assert not publish(owner).pulse_loss
-    release, thread = hold_run_lock(owner)
-    try:
-        clock[0] += 0.3
-        if already_lost:
-            assert publish(owner).pulse_loss
-        owner._on_timing_status(LaserTimingState(False, False, True, False, 10.0, 0.0, 10.0, 190.0).encode())
-        assert publish(owner).pulse_loss is already_lost
-    finally:
-        release.set()
-        thread.join(1)
+def test_reports_do_not_reset_age_without_actual_sequence_or_receipt_progress(monkeypatch):
+    owner, _run, _capture, clock = fixture(monkeypatch)
     publish(owner)
-    assert run.pulse_loss_active is already_lost
-
-
-def test_startup_grace_expires_even_while_import_lock_is_busy(monkeypatch):
-    owner, run, capture, clock = fixture(monkeypatch)
-    run.last_pulse_monotonic = None
-    run.running_started_monotonic = clock[0]
-    run.transmitting_started_monotonic = clock[0]
-    capture.activity = None
-    assert not publish(owner).pulse_loss
     release, thread = hold_run_lock(owner)
     try:
-        clock[0] += 5.01
-        assert publish(owner).pulse_loss
+        clock[0] += 10
+        first = publish(owner)
+        clock[0] += 10
+        second = publish(owner)
+        assert first.last_sequence == second.last_sequence == 88
+        assert second.last_pulse_age_seconds == pytest.approx(first.last_pulse_age_seconds + 10)
     finally:
         release.set()
         thread.join(1)
 
 
-def test_pending_health_fault_cannot_cross_session_replacement_on_same_run(monkeypatch):
-    owner, run, capture, clock = fixture(monkeypatch)
-    assert not publish(owner).pulse_loss
-    previous_session = run.session_id
+def test_timing_changes_do_not_create_acquisition_permission_or_fault_policy(monkeypatch):
+    owner, _run, _capture, clock = fixture(monkeypatch)
+    publish(owner)
     release, thread = hold_run_lock(owner)
     try:
-        clock[0] += 0.3
-        assert publish(owner).pulse_loss
-        assert owner._pending_health_loss[0] is run
-        assert owner._pending_health_loss[1] == previous_session
-        # Model a session replacement by the owner of the contended state lock.
+        clock[0] += 30
+        owner._on_timing_status(LaserTimingState(False, False, True, False, 0.0, 0.0, 10.0, 190.0).encode())
+        assert publish(owner).last_pulse_age_seconds == pytest.approx(30.01)
+    finally:
+        release.set()
+        thread.join(1)
+
+
+def test_cached_health_never_renews_a_replaced_capture_session(monkeypatch):
+    owner, run, capture, clock = fixture(monkeypatch)
+    publish(owner)
+    release, thread = hold_run_lock(owner)
+    try:
         run.session_id = uuid.uuid4()
         capture.activity = ReportActivity(run.session_id, 1, clock[0])
         health = publish(owner)
-        assert not health.pulse_loss
-        assert health.session_id is None  # old cached context is not republished
+        assert health.session_id is None and not health.capture_active
     finally:
         release.set()
         thread.join(1)
     health = publish(owner)
-    assert health.session_id == run.session_id
-    assert not health.pulse_loss
-    assert not run.pulse_loss_active
-    assert owner._pending_health_loss is None
-    clock[0] += 0.3
-    assert publish(owner).pulse_loss  # the replacement session is still monitored
+    assert health.session_id == run.session_id and health.last_sequence == 1
+
+
+def test_diagnostic_capture_publishes_receipt_age_even_while_import_is_busy(monkeypatch):
+    owner, run, capture, clock = fixture(monkeypatch)
+    diagnostic = controller._DiagnosticCapture(run.session_id, "continuous", "simulated", "fixture", 90.0)
+    diagnostic.last_sequence = 4
+    owner._run, owner._diagnostic = None, diagnostic
+    health = publish(owner)
+    assert health.capture_active and health.session_id == diagnostic.session_id
+    assert health.last_sequence == 88 and health.last_pulse_age_seconds == pytest.approx(0.01)
+    release, thread = hold_run_lock(owner)
+    try:
+        clock[0] += 0.6
+        capture.activity = ReportActivity(diagnostic.session_id, 89, clock[0] - 0.02)
+        health = publish(owner)
+        assert health.last_sequence == 89 and health.last_pulse_age_seconds == pytest.approx(0.02)
+        owner._diagnostic = None
+        assert publish(owner).session_id is None
+    finally:
+        release.set()
+        thread.join(1)
 
 
 def test_timing_callback_does_not_wait_for_import_and_preserves_transitions(monkeypatch):

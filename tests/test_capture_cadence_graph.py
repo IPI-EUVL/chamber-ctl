@@ -127,6 +127,74 @@ def test_persisted_cadence_ignores_non_authoritative_hdf5_sessions(tmp_path) -> 
         library.close()
 
 
+@pytest.mark.parametrize("with_source,with_primary", [(False, False), (True, False), (False, True), (True, True)])
+def test_cadence_accepts_current_provenance_writer_without_rewriting_sources(tmp_path, with_source, with_primary) -> None:
+    from chamber_ctl.data.calibration import CalibrationProfile, SourceKey
+    from chamber_ctl.subsystems.euv_acquisition_controller import write_capture_provenance
+
+    records_path, library, entry, run_id, session_id = _entry(tmp_path, [[(0, 0), (1, 10_000_000)]])
+    calibration = CalibrationProfile(
+        profile_id=uuid.uuid4(), revision=1, name="Cadence fixture", created_at=1.0,
+        algorithm_version="dose-v1", signal_polarity=1, load_resistance_ohms=50.0,
+        photodiode_responsivity_a_per_w=0.14, illuminated_area_cm2=0.05,
+    )
+    source = SourceKey("simulated", "cadence-fixture")
+    try:
+        write_capture_provenance(
+            entry, session_id, calibration, 200.0,
+            source_kind=source.source_kind if with_source else None,
+            source_id=source.source_id if with_source else None,
+            primary_source=source if with_primary else None,
+        )
+        folder = records_path / entry.get_foldername()
+        originals = {
+            name: (folder / name).read_bytes()
+            for name, resource_type in entry.list_resources()
+            if resource_type in {"euv_snapshot", "euv_capture_session", "euv_calibration_profile"}
+        }
+
+        result = ensure_capture_cadence_graph(run_id, entry, records_path)
+        graph = read_capture_cadence_graph(entry, records_path, run_id)
+
+        assert result.status == "generated"
+        assert graph.session_id == session_id
+        assert graph.raw_capture_count == 2
+        assert graph.expected_rate_hz == 100.0
+        assert graph.inferred_lost_count == 0
+        assert all((folder / name).read_bytes() == payload for name, payload in originals.items())
+    finally:
+        library.close()
+
+
+@pytest.mark.parametrize("updates,remove", [
+    ({"unexpected": True}, None),
+    ({}, "calibration_hash"),
+    ({"source_kind": "simulated", "source_id": "cadence-fixture"}, None),
+    ({"role": "authoritative"}, None),
+    ({"role": "observer", "source_kind": "simulated", "source_id": "cadence-fixture"}, None),
+    ({"role": "authoritative", "source_kind": "simulated", "source_id": ""}, None),
+    ({"role": "authoritative", "source_kind": 7, "source_id": "cadence-fixture"}, None),
+    ({"primary_source": None}, None),
+    ({"primary_source": {"source_kind": "simulated", "source_id": "cadence-fixture", "extra": 1}}, None),
+])
+def test_cadence_rejects_incomplete_or_invalid_provenance_extensions(tmp_path, updates, remove) -> None:
+    records_path, library, entry, run_id, _session_id = _entry(tmp_path, [[(0, 0), (1, 10_000_000)]])
+    try:
+        with entry.resource("euv_capture_session.json", "euv_capture_session", "r") as resource:
+            provenance = json.load(resource)
+        provenance.update(updates)
+        if remove is not None:
+            del provenance[remove]
+        with entry.resource("euv_capture_session.json", "euv_capture_session", "w") as resource:
+            json.dump(provenance, resource)
+
+        with pytest.raises(CaptureCadenceGraphValidationError, match="[Pp]rovenance"):
+            ensure_capture_cadence_graph(run_id, entry, records_path)
+        assert CAPTURE_CADENCE_GRAPH_RESOURCE not in dict(entry.list_resources())
+    finally:
+        library.close()
+
+
 def test_trigger_disabled_interval_starts_a_new_cadence_segment(tmp_path) -> None:
     records_path, library, entry, run_id, session_id = _entry(
         tmp_path,

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
 from ipi_ecs.dds import client, magics, subsystem as dds_subsystem, types
+from ipi_ecs.dds.resource_session import ResourceSession
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 
 from chamber_ctl import ECS_IP
@@ -34,7 +35,6 @@ DIAGNOSTIC_EVENTS = {
 }
 SIMULATOR_SET_EVENT = b"set_acquisition_simulator_control"
 SIMULATOR_RESTORE_EVENT = b"restore_acquisition_simulator_controls"
-AUTHORIZE_RECOVERY_EVENT = b"resume_acquisition_interlock"
 RECOVER_ORPHAN_EVENT = b"recover_orphaned_capture_session"
 UNCALIBRATED_DIAGNOSTIC = "Waveforms only (no calibration)"
 
@@ -70,7 +70,6 @@ class AcquisitionControlState:
     flush_enabled: bool
     stop_enabled: bool
     simulator_enabled: bool
-    authorize_recovery_enabled: bool
     recover_orphan_enabled: bool
 
 
@@ -112,7 +111,7 @@ def decode_acquisition_status(payload) -> dict:
 
 def acquisition_control_state(status: dict | None, *, dds_connected: bool) -> AcquisitionControlState:
     if not dds_connected or not isinstance(status, dict):
-        return AcquisitionControlState(False, False, False, False, False, False, False)
+        return AcquisitionControlState(False, False, False, False, False, False)
     state = status.get("state")
     capture_connected = status.get("capture_connected") is True
     idle = state == "idle" and capture_connected
@@ -130,12 +129,6 @@ def acquisition_control_state(status: dict | None, *, dds_connected: bool) -> Ac
         flush_enabled=diagnostic_running and diagnostic_mode == "continuous",
         stop_enabled=state in {"diagnostic_running", "diagnostic_error"},
         simulator_enabled=simulator_enabled,
-        authorize_recovery_enabled=(
-            state == "running"
-            and status.get("pulse_loss") is True
-            and status.get("recovery_ready") is True
-            and status.get("resume_authorized") is not True
-        ),
         recover_orphan_enabled=state == "recovery_required" or (state == "idle" and capture_connected),
     )
 
@@ -362,6 +355,7 @@ class _PendingEvent:
     handle: object
     deadline: float
     last_feedback: str | None = None
+    resource_session: object = None
 
 
 class AcquisitionGUI:
@@ -393,6 +387,8 @@ class AcquisitionGUI:
         self.__events: dict[bytes, object] = {}
         self.__client = None
         self.__subsystem = None
+        self.__operator_session = None
+        self.__diagnostic_session = None
         self.__status_kv = None
         self.__preview_kv = None
         self.__cadence_kv = None
@@ -617,17 +613,11 @@ class AcquisitionGUI:
 
         recovery = ttk.LabelFrame(controls, text="Recovery", padding=8)
         recovery.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self.__authorize_recovery_button = ttk.Button(
-            recovery,
-            text="Authorize Pulse Recovery",
-            command=self.__authorize_recovery,
-        )
         self.__recover_orphan_button = ttk.Button(
             recovery,
             text="Recover Orphaned Capture",
             command=self.__recover_orphan,
         )
-        self.__authorize_recovery_button.pack(side=tk.LEFT, padx=(0, 6))
         self.__recover_orphan_button.pack(side=tk.LEFT)
 
         ttk.Label(outer, textvariable=self.__result_text, anchor=tk.W).grid(
@@ -650,6 +640,10 @@ class AcquisitionGUI:
                     temporary=True,
                 )
                 self.__subsystem = handle
+                self.__operator_session = ResourceSession(
+                    handle, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                    mode=b"operator", purpose="Acquisition diagnostic workspace operator",
+                )
                 self.__status_kv = handle.add_remote_kv(
                     uuids.UUID_EUV_ACQUISITION_CONTROLLER,
                     dds_subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"acquisition_status", True, True, False),
@@ -669,7 +663,6 @@ class AcquisitionGUI:
                     *DIAGNOSTIC_EVENTS.values(),
                     SIMULATOR_SET_EVENT,
                     SIMULATOR_RESTORE_EVENT,
-                    AUTHORIZE_RECOVERY_EVENT,
                     RECOVER_ORPHAN_EVENT,
                 ):
                     self.__events[event_name] = handle.add_event_provider(event_name)
@@ -759,7 +752,8 @@ class AcquisitionGUI:
                         self.__ui_queue.put(("result", (action, f"{label} failed: DDS event is unavailable.")))
                     else:
                         try:
-                            handle = provider.call(event_payload, [uuids.UUID_EUV_ACQUISITION_CONTROLLER])
+                            session = self.__session_for_event(event_name)
+                            handle = session.call(provider, event_payload, target=[uuids.UUID_EUV_ACQUISITION_CONTROLLER])
                         except Exception as exc:
                             self.__ui_queue.put(("result", (action, f"{label} failed: {exc}")))
                         else:
@@ -767,7 +761,7 @@ class AcquisitionGUI:
                                 self.__ui_queue.put(("result", (action, f"{label} failed: request could not be sent.")))
                             else:
                                 pending.append(
-                                    _PendingEvent(action, label, handle, time.monotonic() + timeout_seconds)
+                                    _PendingEvent(action, label, handle, time.monotonic() + timeout_seconds, resource_session=session)
                                 )
             self.__poll_pending_events(pending)
 
@@ -783,16 +777,49 @@ class AcquisitionGUI:
                         self.__ui_queue.put(("feedback", (operation.action, feedback)))
                 continue
             pending.remove(operation)
+            succeeded = False
             if operation.handle.is_in_progress():
+                operation.handle.cancel(b"Acquisition workspace command timed out.")
                 message = f"{operation.label} failed: timed out."
             else:
                 state = operation.handle.get_state(uuids.UUID_EUV_ACQUISITION_CONTROLLER)
                 result = self.__decode_result(operation.handle.get_result(uuids.UUID_EUV_ACQUISITION_CONTROLLER))
                 if state == client.EVENT_OK:
+                    succeeded = True
                     message = result or f"{operation.label} complete."
                 else:
                     message = f"{operation.label} failed: {result or 'unknown error.'}"
+            if operation.resource_session is self.__diagnostic_session and (
+                operation.action in {"one_shot", "stop"} or (operation.action == "start" and not succeeded)
+            ):
+                self.__diagnostic_session.close()
+                self.__diagnostic_session = None
             self.__ui_queue.put(("result", (operation.action, message)))
+
+    def __session_for_event(self, event_name: bytes):
+        if self.__diagnostic_session is not None and self.__diagnostic_session.get_state() not in {"new", "acquiring", "active"}:
+            self.__diagnostic_session.close()
+            self.__diagnostic_session = None
+        if event_name in {DIAGNOSTIC_EVENTS["start"], DIAGNOSTIC_EVENTS["one_shot"]}:
+            previous = self.__diagnostic_session
+            if previous is not None:
+                previous.close()
+            self.__diagnostic_session = ResourceSession(
+                self.__subsystem, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                mode=b"activity", purpose="Acquisition diagnostic capture",
+            )
+            return self.__diagnostic_session
+        if event_name in {DIAGNOSTIC_EVENTS["flush"], DIAGNOSTIC_EVENTS["stop"]}:
+            if self.__diagnostic_session is not None:
+                return self.__diagnostic_session
+        if self.__operator_session is None or self.__operator_session.get_state() not in {"new", "acquiring", "active"}:
+            if self.__operator_session is not None:
+                self.__operator_session.close()
+            self.__operator_session = ResourceSession(
+                self.__subsystem, [(uuids.UUID_EUV_ACQUISITION_CONTROLLER, b"control")],
+                mode=b"operator", purpose="Acquisition diagnostic workspace operator",
+            )
+        return self.__operator_session
 
     @staticmethod
     def __decode_result(value) -> str:
@@ -902,15 +929,6 @@ class AcquisitionGUI:
 
     def __restore_simulator(self) -> None:
         self.__queue_event("simulator:restore", SIMULATOR_RESTORE_EVENT, bytes(), "Restore simulator inputs", 15.0)
-
-    def __authorize_recovery(self) -> None:
-        self.__queue_event(
-            "authorize_recovery",
-            AUTHORIZE_RECOVERY_EVENT,
-            bytes(),
-            "Pulse recovery authorization",
-            15.0,
-        )
 
     def __recover_orphan(self) -> None:
         if not messagebox.askyesno(
@@ -1079,10 +1097,6 @@ class AcquisitionGUI:
         for widget in (self.__laser_toggle, self.__chopper_toggle, self.__pll_toggle, self.__restore_button):
             self.__set_widget_enabled(widget, allowed.simulator_enabled and not simulator_pending)
         self.__set_widget_enabled(
-            self.__authorize_recovery_button,
-            allowed.authorize_recovery_enabled and "authorize_recovery" not in self.__pending_actions,
-        )
-        self.__set_widget_enabled(
             self.__recover_orphan_button,
             allowed.recover_orphan_enabled and "recover_orphan" not in self.__pending_actions,
         )
@@ -1158,6 +1172,9 @@ class AcquisitionGUI:
         self.__cadence_chart.close()
         self.__stop_event.set()
         self.__worker.join(timeout=2.0)
+        for session in (self.__diagnostic_session, self.__operator_session):
+            if session is not None:
+                session.close()
         if self.__client is not None:
             self.__client.close()
 

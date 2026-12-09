@@ -4,7 +4,7 @@ import io
 import json
 import math
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +14,13 @@ from euv_acquisition.snapshot import SnapshotManifest, read_snapshot
 
 PREVIEW_SCHEMA_VERSION = 1
 PREVIEW_TRACE_LIMIT = 16
-MAX_PREVIEW_PAYLOAD_BYTES = 2 * 1024 * 1024
+# DDS segment fields have unsigned 16-bit lengths. For this published Byte KV,
+# the largest unescaped envelope is SET_KV: 18 DDS/transaction prefix bytes,
+# one opcode, four two-byte lengths, two UUIDs, and "acquisition_preview".
+# The transaction envelope is concatenated (not another length-prefixed field),
+# but reserving all 78 bytes also keeps the complete frame below 65,536 bytes.
+_DDS_PREVIEW_FRAME_OVERHEAD = 18 + 1 + 4 * 2 + 2 * 16 + len(b"acquisition_preview")
+MAX_PREVIEW_PAYLOAD_BYTES = 65_535 - _DDS_PREVIEW_FRAME_OVERHEAD
 MAX_PREVIEW_SAMPLES_PER_TRACE = 16_384
 _ARCHIVE_FIELDS = {"metadata", "samples_v", "sequence", "captured_at_unix_ns", "quality"}
 _METADATA_FIELDS = {
@@ -125,6 +131,12 @@ class AcquisitionPreview:
         return pulses
 
     def encode(self) -> bytes:
+        payload = self._encode_archive()
+        if len(payload) > MAX_PREVIEW_PAYLOAD_BYTES:
+            raise ValueError("Encoded acquisition preview exceeds the DDS payload limit.")
+        return payload
+
+    def _encode_archive(self) -> bytes:
         metadata = {
             "schema_version": PREVIEW_SCHEMA_VERSION,
             "context": self.context,
@@ -154,10 +166,7 @@ class AcquisitionPreview:
             captured_at_unix_ns=self.captured_at_unix_ns,
             quality=self.quality,
         )
-        payload = output.getvalue()
-        if len(payload) > MAX_PREVIEW_PAYLOAD_BYTES:
-            raise ValueError("Encoded acquisition preview exceeds the DDS payload limit.")
-        return payload
+        return output.getvalue()
 
     @classmethod
     def decode(cls, payload: bytes) -> "AcquisitionPreview":
@@ -224,7 +233,7 @@ def build_acquisition_preview(
     if len(contents.samples_v) != manifest.pulse_count:
         raise ValueError("Snapshot contents do not match the preview manifest pulse count.")
     selected = slice(max(0, manifest.pulse_count - trace_limit), manifest.pulse_count)
-    return AcquisitionPreview(
+    preview = AcquisitionPreview(
         context=context,
         run_id=run_id,
         session_id=manifest.session_id,
@@ -245,3 +254,21 @@ def build_acquisition_preview(
         captured_at_unix_ns=contents.captured_at_unix_ns[selected].copy(),
         quality=contents.quality[selected].copy(),
     )
+    # Preview trace count is a ceiling, not a promise: use the actual compressed
+    # size to select the latest whole waveforms. Never decimate samples or alter
+    # the source HDF5 file, its pulse count, or its artifact-wide metadata.
+    while True:
+        payload_size = len(preview._encode_archive())
+        if payload_size <= MAX_PREVIEW_PAYLOAD_BYTES:
+            return preview
+        count = preview.included_pulse_count
+        if count == 1:
+            raise ValueError("One full-resolution acquisition preview trace exceeds the DDS payload limit.")
+        keep = max(1, min(count - 1, count * MAX_PREVIEW_PAYLOAD_BYTES // payload_size))
+        preview = replace(
+            preview,
+            samples_v=preview.samples_v[-keep:].copy(),
+            sequence=preview.sequence[-keep:].copy(),
+            captured_at_unix_ns=preview.captured_at_unix_ns[-keep:].copy(),
+            quality=preview.quality[-keep:].copy(),
+        )

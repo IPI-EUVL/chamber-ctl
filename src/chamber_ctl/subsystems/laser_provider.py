@@ -17,6 +17,18 @@ class LaserSyncProviderStatus:
     chopper_recovery_exhausted: bool = False
     chopper_error: str | None = None
     waveform_error: str | None = None
+    # Controller readback and synchronization readiness are distinct. None means
+    # no fresh, valid controller observation is available.
+    chopper_enabled: bool | None = None
+    chopper_at_target: bool | None = None
+    frequency_tolerance_hz: float | None = None
+    requested_chopper_frequency_hz: int | None = None
+    chopper_settled: bool | None = None
+    chopper_settling_remaining: float | None = None
+    # All output fields use the selected REF OUT ring, including INNER on the
+    # high-precision blades. The controller target above remains in REF IN Hz.
+    expected_output_frequency_hz: float | None = None
+    output_frequency_tolerance_hz: float | None = None
 
 
 class LaserSyncProvider(abc.ABC):
@@ -106,6 +118,26 @@ class LaserSyncProvider(abc.ABC):
 
     @abc.abstractmethod
     def get_chopper_startup_time(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def set_chopper_settling_time(self, settling_time: float) -> tuple[bool, str]:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_settling_time(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def set_chopper_output_tolerance_hz(self, tolerance_hz: float) -> tuple[bool, str]:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_output_tolerance_hz(self) -> float:
+        pass
+
+    @abc.abstractmethod
+    def get_chopper_settled(self) -> bool:
         pass
 
     @abc.abstractmethod

@@ -16,6 +16,7 @@ import ipi_ecs.core.tcp as tcp
 import ipi_ecs.dds.client as client
 import ipi_ecs.dds.subsystem as dds_subsystem
 import ipi_ecs.dds.types as types
+from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement
 from ipi_ecs.core.daemon import Daemon, StopFlag
 from ipi_ecs.logging.client import LogClient
 import ipi_ecs.subsystems.experiment_client as exp_client
@@ -197,14 +198,7 @@ class _AcquisitionRun:
     finalization_detail: str | None = None
     release_pending: bool = False
     last_pulse_monotonic: float | None = None
-    running_started_monotonic: float | None = None
-    last_report_monotonic_ns: int | None = None
     last_sequence: int | None = None
-    consecutive_timed_pulses: int = 0
-    pulse_loss_active: bool = False
-    receipt_loss_active: bool = False
-    recovery_ready: bool = False
-    resume_authorized: bool = False
     report_totals: dict[int, tuple[float, float]] = field(default_factory=dict)
     pending_snapshots: dict[uuid.UUID, object] = field(default_factory=dict)
     source_kind: str | None = None
@@ -217,6 +211,8 @@ class _AcquisitionRun:
     last_timing_status: LaserTimingState | None = None
     timing_observation_fault: tuple[uuid.UUID | None, str] | None = None
     timing_observations_frozen: bool = False
+    diagnostic_stream: RunEventStream | None = None
+    diagnostic_stream_closed: bool = False
 
 
 @dataclass(frozen=True)
@@ -247,16 +243,14 @@ class _DiagnosticCapture:
     timing_observation_fault: tuple[uuid.UUID | None, str] | None = None
     next_cleanup_attempt_monotonic: float = 0.0
     last_pulse_monotonic: float | None = None
+    recording: object | None = None
 
 
 @dataclass(frozen=True)
 class _ReportHealthContext:
-    run: _AcquisitionRun
+    capture: _AcquisitionRun | _DiagnosticCapture
     session_id: uuid.UUID | None
-    pulse_expected: bool
-    startup_grace_deadline: float | None
     health: AcquisitionHealth
-    requires_transmission: bool = False
 
 
 class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
@@ -285,10 +279,15 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._diagnostic_start_pending = False
         self._diagnostic_error: str | None = None
         self._last_diagnostic_summary: dict | None = None
+        self._last_intensity_summary: dict | None = None
         self._last_cadence_payload: bytes | None = None
         self._last_cadence_publish_error: str | None = None
         self._last_run_id: uuid.UUID | None = None
         self._control_requests: queue.Queue[_AcquisitionControlRequest] = queue.Queue()
+        self._ownership_cleanup_requests: queue.Queue = queue.Queue()
+        self._ownership_cleanup_pending = None
+        from chamber_ctl.subsystems.waveform_bridge import WaveformBridge
+        self._waveforms = WaveformBridge(self)
         self._recovery_active = False
         self._capture_client: AcquisitionClient | None = None
         self._artifact_importer: AcquisitionArtifactImporter | None = None
@@ -305,7 +304,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._last_publish = 0.0
         self._last_health_payload = AcquisitionHealth(False, None, None, None, False, False, False).encode()
         self._last_health_context: _ReportHealthContext | None = None
-        self._pending_health_loss: tuple[_AcquisitionRun, uuid.UUID | None] | None = None
         self._last_stop_feedback_monotonic = 0.0
         self._stop_requested = False
         self._timing_status = None
@@ -339,6 +337,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self.register_experiment_settings_type(ExposureSettings)
         self._daemon = Daemon(exception_handler=self._handle_exception)
         self._daemon.add(self._worker)
+        self._daemon.add(self._waveform_worker)
         self._daemon.add(self._publisher_worker)
         self._daemon.start()
 
@@ -391,38 +390,155 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         self._run_event_provider = handle.add_event_provider(b"append_exposure_run_event")
         self._run_event_emitter.set_provider(self._run_event_provider)
         self._stop_exposure_event = handle.add_event_provider(b"stop_exposure")
-        handle.add_event_handler(b"resume_acquisition_interlock").on_called(self._on_resume_interlock)
-        handle.add_event_handler(b"recover_orphaned_capture_session").on_called(self._on_recover_orphaned_capture_session)
-        handle.add_event_handler(b"acquisition_test_start").on_called(self._on_diagnostic_start)
-        handle.add_event_handler(b"acquisition_test_one_shot").on_called(self._on_diagnostic_one_shot)
-        handle.add_event_handler(b"acquisition_test_flush").on_called(self._on_diagnostic_flush)
-        handle.add_event_handler(b"acquisition_test_stop").on_called(self._on_diagnostic_stop)
-        handle.add_event_handler(b"set_acquisition_simulator_control").on_called(self._on_set_simulator_control)
-        handle.add_event_handler(b"restore_acquisition_simulator_controls").on_called(self._on_restore_simulator_controls)
-        self._setup_subsystem(handle)
-        try:
-            self._ensure_capture_client()
-        except Exception:
-            self._log(
-                "Digitizer service is not yet reachable; persistent connection will retry.",
-                level="WARNING",
-                event="digitizer_connection_deferred",
-            )
+        control = handle.add_resource(b"control").set_policy(ActivityResourcePolicy())
+        self._control_resource = control
+        control.on_claim(self._on_control_claim)
+        control.on_release(self._on_control_release)
+        control.on_recover(self._on_control_recover)
+        self._waveforms.bind(handle)
+        intensity = handle.add_event_handler(b"langmuir_intensity_command")
+        intensity.set_resources([ResourceRequirement(b"control", (b"activity",))])
+        intensity.on_called(self._on_intensity_command)
+        handle.add_event_handler(b"recover_waveform_control").on_called(self._on_recover_waveform_control)
+        for name, callback, modes in (
+            (b"recover_orphaned_capture_session", self._on_recover_orphaned_capture_session, (b"activity", b"operator")),
+            (b"acquisition_test_start", self._on_diagnostic_start, (b"activity",)),
+            (b"acquisition_test_one_shot", self._on_diagnostic_one_shot, (b"activity",)),
+            (b"acquisition_test_flush", self._on_diagnostic_flush, (b"activity", b"operator")),
+            (b"acquisition_test_stop", self._on_diagnostic_stop, (b"activity", b"operator")),
+            (b"set_acquisition_simulator_control", self._on_set_simulator_control, (b"activity", b"operator")),
+            (b"restore_acquisition_simulator_controls", self._on_restore_simulator_controls, (b"activity", b"operator")),
+        ):
+            endpoint = handle.add_event_handler(name)
+            endpoint.set_resources([ResourceRequirement(b"control", modes)])
+            endpoint.on_called(callback)
+        self._setup_subsystem(handle, resource_name=b"control")
+        handle.register_resources()
+        # Connection and reconciliation run on the acquisition worker, never on
+        # the DDS receive thread which delivers ownership cancellation.
 
-    def _on_resume_interlock(self, _sender_uuid, _payload, handle) -> None:
-        with self._run_lock:
-            run = self._run
-            if run is None or not run.pulse_loss_active:
-                self._log("Rejected interlock recovery authorization because no pulse-loss interlock is active.", level="WARNING", event="interlock_resume_rejected")
-                handle.fail(b"No acquisition pulse-loss interlock is active.")
+    @staticmethod
+    def _begin_control_request(handle) -> None:
+        context = getattr(handle, "get_context", lambda: None)()
+        if context is not None:
+            context.begin()
+
+    @staticmethod
+    def _check_control_request(handle) -> None:
+        context = getattr(handle, "get_context", lambda: None)()
+        if context is not None:
+            context.check_active()
+
+    def _on_control_claim(self, _requester, claim, handle) -> None:
+        if claim.get_mode() == b"activity":
+            with self._run_lock:
+                if self._deferred_finalization_detail or self._diagnostic is not None:
+                    handle.fail(b"Acquisition cleanup or retained artifacts require operator recovery first.")
+                    return
+                session = self._board_status.get("session")
+                if isinstance(session, dict) and session.get("purpose") == CapturePurpose.EXPERIMENT.value:
+                    handle.fail(b"A retained experiment session requires operator recovery before a new activity.")
+                    return
+        handle.ret(b"Acquisition control admitted.")
+
+    def _on_control_release(self, claim, reason, handle) -> None:
+        if claim.get_mode() == b"operator":
+            handle.ret(b"Operator control released; managed acquisition continues.")
+            return
+        self._ownership_cleanup_requests.put((reason, handle))
+
+    def _on_control_recover(self, _action, handle) -> None:
+        self._ownership_cleanup_requests.put((b"Acquisition ownership recovery.", handle))
+
+    def _on_recover_waveform_control(self, _sender, payload, handle):
+        if payload != b"confirm":
+            handle.fail(b"Waveform ownership recovery requires explicit confirmation.")
+            return
+        if self._run is not None or self._diagnostic is not None:
+            handle.fail(b"Stop the current acquisition before recovering waveform ownership.")
+            return
+        from ipi_ecs.dds.resources import RESOURCE_FAILED
+        def inspected(status):
+            if status.get_state() == RESOURCE_FAILED:
+                self._control_resource.recover().then(
+                    lambda *_a: handle.ret(b"Acquisition recovery requested; retained waveforms remain available.")
+                ).catch(lambda *a, **kw: handle.fail(str(kw.get("reason", a)).encode()))
+            else:
+                handle.ret(b"Acquisition authority does not require failed-claim recovery.")
+        self._control_resource.get_status().then(inspected).catch(
+            lambda *a, **kw: handle.fail(str(kw.get("reason", a)).encode()))
+
+    def _process_ownership_cleanup(self) -> None:
+        if self._ownership_cleanup_pending is None:
+            try:
+                reason, handle = self._ownership_cleanup_requests.get_nowait()
+            except queue.Empty:
                 return
-            if not run.recovery_ready:
-                self._log("Rejected interlock recovery authorization because stable recovery pulses are incomplete.", level="WARNING", event="interlock_resume_rejected", run_id=str(run.run_id))
-                handle.fail(b"Acquisition has not received ten stable recovery pulses.")
+            self._ownership_cleanup_pending = (reason, handle)
+        reason, handle = self._ownership_cleanup_pending
+        detail = bytes(reason).decode("utf-8", errors="replace") or "Acquisition activity ownership ended."
+        try:
+            diagnostic = self._diagnostic
+            if (diagnostic is not None and diagnostic.recording is not None
+                    and diagnostic.state != "error"):
+                # Begin primary cleanup before waiting on the finite bridge's
+                # transfer lock. Continue importing its final snapshots normally.
+                if not diagnostic.stop_sent:
+                    self._stop_diagnostic(detail)
                 return
-            run.resume_authorized = True
-        self._log("Operator authorized acquisition interlock recovery.", event="interlock_resume_authorized", run_id=str(run.run_id))
-        handle.ret(b"Acquisition interlock recovery authorized.")
+            bridge = getattr(self, "_waveforms", None)
+            if bridge is not None:
+                bridge.cleanup(allow_retained=reason == b"Acquisition ownership recovery.")
+            with self._run_lock:
+                run = self._run
+                diagnostic = self._diagnostic
+            if (bridge is not None and getattr(bridge, "activity_used", False)
+                    and run is None and diagnostic is None):
+                bridge.activity_used = False
+                handle.ret(b"Selected waveform source cleanup confirmed; retained artifacts remain recoverable.")
+                self._ownership_cleanup_pending = None
+                return
+            board_status = getattr(self, "_board_status", {})
+            if (reason == b"Acquisition ownership recovery." and bridge is not None
+                    and run is None and diagnostic is None
+                    and getattr(self, "_capture_client", None) is None
+                    and not getattr(self, "_deferred_finalization_detail", None)
+                    and not board_status.get("capture_active") and board_status.get("session") is None):
+                # Registration also invokes recovery. With no local session to
+                # reconcile, an offline primary must not prevent selecting a
+                # different waveform endpoint. Each selected service still
+                # checks active/retained jobs before admitting a new capture.
+                handle.ret(b"Local acquisition ownership is idle; selected service readiness is checked before capture.")
+                self._ownership_cleanup_pending = None
+                return
+            if run is not None:
+                # Loss of the controller must not promote a partially observed
+                # run or purge its unconfirmed artifacts.
+                if run.session_id is None:
+                    self._complete_stop_without_capture(run)
+                elif run.release_pending:
+                    self._release_after_stopped()
+                else:
+                    self._defer_finalization(run, detail)
+            if diagnostic is not None and diagnostic.state != "error":
+                if not diagnostic.stop_sent:
+                    self._stop_diagnostic(detail)
+                return  # The normal worker imports and reconciles before ACK.
+            self._ensure_capture_client(force=True)
+            status = self._capture_command("status", {})
+            if status.get("capture_active"):
+                self._capture_command("stop_capture", {"reason": detail})
+                status = self._capture_command("status", {})
+            if status.get("capture_active"):
+                raise RuntimeError("Digitizer still reports active capture after ownership cleanup.")
+            if "session" in status and status["session"] is None:
+                self._deferred_finalization_detail = None
+            # A stopped retained experiment remains recoverable by an operator.
+            # Admission rejects new activities until that recovery is complete.
+            handle.ret(b"Acquisition stopped; retained artifacts remain available for recovery.")
+        except Exception as exc:
+            handle.fail(f"Acquisition ownership cleanup could not confirm an idle source: {exc}".encode("utf-8"))
+        self._ownership_cleanup_pending = None
 
     def _on_recover_orphaned_capture_session(self, _sender_uuid, payload, handle) -> None:
         self._log("Received orphaned capture recovery request.", event="orphan_recovery_requested")
@@ -445,6 +561,99 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
 
     def _on_diagnostic_start(self, _sender_uuid, payload, handle) -> None:
         self._queue_diagnostic_start("continuous", payload, handle)
+
+    def _on_intensity_command(self, _sender, payload, handle):
+        try:
+            value = json.loads(payload)
+            action = value["action"]
+            run_id = uuid.UUID(value["run_id"])
+            if action not in ("start", "status", "stop", "recover") or set(value) - {"action", "run_id", "calibration"}:
+                raise ValueError("Unknown Langmuir intensity command.")
+            calibration = None if value.get("calibration") is None else SourceCalibrationBinding.from_dict(value["calibration"])
+            # The worker begins queued commands, rechecking authority there.
+            self._control_requests.put(_AcquisitionControlRequest("intensity", dict(
+                action=action, run_id=run_id, calibration=calibration), handle))
+            handle.feedback(b"Langmuir EUV intensity command queued.")
+        except Exception as exc:
+            handle.fail(str(exc).encode())
+
+    def _intensity_status(self, run_id):
+        diagnostic = self._diagnostic
+        if diagnostic is not None and diagnostic.recording is not None:
+            recording = diagnostic.recording
+            if recording.run_id != run_id:
+                raise ValueError("EUV intensity capture belongs to another Langmuir run.")
+            return dict(run_id=str(run_id), session_id=str(diagnostic.session_id), state=diagnostic.state,
+                source_kind=diagnostic.source_kind, source_id=diagnostic.source_id,
+                report_count=diagnostic.report_count, snapshot_count=len(diagnostic.processed_snapshot_ids),
+                error=diagnostic.terminal_error, calibrated=diagnostic.recording.calibration is not None,
+                cleanup_confirmed=False)
+        previous = getattr(self, "_last_intensity_summary", None)
+        if previous is not None and previous["run_id"] == str(run_id):
+            return dict(previous)
+        return dict(run_id=str(run_id), session_id=None, state="idle", report_count=0,
+            snapshot_count=0, error=None, cleanup_confirmed=True,
+            source_kind=self._source_key.source_kind, source_id=self._source_key.source_id)
+
+    def _intensity_command(self, payload, handle):
+        action, run_id = payload["action"], payload["run_id"]
+        if action == "start":
+            if self._run is not None or self._diagnostic is not None or self._diagnostic_start_pending:
+                raise RuntimeError("Primary acquisition is already active.")
+            bridge = self._waveforms
+            if bridge.client is None:
+                raise RuntimeError("Open the Langmuir waveform source before recording EUV intensity.")
+            primary = self._ensure_capture_client(force=True)
+            if bridge.uses_primary(primary):
+                raise ValueError("LP waveforms and EUV intensity require separate acquisition instruments.")
+            self._diagnostic_start_pending = True
+            try:
+                self._start_diagnostic("continuous", handle,
+                    calibration_binding=payload["calibration"], recording_run_id=run_id)
+            finally:
+                self._diagnostic_start_pending = False
+        elif action == "recover":
+            self._recover_intensity(run_id, handle)
+            if self._diagnostic is not None:
+                self._diagnostic.completion_handles.append(handle)
+                return None
+        elif action == "stop":
+            status = self._intensity_status(run_id)
+            if not status["cleanup_confirmed"]:
+                result = self._resume_diagnostic_stop("Langmuir intensity acquisition stopped.")
+                if result is None:
+                    self._require_diagnostic().completion_handles.append(handle)
+                    return None
+        return json.dumps(self._intensity_status(run_id), allow_nan=False).encode()
+
+    def _recover_intensity(self, run_id, handle):
+        if self._run is not None:
+            raise RuntimeError("Stop exposure acquisition before recovering intensity data.")
+        if self._diagnostic is not None:
+            self._intensity_status(run_id)
+            if self._diagnostic.recording is None:
+                raise RuntimeError("Another diagnostic capture is active.")
+            self._resume_diagnostic_stop("Recovering Langmuir intensity artifacts.")
+            return
+        self._ensure_capture_client(force=True)
+        status = self._capture_command("status", {})
+        if status.get("session") is None:
+            return
+        session = CaptureSessionManifest.from_dict(status["session"])
+        if session.purpose is not CapturePurpose.EXPERIMENT:
+            raise ValueError("Retained intensity capture must be an experiment session.")
+        from chamber_ctl.data.langmuir_intensity import LangmuirIntensityRecorder
+        recording = LangmuirIntensityRecorder(self._data_path, run_id, session.session_id,
+            self._source_key, recover=True)
+        recording.close()
+        if status.get("capture_active") or session.state is CaptureSessionState.ACTIVE:
+            self._check_control_request(handle)
+            status = self._capture_command("stop_capture", {"reason": "Recovering Langmuir intensity artifacts."})
+            session = CaptureSessionManifest.from_dict(status["session"])
+        if session.state not in (CaptureSessionState.STOPPED, CaptureSessionState.ORPHANED):
+            raise RuntimeError("Retained intensity capture must stop before recovery.")
+        if self._recover_orphaned_intensity(session, handle=handle) is None:
+            raise RuntimeError("Retained intensity capture has no matching Langmuir record.")
 
     def _on_diagnostic_one_shot(self, _sender_uuid, payload, handle) -> None:
         self._queue_diagnostic_start("one_shot", payload, handle)
@@ -746,7 +955,71 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         )
         return False
 
+    def _emit_diagnostic_event(self, run: _AcquisitionRun, kind: str, payload: dict) -> bool:
+        if run.diagnostic_stream is None or run.diagnostic_stream_closed:
+            return False
+        try:
+            timestamp_ns = time.time_ns()
+            self._run_event_emitter.emit(
+                run.diagnostic_stream.event(
+                    kind,
+                    payload,
+                    producer_unix_ns=timestamp_ns,
+                    producer_monotonic_ns=time.monotonic_ns(),
+                    capture_session_id=run.session_id,
+                    runtime_seconds=run.accumulator.transmitting_runtime_seconds,
+                )
+            )
+            return True
+        except Exception as exc:
+            self._log(
+                f"Acquisition diagnostic telemetry failed: {type(exc).__name__}: {exc}",
+                level="ERROR",
+                event="acquisition_diagnostic_telemetry_failed",
+                run_id=str(run.run_id),
+            )
+            return False
+
+    def _open_diagnostic_event_stream(self, run: _AcquisitionRun) -> None:
+        if run.diagnostic_stream is not None:
+            return
+        stream_name = "acquisition.diagnostics"
+        run.diagnostic_stream = RunEventStream(
+            run.run_id,
+            run_event_stream_id(run.run_id, uuids.UUID_EUV_ACQUISITION_CONTROLLER, stream_name),
+            stream_name,
+            uuids.UUID_EUV_ACQUISITION_CONTROLLER,
+        )
+        self._emit_diagnostic_event(
+            run,
+            STREAM_START_KIND,
+            {
+                "source": "EUV Acquisition",
+                "session_id": None if run.session_id is None else str(run.session_id),
+                "source_kind": run.source_kind,
+                "source_id": run.source_id,
+            },
+        )
+
+    def _close_diagnostic_event_stream(self, run: _AcquisitionRun, *, outcome: str) -> bool:
+        if run.diagnostic_stream is None or run.diagnostic_stream_closed:
+            return True
+        self._emit_diagnostic_event(run, STREAM_END_KIND, {"outcome": outcome})
+        run.diagnostic_stream_closed = True
+        if self._run_event_emitter.flush(5.0):
+            return True
+        self._log(
+            "Acquisition diagnostic stream did not flush within five seconds; delivery will continue in the background.",
+            level="ERROR",
+            event="acquisition_diagnostic_flush_deferred",
+            run_id=str(run.run_id),
+        )
+        return False
+
     def _ensure_persisted_exposure_graph(self, run_id: uuid.UUID, entry, *, context: str) -> None:
+        run = getattr(self, "_run", None)
+        if run is not None and run.run_id != run_id:
+            run = None
         try:
             result = ensure_exposure_graph(run_id, entry, self._data_path, allow_incomplete=True)
         except Exception as exc:
@@ -756,6 +1029,17 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 event="exposure_graph_generation_failed",
                 run_id=str(run_id),
             )
+            if run is not None:
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.product",
+                    {
+                        "product": "exposure_graph",
+                        "status": "failed",
+                        "context": context,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
         else:
             self._log(
                 f"Persisted exposure graph {result.status} after {context}.",
@@ -763,6 +1047,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 run_id=str(run_id),
                 status=result.status,
             )
+            if run is not None:
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.product",
+                    {
+                        "product": "exposure_graph",
+                        "status": result.status,
+                        "context": context,
+                    },
+                )
         try:
             cadence_result = ensure_capture_cadence_graph(
                 run_id,
@@ -777,6 +1071,17 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 event="capture_cadence_generation_failed",
                 run_id=str(run_id),
             )
+            if run is not None:
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.product",
+                    {
+                        "product": "capture_cadence",
+                        "status": "failed",
+                        "context": context,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
         else:
             self._log(
                 f"Persisted capture cadence {cadence_result.status} after {context}.",
@@ -784,6 +1089,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 run_id=str(run_id),
                 status=cadence_result.status,
             )
+            if run is not None:
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.product",
+                    {
+                        "product": "capture_cadence",
+                        "status": cadence_result.status,
+                        "context": context,
+                    },
+                )
 
     def _can_start(self, settings: ExposureSettings, state: RunState) -> tuple[bool, bytes]:
         self._log("Checking whether EUV acquisition can start.", level="DEBUG", event="acquisition_start_check", run_id=str(state.get_uuid()))
@@ -881,6 +1196,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         if getattr(self, "_ExperimentClient__preinit_handle", None) is not handle:
             return
         try:
+            self._check_control_request(handle)
             with self._run_lock:
                 self._pending_preinit = None
                 if self._run is not run or run.finalizing:
@@ -889,7 +1205,9 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 run.session_id = session_id
             self._log("Beginning digitizer capture preinitialization.", event="capture_preinit_started", run_id=str(run.run_id))
             self._ensure_capture_client(force=True)
+            self._check_control_request(handle)
             started = self._capture_command("start_capture", {"session_id": str(session_id)})
+            self._check_control_request(handle)
             session_value = started.get("session")
             if isinstance(session_value, dict):
                 capture_session = CaptureSessionManifest.from_dict(session_value)
@@ -906,10 +1224,12 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 self._log("Persisted acquisition calibration and session provenance.", event="capture_provenance_written", run_id=str(run.run_id), session_id=str(session_id))
                 run.cadence.reset(session_id)
                 self._refresh_cadence_rate(run=run)
+                self._open_diagnostic_event_stream(run)
                 self._open_timing_event_stream(run)
                 self._log("Digitizer capture preinitialization completed.", event="capture_preinit_completed", run_id=str(run.run_id), session_id=str(session_id), source_kind=run.source_kind, source_id=run.source_id)
                 self._preinit_pending = (run, handle)
         except Exception as exc:
+            self._pending_preinit = None
             self._log(f"Digitizer capture preinitialization failed: {type(exc).__name__}: {exc}", level="ERROR", event="capture_preinit_failed", run_id=str(run.run_id))
             if run.session_id is not None and self._capture_client is not None:
                 try:
@@ -924,7 +1244,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         with self._run_lock:
             run = self._require_run()
             run.accumulator.set_running(True)
-            run.running_started_monotonic = time.monotonic()
             self._start_pending = True
         return super()._on_start(handle)
 
@@ -933,7 +1252,12 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             run = self._run
             if run is None:
                 print("[EUV Acquisition] Stop received with no active acquisition state.", flush=True)
-                return b"EUV acquisition had no active capture to stop."
+                message = b"EUV acquisition had no active capture to stop."
+                # Returning a message only acknowledges that stopping began.
+                # Complete the lifecycle event too, so its protected command
+                # does not hold claim cleanup open after a rejected start.
+                self._on_did_stop(message)
+                return message
             run.finalizing = True
             run.stop_requested_monotonic = time.monotonic()
             self._last_stop_feedback_monotonic = 0.0
@@ -947,8 +1271,11 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             else:
                 run.accumulator.set_running(False)
                 run.stop_deadline_monotonic = time.monotonic() + self.STOP_DRAIN_CAP_SECONDS
-                run.finalization_phase = "draining capture"
-                run.finalization_detail = "Waiting for the final pulse and snapshot reports."
+                self._set_finalization_status(
+                    run,
+                    "draining capture",
+                    "Waiting for the final pulse and snapshot reports.",
+                )
                 print(
                     f"[EUV Acquisition] Finalizing run {run.run_id}; draining capture for up to "
                     f"{self.STOP_DRAIN_CAP_SECONDS:.1f}s.",
@@ -968,6 +1295,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             while stop_flag.run():
                 try:
                     self._maintain_capture_connection()
+                    self._process_ownership_cleanup()
                     self._process_pending_preinit()
                     self._complete_pending_lifecycle_events()
                     self._process_recovery_requests()
@@ -977,13 +1305,27 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     self._advance_diagnostic()
                     self._advance_finalization()
                     self._release_after_stopped()
+                    self._process_ownership_cleanup()
                 except Exception as exc:
                     self._handle_worker_failure(exc)
                 time.sleep(0.01)
         finally:
+            diagnostic = getattr(self, "_diagnostic", None)
+            if diagnostic is not None and diagnostic.recording is not None:
+                diagnostic.recording.close()
             if self._reader is not None:
                 self._reader.close()
                 self._reader = None
+
+    def _waveform_worker(self, stop_flag):
+        # Scope downloads can take seconds. Keep the primary digitizer's pulse
+        # receiver and heartbeat independent of finite waveform transfers.
+        while stop_flag.run():
+            try:
+                self._waveforms.process()
+            except Exception as exc:
+                self._handle_exception(exc)
+            time.sleep(.01)
 
     def _publisher_worker(self, stop_flag: StopFlag) -> None:
         while stop_flag.run():
@@ -1028,8 +1370,10 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             return
         self._recovery_active = True
         try:
+            self._begin_control_request(handle)
             self._log("Attempting orphaned capture recovery.", event="orphan_recovery_started")
-            result = self._recover_orphaned_capture_session()
+            result = self._recover_orphaned_capture_session(handle=handle)
+            self._capture_command("status", {})
         except Exception as exc:
             self._log(f"Orphaned capture recovery failed: {exc}", level="ERROR")
             handle.fail(f"Orphaned capture recovery failed: {exc}".encode("utf-8"))
@@ -1046,7 +1390,11 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             return
         deferred = False
         try:
-            if request.action == "diagnostic_start":
+            self._begin_control_request(request.handle)
+            if request.action == "intensity":
+                result = self._intensity_command(request.payload, request.handle)
+                deferred = result is None
+            elif request.action == "diagnostic_start":
                 result = self._start_diagnostic(
                     request.payload["mode"],
                     request.handle,
@@ -1062,9 +1410,9 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                         self._require_diagnostic().completion_handles.append(request.handle)
                     deferred = True
             elif request.action == "simulator_set":
-                result = self._set_simulator_control(request.payload)
+                result = self._set_simulator_control(request.payload, handle=request.handle)
             elif request.action == "simulator_restore":
-                result = self._restore_simulator_controls()
+                result = self._restore_simulator_controls(handle=request.handle)
             else:
                 raise RuntimeError(f"Unknown acquisition control request {request.action!r}.")
         except Exception as exc:
@@ -1088,6 +1436,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         handle,
         *,
         calibration_binding: SourceCalibrationBinding | None = None,
+        recording_run_id: uuid.UUID | None = None,
     ) -> bytes | None:
         if mode not in {"continuous", "one_shot"}:
             raise ValueError(f"Unknown acquisition diagnostic mode {mode!r}.")
@@ -1139,16 +1488,24 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     f"The digitizer retains {retained.purpose.value} session {retained.session_id}; "
                     "diagnostics cannot clean or replace it."
                 )
+            self._check_control_request(handle)
             self._discard_retained_diagnostic(retained, capture_active=bool(status.get("capture_active")))
 
         session_id = uuid.uuid4()
+        recording = None
+        if recording_run_id is not None:
+            from chamber_ctl.data.langmuir_intensity import LangmuirIntensityRecorder
+            recording = LangmuirIntensityRecorder(self._data_path, recording_run_id, session_id,
+                self._source_key, calibration)
         started_monotonic = time.monotonic()
         try:
+            self._check_control_request(handle)
             result = self._capture_command(
                 "start_capture",
-                {"session_id": str(session_id), "purpose": CapturePurpose.DIAGNOSTIC.value},
+                {"session_id": str(session_id), "purpose":
+                 (CapturePurpose.EXPERIMENT if recording is not None else CapturePurpose.DIAGNOSTIC).value},
             )
-        except (ConnectionError, OSError, TimeoutError) as exc:
+        except Exception as exc:
             self._retain_uncertain_diagnostic_start(
                 session_id,
                 mode,
@@ -1156,10 +1513,13 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 started_monotonic,
                 f"Diagnostic start outcome is unknown after {type(exc).__name__}: {exc}",
                 accumulator=accumulator,
+                recording=recording,
             )
             raise
         try:
-            session = self._diagnostic_session_from_status(result, expected_session_id=session_id)
+            self._check_control_request(handle)
+            session = self._diagnostic_session_from_status(result, expected_session_id=session_id,
+                purpose=CapturePurpose.EXPERIMENT if recording is not None else CapturePurpose.DIAGNOSTIC)
             if calibration_binding is not None and calibration_binding.source_key != SourceKey(
                 session.source_kind,
                 session.source_id,
@@ -1173,6 +1533,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 started_monotonic,
                 f"Diagnostic start response could not be verified: {type(exc).__name__}: {exc}",
                 accumulator=accumulator,
+                recording=recording,
             )
             raise
         diagnostic = _DiagnosticCapture(
@@ -1183,6 +1544,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             # Source startup must not consume the first-pulse waiting period.
             started_monotonic=time.monotonic(),
             accumulator=accumulator,
+            recording=recording,
         )
         diagnostic.cadence.reset(session_id)
         self._refresh_cadence_rate(diagnostic=diagnostic)
@@ -1213,6 +1575,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         detail: str,
         *,
         accumulator: LiveDoseAccumulator | None = None,
+        recording=None,
     ) -> None:
         diagnostic = _DiagnosticCapture(
             session_id=session_id,
@@ -1221,6 +1584,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             source_id=str(status.get("source_id") or "unknown"),
             started_monotonic=started_monotonic,
             accumulator=accumulator,
+            recording=recording,
             state="error",
             terminal_error=detail,
         )
@@ -1284,7 +1648,10 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 diagnostic = self._require_diagnostic()
                 if diagnostic.session_id != session_id:
                     raise RuntimeError("Active diagnostic changed while its stop was being reconciled.")
-                self._diagnostic = None
+                if diagnostic.recording is None:
+                    self._diagnostic = None
+            if diagnostic.recording is not None:
+                self._complete_diagnostic()
             return b"Cleared failed diagnostic state; the digitizer has no retained session."
         session = self._diagnostic_session_from_status(status, expected_session_id=session_id)
         if status.get("capture_active") or session.state is CaptureSessionState.ACTIVE:
@@ -1350,7 +1717,12 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             if any(snapshot.manifest.snapshot_id not in diagnostic.processed_snapshot_ids for snapshot in snapshots):
                 return
             session_id = diagnostic.session_id
-        self._capture_command("discard_diagnostic_session", {"session_id": str(session_id)})
+        if diagnostic.recording is not None:
+            diagnostic.recording.finish(dict(self._intensity_status(diagnostic.recording.run_id),
+                state="error" if diagnostic.terminal_error else "completed", artifacts_persisted=True))
+            self._capture_command("release_snapshots", {})
+        else:
+            self._capture_command("discard_diagnostic_session", {"session_id": str(session_id)})
         self._complete_diagnostic()
 
     def _reconcile_failed_diagnostic_stop(self) -> None:
@@ -1363,7 +1735,10 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 with self._run_lock:
                     diagnostic = self._require_diagnostic()
                     if diagnostic.session_id == session_id and diagnostic.state == "error":
-                        self._diagnostic = None
+                        if diagnostic.recording is None:
+                            self._diagnostic = None
+                        else:
+                            self._complete_diagnostic()
                 self._log(
                     "Cleared failed diagnostic ownership because the digitizer has no retained session.",
                     level="WARNING",
@@ -1440,6 +1815,15 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 diagnostic.pending_snapshots.pop(manifest.snapshot_id, None)
                 return
         importer = self._artifact_importer
+        if diagnostic.recording is not None:
+            if importer is None:
+                raise RuntimeError("Intensity artifact transfer is unavailable.")
+            path = importer.import_snapshot(diagnostic.recording.entry, manifest,
+                before_ack=diagnostic.recording.flush)
+            path.unlink(missing_ok=True)
+            diagnostic.processed_snapshot_ids.add(manifest.snapshot_id)
+            diagnostic.pending_snapshots.pop(manifest.snapshot_id, None)
+            return
         publisher = self._preview_publisher
         if importer is None or publisher is None:
             raise RuntimeError("Diagnostic artifact transfer or preview publication is unavailable.")
@@ -1505,12 +1889,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         status: dict,
         *,
         expected_session_id: uuid.UUID | None = None,
+        purpose: CapturePurpose | None = None,
     ) -> CaptureSessionManifest:
         raw_session = status.get("session") if isinstance(status, dict) else None
         if raw_session is None:
             raise RuntimeError("Digitizer status does not contain the diagnostic capture session.")
         session = CaptureSessionManifest.from_dict(raw_session)
-        if session.purpose is not CapturePurpose.DIAGNOSTIC:
+        if purpose is None:
+            active = getattr(self, "_diagnostic", None)
+            purpose = CapturePurpose.EXPERIMENT if active is not None and active.recording is not None else CapturePurpose.DIAGNOSTIC
+        if session.purpose is not purpose:
             raise RuntimeError("Digitizer status contains a non-diagnostic capture session.")
         if expected_session_id is not None and session.session_id != expected_session_id:
             raise RuntimeError("Digitizer status returned the wrong diagnostic session.")
@@ -1527,8 +1915,23 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 "report_count": diagnostic.report_count,
                 "snapshot_count": snapshot_count,
             }
-            self._diagnostic = None
+            if diagnostic.recording is None:
+                self._diagnostic = None
             self._diagnostic_error = diagnostic.terminal_error
+        if diagnostic.recording is not None:
+            summary = dict(run_id=str(diagnostic.recording.run_id), session_id=str(diagnostic.session_id),
+                state="error" if diagnostic.terminal_error else "completed", error=diagnostic.terminal_error,
+                source_kind=diagnostic.source_kind, source_id=diagnostic.source_id,
+                report_count=diagnostic.report_count, snapshot_count=snapshot_count,
+                calibrated=diagnostic.recording.calibration is not None, cleanup_confirmed=True)
+            self._last_intensity_summary = summary
+            diagnostic.recording.finish(summary)
+            diagnostic.recording.close()
+            self._diagnostic = None
+            for handle in diagnostic.completion_handles:
+                handle.ret(json.dumps(summary, allow_nan=False).encode())
+            self._log("Langmuir EUV intensity capture persisted.", event="langmuir_intensity_completed", **summary)
+            return
         if diagnostic.terminal_error is None:
             message = (
                 f"Completed {diagnostic.mode.replace('_', '-')} acquisition diagnostic "
@@ -1573,15 +1976,17 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             session_id=str(diagnostic.session_id),
         )
 
-    def _set_simulator_control(self, payload: dict) -> bytes:
+    def _set_simulator_control(self, payload: dict, *, handle=None) -> bytes:
         status = self._capture_command("status", {})
         self._require_board_capabilities(status, "simulator_controls")
+        self._check_control_request(handle)
         result = self._capture_command("set_simulator_control", payload)
         return json.dumps(result["simulator"], allow_nan=False, separators=(",", ":")).encode("utf-8")
 
-    def _restore_simulator_controls(self) -> bytes:
+    def _restore_simulator_controls(self, *, handle=None) -> bytes:
         status = self._capture_command("status", {})
         self._require_board_capabilities(status, "simulator_controls")
+        self._check_control_request(handle)
         result = self._capture_command("restore_simulator_controls", {})
         return json.dumps(result["simulator"], allow_nan=False, separators=(",", ":")).encode("utf-8")
 
@@ -1669,8 +2074,9 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 raise RuntimeError("Diagnostic pulse report belongs to another capture session.")
             if diagnostic.last_sequence is not None and report.sequence <= diagnostic.last_sequence:
                 raise RuntimeError("Diagnostic pulse reports are out of order.")
-            if diagnostic.accumulator is not None:
-                diagnostic.accumulator.ingest(report)
+            update = None if diagnostic.accumulator is None else diagnostic.accumulator.ingest(report)
+            if diagnostic.recording is not None:
+                diagnostic.recording.append(report, update)
             diagnostic.cadence.ingest(
                 observation_from_report(report),
                 received_at_monotonic_ns=time.monotonic_ns(),
@@ -1678,7 +2084,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             diagnostic.last_sequence = report.sequence
             diagnostic.report_count += 1
             diagnostic.last_pulse_monotonic = time.monotonic()
-
 
     @staticmethod
     def _drain_capture_events(capture_client: AcquisitionClient) -> None:
@@ -1702,11 +2107,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 observation_from_report(report),
                 received_at_monotonic_ns=time.monotonic_ns(),
             )
-            if run.last_report_monotonic_ns is None or report.captured_at_monotonic_ns - run.last_report_monotonic_ns > 250_000_000:
-                run.consecutive_timed_pulses = 1
-            else:
-                run.consecutive_timed_pulses += 1
-            run.last_report_monotonic_ns = report.captured_at_monotonic_ns
             run.last_sequence = report.sequence
             run.report_totals[report.sequence] = (
                 update.accumulated_dose_mj_cm2,
@@ -1715,8 +2115,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             run.last_pulse_clipped = bool(report.analysis.quality & PulseQuality.CLIPPED)
             if run.last_pulse_clipped:
                 run.clipped_pulse_count += 1
-            if run.pulse_loss_active and run.consecutive_timed_pulses >= 10:
-                run.recovery_ready = True
             run.last_pulse_monotonic = time.monotonic()
             if run.accumulator.running and run.target_dose is not None and update.accumulated_dose_mj_cm2 >= run.target_dose:
                 self._request_exposure_stop(f"Target dose of {run.target_dose} mJ/cm2 reached.")
@@ -1768,28 +2166,59 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 cumulative_runtime_seconds=totals[1],
             )
             self._log("Importing verified digitizer snapshot.", event="snapshot_import_started", run_id=str(run.run_id), session_id=str(run.session_id), snapshot_id=str(manifest.snapshot_id), final_sequence=manifest.final_sequence)
+            self._emit_diagnostic_event(
+                run,
+                "acquisition.artifact_import",
+                {
+                    "status": "started",
+                    "snapshot_id": str(manifest.snapshot_id),
+                    "final_sequence": manifest.final_sequence,
+                },
+            )
             temporary_paths: set[Path] = set()
             temporary_directory = getattr(self, "_temporary_directory", None)
             if temporary_directory is not None:
                 temporary_paths.add(Path(temporary_directory) / manifest.filename)
             try:
-                path = self._artifact_importer.import_snapshot(
-                    record,
-                    manifest,
-                    before_ack=lambda entry: append_capture_timeline_point(entry, timeline_point),
-                    after_persist=lambda _entry, local_path: self._publish_experiment_preview(
-                        temporary_paths,
-                        local_path,
+                try:
+                    path = self._artifact_importer.import_snapshot(
+                        record,
                         manifest,
-                        run.run_id,
-                    ),
+                        before_ack=lambda entry: append_capture_timeline_point(entry, timeline_point),
+                        after_persist=lambda _entry, local_path: self._publish_experiment_preview(
+                            temporary_paths,
+                            local_path,
+                            manifest,
+                            run.run_id,
+                        ),
+                    )
+                    temporary_paths.add(path)
+                finally:
+                    for temporary_path in temporary_paths:
+                        temporary_path.unlink(missing_ok=True)
+            except Exception as exc:
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.artifact_import",
+                    {
+                        "status": "failed",
+                        "snapshot_id": str(manifest.snapshot_id),
+                        "final_sequence": manifest.final_sequence,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
                 )
-                temporary_paths.add(path)
-            finally:
-                for temporary_path in temporary_paths:
-                    temporary_path.unlink(missing_ok=True)
+                raise
             run.imported_snapshot_ids.add(manifest.snapshot_id)
             self._log("Imported and acknowledged digitizer snapshot.", event="snapshot_import_completed", run_id=str(run.run_id), snapshot_id=str(manifest.snapshot_id))
+            self._emit_diagnostic_event(
+                run,
+                "acquisition.artifact_import",
+                {
+                    "status": "completed",
+                    "snapshot_id": str(manifest.snapshot_id),
+                    "final_sequence": manifest.final_sequence,
+                },
+            )
             run.pending_snapshots.pop(manifest.snapshot_id, None)
             # Every pulse total in this persisted snapshot is now recoverable
             # from the artifact and its cumulative timeline point.
@@ -1867,10 +2296,37 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 self._raise_timing_observation_fault(run)
                 timing_stream_delivered = self._close_timing_event_stream(run, outcome="STOPPED")
                 record = self._get_record(run.run_id)
-                result = analyze_experiment_entry(
-                    run.run_id,
-                    record.get_record(),
-                    runtime_seconds=run.accumulator.transmitting_runtime_seconds,
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.analysis",
+                    {"status": "started", "stage": "calculation"},
+                )
+                try:
+                    result = analyze_experiment_entry(
+                        run.run_id,
+                        record.get_record(),
+                        runtime_seconds=run.accumulator.transmitting_runtime_seconds,
+                    )
+                except Exception as exc:
+                    self._emit_diagnostic_event(
+                        run,
+                        "acquisition.analysis",
+                        {
+                            "status": "failed",
+                            "stage": "calculation",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                    )
+                    raise
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.analysis",
+                    {
+                        "status": "completed",
+                        "stage": "calculation",
+                        "dose_mj_cm2": result.total_dose_mj_cm2,
+                        "runtime_seconds": result.runtime_seconds,
+                    },
                 )
                 self._set_finalization_status(run, "promoting dose analysis", "Writing final dose and runtime tags.")
                 self._raise_timing_observation_fault(run)
@@ -1880,6 +2336,14 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 return
             run.finalizing = False
             run.release_pending = True
+            self._emit_diagnostic_event(
+                run,
+                "acquisition.stream_close",
+                {
+                    "stream_name": "acquisition.timing",
+                    "status": "delivered" if timing_stream_delivered else "delivery_deferred",
+                },
+            )
             if timing_stream_delivered:
                 self._ensure_persisted_exposure_graph(run.run_id, record.get_record(), context="final dose promotion")
             self._on_did_stop(b"EUV pulse reports and snapshots reconciled; final dose tags were promoted.")
@@ -1930,6 +2394,18 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 f"Timing stream cleanup failed after {detail}: {type(close_exc).__name__}: {close_exc}",
                 level="ERROR", event="acquisition_deferred_timing_close_failed", run_id=str(run.run_id),
             )
+        self._emit_diagnostic_event(
+            run,
+            "acquisition.finalization",
+            {"phase": "deferred", "detail": detail},
+        )
+        try:
+            self._close_diagnostic_event_stream(run, outcome="ABORTED")
+        except Exception as close_exc:
+            self._log(
+                f"Diagnostic stream cleanup failed after {detail}: {type(close_exc).__name__}: {close_exc}",
+                level="ERROR", event="acquisition_deferred_diagnostic_close_failed", run_id=str(run.run_id),
+            )
         self._on_did_stop(
             b"Acquisition finalization deferred; digitizer artifacts remain retained for explicit recovery."
         )
@@ -1944,6 +2420,11 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             f"Finalizing acquisition run {run.run_id}: {phase}: {detail}",
             level="INFO",
             event="acquisition_finalization_progress",
+        )
+        self._emit_diagnostic_event(
+            run,
+            "acquisition.finalization",
+            {"phase": phase, "detail": detail},
         )
 
     def _keep_stop_event_alive(self, run: _AcquisitionRun) -> None:
@@ -1980,9 +2461,21 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     event="capture_release_failed",
                     run_id=str(run.run_id),
                 )
+                self._emit_diagnostic_event(
+                    run,
+                    "acquisition.spool_release",
+                    {"status": "failed", "error": detail},
+                )
+                self._close_diagnostic_event_stream(run, outcome="ABORTED")
                 self._run = None
                 return
             self._log("Released digitizer spool after stopped exposure.", event="capture_release_completed", run_id=str(run.run_id))
+            self._emit_diagnostic_event(
+                run,
+                "acquisition.spool_release",
+                {"status": "completed"},
+            )
+            self._close_diagnostic_event_stream(run, outcome="STOPPED")
             self._last_cadence_payload = run.cadence.snapshot().encode(context="exposure", run_id=run.run_id)
             self._last_run_id = run.run_id
             self._run = None
@@ -1992,12 +2485,34 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         revision = DoseAnalysisRevision(uuid.uuid4(), time.time(), result)
         entry = record.get_record()
         source_key = getattr(self, "_source_key", DEFAULT_CAPTURE_SOURCE)
-        _filename, promote = write_capture_analysis_revision(
-            entry,
-            revision,
-            source_key,
-            primary_source=run.primary_source,
+        self._emit_diagnostic_event(
+            run,
+            "acquisition.analysis",
+            {
+                "status": "started",
+                "stage": "persistence",
+                "analysis_id": str(revision.analysis_id),
+            },
         )
+        try:
+            _filename, promote = write_capture_analysis_revision(
+                entry,
+                revision,
+                source_key,
+                primary_source=run.primary_source,
+            )
+        except Exception as exc:
+            self._emit_diagnostic_event(
+                run,
+                "acquisition.analysis",
+                {
+                    "status": "failed",
+                    "stage": "persistence",
+                    "analysis_id": str(revision.analysis_id),
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            raise
         self._log(
             (
                 "Promoted final acquisition dose analysis to exposure tags."
@@ -2009,6 +2524,18 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             dose_mj_cm2=result.total_dose_mj_cm2,
             runtime_seconds=result.runtime_seconds,
         )
+        self._emit_diagnostic_event(
+            run,
+            "acquisition.analysis",
+            {
+                "status": "completed",
+                "stage": "persistence",
+                "analysis_id": str(revision.analysis_id),
+                "promoted": promote,
+                "dose_mj_cm2": result.total_dose_mj_cm2,
+                "runtime_seconds": result.runtime_seconds,
+            },
+        )
 
     def _report_receipt(self, session_id: uuid.UUID | None, now: float):
         capture_client = self._capture_client
@@ -2018,65 +2545,28 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             return None, None
         return activity, max(0.0, now - activity.received_at_monotonic)
 
-    @staticmethod
-    def _receipt_is_missing(context: _ReportHealthContext, receipt_age: float | None, now: float) -> bool:
-        return (
-            context.pulse_expected
-            and (context.startup_grace_deadline is None or now > context.startup_grace_deadline)
-            and (receipt_age is None or receipt_age > 0.25)
-        )
-
-    @staticmethod
-    def _latch_report_loss(run: _AcquisitionRun) -> None:
-        if not run.receipt_loss_active:
-            run.consecutive_timed_pulses = 0
-        run.receipt_loss_active = True
-        run.pulse_loss_active = True
-        run.recovery_ready = False
-        run.resume_authorized = False
-
     def _publish_cached_health(self) -> None:
         context = getattr(self, "_last_health_context", None)
         if context is None:
             self._publish_health_payload(self._last_health_payload)
             return
-        if self._run is not context.run or context.run.session_id != context.session_id:
-            # Never carry a previous exposure's alarm or recovery authorization
-            # into another run while its state lock is temporarily unavailable.
+        if ((self._run is not context.capture and self._diagnostic is not context.capture)
+                or context.capture.session_id != context.session_id):
+            # A replaced capture cannot renew the old observation while the
+            # importer owns the state lock.
             self._publish_health_payload(AcquisitionHealth(False, None, None, None, False, False, False).encode())
             return
         now = time.monotonic()
-        _activity, receipt_age = self._report_receipt(context.session_id, now)
-        with self._timing_status_lock:
-            timing = self._timing_status
-        timing_expected = timing is not None and (
-            timing.euv_transmitting() if context.requires_transmission else timing.triggers_enabled
-        )
-        still_expected = (
-            timing_expected
-            and context.run.accumulator.running
-            and not context.run.finalizing
-            and not context.run.release_pending
-        )
-        missing = still_expected and self._receipt_is_missing(context, receipt_age, now)
-        if missing:
-            self._pending_health_loss = (context.run, context.session_id)
-        pending_loss = getattr(self, "_pending_health_loss", None)
-        pending = (
-            pending_loss is not None
-            and pending_loss[0] is context.run
-            and pending_loss[1] == context.session_id
-        )
+        activity, receipt_age = self._report_receipt(context.session_id, now)
         health = context.health
         self._publish_health_payload(AcquisitionHealth(
             capture_active=health.capture_active,
             session_id=health.session_id,
-            last_sequence=health.last_sequence,
+            last_sequence=health.last_sequence if activity is None else activity.sequence,
             last_pulse_age_seconds=receipt_age,
-            pulse_loss=missing or pending,
-            recovery_ready=health.recovery_ready and not pending,
-            resume_authorized=health.resume_authorized and not pending,
-            reason="Pulse reports stopped arriving while laser timing expected triggers." if missing or pending else None,
+            pulse_loss=False,
+            recovery_ready=False,
+            resume_authorized=False,
         ).encode())
 
     def _publish_values(self) -> None:
@@ -2089,8 +2579,6 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         try:
             run = self._run
             health_context = None
-            if run is None:
-                self._pending_health_loss = None
             diagnostic = self._diagnostic
             board_status = dict(self._board_status)
             capabilities = board_status.get("capabilities")
@@ -2136,31 +2624,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     else None
                 )
                 dose_rate_window_seconds = run.accumulator.dose_rate_window_ns / 1e9
-                with self._timing_status_lock:
-                    timing = self._timing_status
-                startup_grace_deadline = (
-                    run.running_started_monotonic + 5.0
-                    if run.last_pulse_monotonic is None and run.running_started_monotonic is not None
-                    else None
-                )
-                pulse_expected = run.accumulator.running and timing is not None and timing.triggers_enabled
                 activity, receipt_age = self._report_receipt(run.session_id, time.monotonic())
-                pulse_loss = (
-                    pulse_expected
-                    and (startup_grace_deadline is None or time.monotonic() > startup_grace_deadline)
-                    and (receipt_age is None or receipt_age > 0.25)
-                )
-                pending_loss = getattr(self, "_pending_health_loss", None)
-                pending_for_session = (
-                    pending_loss is not None
-                    and pending_loss[0] is run
-                    and pending_loss[1] == run.session_id
-                )
-                if pulse_loss or pending_for_session:
-                    self._latch_report_loss(run)
-                self._pending_health_loss = None
-                if not pulse_loss:
-                    run.receipt_loss_active = False
                 status = {
                     "state": "finalizing" if run.finalizing or run.release_pending else "running",
                     "run_id": str(run.run_id),
@@ -2178,10 +2642,10 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "last_pulse_age_seconds": pulse_age,
                     "last_report_received_age_seconds": receipt_age,
                     "last_received_sequence": None if activity is None else activity.sequence,
-                    "pulse_loss_latched": run.pulse_loss_active,
-                    "pulse_loss": pulse_loss,
-                    "recovery_ready": run.recovery_ready,
-                    "resume_authorized": run.resume_authorized,
+                    "pulse_loss_latched": False,
+                    "pulse_loss": False,
+                    "recovery_ready": False,
+                    "resume_authorized": False,
                     "release_pending": run.release_pending,
                     "finalization_phase": run.finalization_phase,
                     "finalization_detail": run.finalization_detail,
@@ -2191,19 +2655,16 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 health = AcquisitionHealth(
                     capture_active=self._capture_client is not None,
                     session_id=run.session_id,
-                    last_sequence=run.last_sequence,
+                    last_sequence=run.last_sequence if activity is None else activity.sequence,
                     last_pulse_age_seconds=receipt_age,
-                    pulse_loss=pulse_loss,
-                    recovery_ready=run.recovery_ready,
-                    resume_authorized=run.resume_authorized,
-                    reason="Pulse reports stopped arriving while laser timing expected triggers." if pulse_loss else None,
+                    pulse_loss=False,
+                    recovery_ready=False,
+                    resume_authorized=False,
                 )
-                health_context = _ReportHealthContext(
-                    run, run.session_id, pulse_expected, startup_grace_deadline, health,
-                    requires_transmission=False,
-                )
+                health_context = _ReportHealthContext(run, run.session_id, health)
             else:
                 self._refresh_cadence_rate(diagnostic=diagnostic)
+                activity, receipt_age = self._report_receipt(diagnostic.session_id, time.monotonic())
                 accumulator = diagnostic.accumulator
                 dose = None if accumulator is None else accumulator.accumulated_dose_mj_cm2
                 runtime = 0.0
@@ -2224,7 +2685,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 )
                 status = {
                     "state": f"diagnostic_{diagnostic.state}",
-                    "run_id": None,
+                    "run_id": None if diagnostic.recording is None else str(diagnostic.recording.run_id),
                     "last_run_id": None if getattr(self, "_last_run_id", None) is None else str(self._last_run_id),
                     "session_id": str(diagnostic.session_id),
                     "capture_connected": self._capture_client is not None,
@@ -2237,6 +2698,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                     "clipped_pulse_count": 0,
                     "last_pulse_clipped": False,
                     "last_pulse_age_seconds": pulse_age,
+                    "last_report_received_age_seconds": receipt_age,
+                    "last_received_sequence": None if activity is None else activity.sequence,
                     "pulse_loss": False,
                     "recovery_ready": False,
                     "resume_authorized": False,
@@ -2254,17 +2717,20 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
                 health = AcquisitionHealth(
                     diagnostic.state == "running",
                     diagnostic.session_id,
-                    diagnostic.last_sequence,
-                    None,
+                    diagnostic.last_sequence if activity is None else activity.sequence,
+                    receipt_age,
                     False,
                     False,
                     False,
                 )
+                health_context = _ReportHealthContext(diagnostic, diagnostic.session_id, health)
             if run is None and diagnostic is None:
                 health = AcquisitionHealth(False, None, None, None, False, False, False)
             source_key = getattr(self, "_source_key", DEFAULT_CAPTURE_SOURCE)
             status["configured_source_kind"] = source_key.source_kind
             status["configured_source_id"] = source_key.source_id
+            bridge = getattr(self, "_waveforms", None)
+            status["local_waveform_worker"] = getattr(bridge, "worker_status", None)
             status["accumulated_dose_mj_cm2"] = dose
             status["transmitting_runtime_seconds"] = runtime
             status["dose_rate_mj_cm2_s"] = dose_rate
@@ -2427,6 +2893,18 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
 
     def _maintain_capture_connection(self) -> None:
         capture_client = self._capture_client
+        bridge = getattr(self, "_waveforms", None)
+        if (bridge is not None and bridge.has_activity
+                and getattr(self, "_run", None) is None and getattr(self, "_diagnostic", None) is None):
+            # Finite acquisition services its own selected connection. Retrying
+            # an unrelated offline primary here can otherwise delay every
+            # waveform command and its ownership/command heartbeats.
+            if capture_client is not None and capture_client is not bridge.client:
+                try:
+                    capture_client.heartbeat_if_due()
+                except Exception as exc:
+                    self._discard_capture_client(f"Idle primary digitizer connection failed: {exc}")
+            return
         if capture_client is None:
             try:
                 capture_client = self._ensure_capture_client()
@@ -2527,7 +3005,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             shutil.rmtree(temporary_directory, ignore_errors=True)
         self._next_capture_connect_monotonic = time.monotonic() + self.CAPTURE_RECONNECT_DELAY_SECONDS
 
-    def _recover_orphaned_capture_session(self) -> str:
+    def _recover_orphaned_capture_session(self, *, handle=None) -> str:
         if self._reader is None:
             raise RuntimeError("Experiment reader is not available.")
         capture_client = self._ensure_capture_client(force=True)
@@ -2542,6 +3020,9 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         if session.state is not CaptureSessionState.ORPHANED:
             if session.state is not CaptureSessionState.STOPPED:
                 raise RuntimeError(f"The digitizer session is {session.state.value}, not recoverable.")
+        recovered = self._recover_orphaned_intensity(session, handle=handle)
+        if recovered is not None:
+            return recovered
         record = self._find_record_for_capture_session(session.session_id)
         run_id = record.get_state().get_uuid()
         self._log("Located exposure record for orphaned capture recovery.", event="orphan_recovery_record_found", session_id=str(session.session_id), run_id=str(run_id))
@@ -2551,6 +3032,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         imported = 0
         try:
             for stored_snapshot in session.snapshots:
+                self._check_control_request(handle)
                 if not stored_snapshot.acknowledged:
                     manifest = stored_snapshot.manifest
                     self._log("Recovering unacknowledged digitizer snapshot.", event="orphan_recovery_snapshot_import", session_id=str(session.session_id), snapshot_id=str(manifest.snapshot_id))
@@ -2581,6 +3063,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             )
             self._ensure_persisted_exposure_graph(run_id, entry, context="orphaned capture recovery")
             self._log("Reconciled recovered capture analysis; releasing digitizer spool.", event="orphan_recovery_release_started", session_id=str(session.session_id))
+            self._check_control_request(handle)
             self._capture_command("release_snapshots", {})
             self._deferred_finalization_detail = None
             self._log("Completed orphaned capture recovery and released the digitizer spool.", event="orphan_recovery_completed", session_id=str(session.session_id), imported_snapshot_count=imported)
@@ -2590,6 +3073,51 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
             )
         finally:
             shutil.rmtree(recovery_directory, ignore_errors=True)
+
+    def _recover_orphaned_intensity(self, session, *, handle=None):
+        reader = ExperimentReader(self._data_path, "langmuir")
+        try:
+            matches = []
+            for record in reader.list_runs():
+                entry = record.get_record()
+                if "euv_intensity_session.json" not in dict(entry.list_resources()):
+                    continue
+                with entry.resource("euv_intensity_session.json", "euv_intensity_session", "r") as source:
+                    provenance = json.load(source)
+                if provenance.get("session_id") == str(session.session_id):
+                    matches.append(record.get_state().get_uuid())
+        finally:
+            reader.close()
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("Retained EUV intensity capture has an ambiguous Langmuir run association.")
+        if session.purpose is not CapturePurpose.EXPERIMENT:
+            raise ValueError("Retained EUV intensity capture has an unexpected purpose.")
+        from chamber_ctl.data.langmuir_intensity import LangmuirIntensityRecorder
+        recording = LangmuirIntensityRecorder(self._data_path, matches[0], session.session_id,
+            self._source_key, recover=True)
+        try:
+            for item in session.snapshots:
+                self._check_control_request(handle)
+                path = self._artifact_importer.import_snapshot(recording.entry, item.manifest,
+                    before_ack=recording.flush)
+                path.unlink(missing_ok=True)
+            summary = dict(run_id=str(matches[0]), session_id=str(session.session_id), state="recovered",
+                source_kind=session.source_kind, source_id=session.source_id,
+                snapshot_count=len(session.snapshots), report_count=None, cleanup_confirmed=False,
+                calibrated=recording.calibration is not None,
+                error="Original acquisition was interrupted; raw snapshots recovered, live report stream may be incomplete.")
+            recording.finish(summary)
+            self._check_control_request(handle)
+            self._capture_command("release_snapshots", {})
+            summary["cleanup_confirmed"] = True
+            recording.finish(summary)
+            self._last_intensity_summary = summary
+            self._deferred_finalization_detail = None
+            return f"Recovered EUV intensity capture {session.session_id} into Langmuir run {matches[0]}; released its saved snapshots."
+        finally:
+            recording.close()
 
     def _find_record_for_capture_session(self, session_id: uuid.UUID):
         if self._reader is None:
@@ -2639,6 +3167,7 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
 
     def close(self) -> None:
         self._daemon.stop()
+        self._waveforms.shutdown()
         self._close_capture_client()
         self._run_event_emitter.flush(5.0)
         self._run_event_emitter.close()
@@ -2649,8 +3178,8 @@ class EuvAcquisitionSubsystem(exp_client.ExperimentClient):
         return self._daemon.is_ok() and self._dds_client.ok()
 
 
-def main(stop_event) -> None:
-    subsystem = EuvAcquisitionSubsystem()
+def main(stop_event, *, source_key: SourceKey = DEFAULT_CAPTURE_SOURCE) -> None:
+    subsystem = EuvAcquisitionSubsystem(source_key=source_key)
     try:
         while subsystem.ok() and not stop_event.is_set():
             time.sleep(0.1)

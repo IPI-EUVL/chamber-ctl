@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections import deque
 import logging
 import math
+import re
 import threading
 import time
 from typing import Callable
@@ -19,7 +19,8 @@ LOGGER = logging.getLogger(__name__)
 
 CHOPPER_PORT = "COM4"
 WAVEFORM_RESOURCE = "USB0::0x0957::0x1507::MY48009073::INSTR"
-CHOPPER_RESPONSE_LINE_LIMIT = 8
+CHOPPER_RESPONSE_BYTE_LIMIT = 4096
+CHOPPER_RESPONSE_TIMEOUT_SECONDS = 2.0
 
 
 class WFLaserSyncProvider(LaserSyncProvider):
@@ -28,9 +29,10 @@ class WFLaserSyncProvider(LaserSyncProvider):
         laser_warmup_time: float = 5.0,
         chopper_startup_time: float = 5.0,
         *,
+        chopper_settling_time: float = 5.0,
         chopper_port: str = CHOPPER_PORT,
         waveform_resource: str = WAVEFORM_RESOURCE,
-        frequency_tolerance_hz: float = 2.0,
+        frequency_tolerance_hz: float = 2.0,  # Selected REF OUT frequency, in Hz.
         recovery_max_attempts: int = 5,
         recovery_window_seconds: float = 120.0,
         recovery_delay_seconds: float = 5.0,
@@ -42,6 +44,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
     ):
         if not math.isfinite(frequency_tolerance_hz) or frequency_tolerance_hz <= 0:
             raise ValueError("frequency_tolerance_hz must be finite and positive.")
+        if not math.isfinite(chopper_settling_time) or chopper_settling_time < 0:
+            raise ValueError("chopper_settling_time must be finite and non-negative.")
         if recovery_max_attempts < 1:
             raise ValueError("recovery_max_attempts must be positive.")
         for name, value in (
@@ -55,6 +59,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
         self.__laser_warmup_time = float(laser_warmup_time)
         self.__chopper_startup_time = float(chopper_startup_time)
+        self.__chopper_settling_time = float(chopper_settling_time)
+        self.__chopper_stable_since: float | None = None
         self.__target_phase = 0.0
         self.__current_phase = 0.0
         self.__initial_phase = 0.0
@@ -64,16 +70,19 @@ class WFLaserSyncProvider(LaserSyncProvider):
         self.__laser_on = False
         self.__laser_started_at: float | None = None
         self.__desired_chopper_on = False
-        self.__target_chopper_frequency_hz: int | None = 192
+        self.__target_chopper_frequency_hz: int | None = None
+        self.__requested_chopper_frequency_hz: int | None = None
+        self.__chopper_enabled: bool | None = None
         self.__measured_chopper_frequency_hz: float | None = None
-        self.__frequency_needs_apply = False
+        self.__chopper_blade: int | None = None
+        self.__chopper_reference: int | None = None
+        self.__chopper_output: int | None = None
+        self.__last_good_chopper_poll = float("-inf")
+        self.__chopper_started_at: float | None = None
 
         self.__chopper_port_name = chopper_port
         self.__waveform_resource_name = waveform_resource
         self.__frequency_tolerance_hz = float(frequency_tolerance_hz)
-        self.__recovery_max_attempts = recovery_max_attempts
-        self.__recovery_window_seconds = float(recovery_window_seconds)
-        self.__recovery_delay_seconds = float(recovery_delay_seconds)
         self.__reconnect_interval_seconds = float(reconnect_interval_seconds)
         self.__status_poll_interval_seconds = float(status_poll_interval_seconds)
         self.__serial_factory = serial_factory
@@ -88,8 +97,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
         self.__last_waveform_connect_attempt = float("-inf")
         self.__last_chopper_poll = float("-inf")
         self.__last_waveform_probe = float("-inf")
-        self.__next_chopper_recovery_at = float("-inf")
-        self.__chopper_attempts: deque[float] = deque()
+        # Retry arguments remain accepted for configuration compatibility. A
+        # front-panel stop must never trigger an automatic motor restart.
         self.__chopper_recovery_exhausted = False
         self.__chopper_error: str | None = None
         self.__waveform_error: str | None = None
@@ -103,15 +112,10 @@ class WFLaserSyncProvider(LaserSyncProvider):
             self.__ensure_chopper_connection_locked(now)
             self.__ensure_waveform_connection_locked(now)
             if self.__port_is_open_locked():
-                if self.__frequency_needs_apply:
-                    self.__apply_target_frequency_locked()
                 if now - self.__last_chopper_poll >= self.__status_poll_interval_seconds:
-                    self.__poll_chopper_frequency_locked(now)
-            if self.__laser_on and not self.__chopper_is_at_target_locked():
-                self.__disable_laser_for_chopper_fault_locked()
-            elif self.__chopper_is_at_target_locked():
+                    self.__poll_chopper_status_locked()
+            if self.__chopper_is_at_target_locked():
                 self.__clear_chopper_error_locked()
-            self.__recover_chopper_if_needed_locked(now)
             return self.__status_locked()
 
     def get_hardware_status(self) -> LaserSyncProviderStatus:
@@ -133,6 +137,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
         if not self.__is_finite_number(phase):
             return False, "Current phase must be finite."
         with self.__lock:
+            if self.__laser_on and not self.__set_waveform_phase_locked(float(phase)):
+                return False, "Waveform generator phase command failed."
             self.__current_phase = float(phase)
         return True, f"Current phase set to {float(phase):.3f}."
 
@@ -155,36 +161,24 @@ class WFLaserSyncProvider(LaserSyncProvider):
         if not isinstance(on, bool):
             return False, "Chopper state must be boolean."
         with self.__lock:
-            now = self.__monotonic()
             self.__desired_chopper_on = on
-            if not on:
-                self.__chopper_attempts.clear()
-                self.__chopper_recovery_exhausted = False
-                self.__next_chopper_recovery_at = float("-inf")
-                if self.__send_chopper_command_locked("enable=0"):
-                    return True, "Chopper disable requested."
-                return True, "Chopper disable requested; controller is disconnected."
-
-            if self.__target_chopper_frequency_hz is None:
-                self.__desired_chopper_on = False
-                return False, "Cannot enable chopper without an integer target frequency."
-            self.__chopper_recovery_exhausted = False
-            self.__measured_chopper_frequency_hz = None
-            self.__last_chopper_poll = float("-inf")
-            ok, message = self.__attempt_chopper_enable_locked(now)
-            if ok:
-                return True, message
-            if not self.__chopper_recovery_exhausted:
-                return True, f"Chopper enable is pending: {message}"
-            return False, message
+            if not self.__send_chopper_command_locked(f"enable={int(on)}"):
+                return False, self.__chopper_error or "Chopper controller is disconnected."
+            if not self.__poll_chopper_status_locked():
+                return False, self.__chopper_error or "Could not verify chopper enable state."
+            if self.__chopper_enabled is not on:
+                message = f"Controller did not confirm chopper {'enable' if on else 'disable'}."
+                self.__set_chopper_error_locked(message)
+                return False, message
+            return True, f"Chopper {'enabled' if on else 'disabled'}; confirmed by controller."
 
     def get_chopper_on(self) -> bool:
         with self.__lock:
-            return self.__chopper_is_at_target_locked()
+            return self.__chopper_is_settled_locked()
 
     def get_chopper_starting_up(self) -> bool:
         with self.__lock:
-            return self.__desired_chopper_on and not self.__chopper_is_at_target_locked() and not self.__chopper_recovery_exhausted
+            return self.__chopper_is_starting_locked()
 
     def set_chopper_frequency_hz(self, frequency_hz: float) -> tuple[bool, str]:
         if not self.__is_finite_number(frequency_hz) or float(frequency_hz) <= 0:
@@ -194,43 +188,47 @@ class WFLaserSyncProvider(LaserSyncProvider):
 
         target_hz = int(frequency_hz)
         with self.__lock:
-            self.__target_chopper_frequency_hz = target_hz
-            self.__frequency_needs_apply = True
-            self.__chopper_attempts.clear()
-            self.__chopper_recovery_exhausted = False
-            now = self.__monotonic()
-            if self.__ensure_chopper_connection_locked(now) and self.__apply_target_frequency_locked():
-                return True, f"Chopper target frequency set to {target_hz} Hz."
-            return True, f"Chopper target frequency set to {target_hz} Hz; waiting for controller reconnection."
+            self.__requested_chopper_frequency_hz = target_hz
+            if not self.__poll_chopper_status_locked():
+                return False, self.__chopper_error or "Cannot set chopper frequency while disconnected."
+            if not self.__chopper_uses_internal_reference_locked():
+                message = "Chopper uses an external reference; its frequency is controlled by that source."
+                self.__set_chopper_error_locked(message)
+                return False, message
+            if not self.__send_chopper_command_locked(f"freq={target_hz}"):
+                return False, self.__chopper_error or "Chopper frequency command failed."
+            if not self.__poll_chopper_status_locked():
+                return False, self.__chopper_error or "Could not verify chopper frequency."
+            if self.__target_chopper_frequency_hz != target_hz:
+                message = (
+                    f"Controller did not accept {target_hz} Hz; "
+                    f"read back {self.__target_chopper_frequency_hz} Hz."
+                )
+                self.__set_chopper_error_locked(message)
+                return False, message
+            self.__requested_chopper_frequency_hz = None
+            return True, f"Chopper target frequency set to {target_hz} Hz; confirmed by controller."
 
     def get_chopper_frequency_hz(self) -> float | None:
         with self.__lock:
-            return self.__measured_chopper_frequency_hz
+            return self.__measured_chopper_frequency_hz if self.__chopper_readback_is_fresh_locked() else None
 
     def set_laser_on(self, on: bool) -> tuple[bool, str]:
         if not isinstance(on, bool):
             return False, "Laser state must be boolean."
         with self.__lock:
-            if on and not self.__chopper_is_at_target_locked():
-                return False, "Cannot enable laser while chopper is not at its target frequency."
             if not on:
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
-                if self.__waveform is None:
-                    return True, "Laser disable requested; waveform generator is disconnected."
             if not self.__ensure_waveform_connection_locked(self.__monotonic()):
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
                 return False, "Cannot control laser because waveform generator is disconnected."
+            if on and not self.__set_waveform_phase_locked(self.__current_phase):
+                return False, "Cannot enable laser because the pending phase command failed."
             try:
                 self.__waveform.write("OUTPut " + ("ON" if on else "OFF"))
             except Exception as exc:
                 self.__mark_waveform_disconnected_locked(f"Waveform generator command failed: {exc}")
                 self.__desired_laser_on = False
-                self.__laser_on = False
-                self.__laser_started_at = None
                 return False, "Waveform generator command failed."
 
             if on:
@@ -238,6 +236,8 @@ class WFLaserSyncProvider(LaserSyncProvider):
                 self.__laser_on = True
                 self.__laser_started_at = self.__monotonic()
                 return True, "Laser enabled, warmup in progress."
+            self.__laser_on = False
+            self.__laser_started_at = None
             return True, "Laser disabled."
 
     def get_laser_on(self) -> bool:
@@ -283,23 +283,55 @@ class WFLaserSyncProvider(LaserSyncProvider):
         with self.__lock:
             return self.__chopper_startup_time
 
+    def set_chopper_settling_time(self, settling_time: float) -> tuple[bool, str]:
+        if not self.__is_finite_number(settling_time) or float(settling_time) < 0:
+            return False, "Chopper settling time must be finite and non-negative."
+        with self.__lock:
+            self.__chopper_settling_time = float(settling_time)
+        return True, f"Chopper settling time set to {float(settling_time):.3f} s."
+
+    def get_chopper_settling_time(self) -> float:
+        with self.__lock:
+            return self.__chopper_settling_time
+
+    def set_chopper_output_tolerance_hz(self, tolerance_hz: float) -> tuple[bool, str]:
+        if not self.__is_finite_number(tolerance_hz) or tolerance_hz <= 0:
+            return False, "Chopper output tolerance must be finite and positive."
+        with self.__lock:
+            self.__frequency_tolerance_hz = float(tolerance_hz)
+            if not self.__chopper_is_at_target_locked():
+                self.__chopper_stable_since = None
+        return True, f"Chopper output tolerance set to {tolerance_hz:g} Hz."
+
+    def get_chopper_output_tolerance_hz(self) -> float:
+        with self.__lock:
+            return self.__frequency_tolerance_hz
+
+    def get_chopper_settled(self) -> bool:
+        with self.__lock:
+            return self.__chopper_is_settled_locked()
+
     def do_single_shot(self, shut_phase: float, open_phase: float, expose_time: float) -> tuple[bool, str]:
         if not self.__is_finite_number(expose_time) or float(expose_time) < 0:
             return False, "Exposure time must be finite and non-negative."
-        if not self.get_chopper_on():
-            return False, "Cannot do single shot while chopper is not at its target frequency."
-        if self.get_laser_warming_up():
-            return False, "Cannot do single shot while laser is warming up."
         ok, status = self.set_target_phase(open_phase)
         if not ok:
             return ok, status
         while abs(self.get_current_phase() - float(open_phase)) > 1e-2:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
             time.sleep(0.01)
-        time.sleep(float(expose_time))
+        deadline = self.__monotonic() + float(expose_time)
+        while self.__monotonic() < deadline:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
+            time.sleep(0.01)
         ok, status = self.set_target_phase(shut_phase)
         if not ok:
             return ok, status
         while abs(self.get_current_phase() - float(shut_phase)) > 1e-2:
+            if not self.get_laser_on():
+                return False, "Laser output stopped during exposure."
             time.sleep(0.01)
         return True, f"Single shot completed with expose time {float(expose_time):.3f} s."
 
@@ -320,11 +352,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
                 status = self.refresh_hardware_status()
                 now = self.__monotonic()
                 with self.__lock:
-                    if status.laser_on and not status.chopper_starting_up:
-                        self.__set_waveform_phase_locked(self.__current_phase)
                     dt = now - last_time
                     last_time = now
-                    if status.laser_on and not status.chopper_starting_up:
+                    if status.laser_on:
                         self.__advance_phase_locked(dt)
             except Exception as exc:
                 LOGGER.exception("Unexpected physical laser provider worker error: %s", exc)
@@ -333,10 +363,13 @@ class WFLaserSyncProvider(LaserSyncProvider):
         LOGGER.error("Physical laser provider daemon failed: %s", exc)
 
     def __advance_phase_locked(self, dt: float) -> None:
+        phase = self.__current_phase
         if self.__current_phase < self.__target_phase:
-            self.__current_phase = min(self.__target_phase, self.__current_phase + self.__skew_rate * dt)
+            phase = min(self.__target_phase, self.__current_phase + self.__skew_rate * dt)
         elif self.__current_phase > self.__target_phase:
-            self.__current_phase = max(self.__target_phase, self.__current_phase - self.__skew_rate * dt)
+            phase = max(self.__target_phase, self.__current_phase - self.__skew_rate * dt)
+        if self.__set_waveform_phase_locked(phase):
+            self.__current_phase = phase
 
     def __ensure_chopper_connection_locked(self, now: float) -> bool:
         if self.__port_is_open_locked():
@@ -358,8 +391,7 @@ class WFLaserSyncProvider(LaserSyncProvider):
             self.__port = None
             self.__set_chopper_error_locked(f"Chopper controller unavailable on {self.__chopper_port_name}: {exc}")
             return False
-        self.__frequency_needs_apply = self.__target_chopper_frequency_hz is not None
-        self.__clear_chopper_error_locked()
+        self.__last_chopper_poll = float("-inf")
         LOGGER.info("Connected to chopper controller on %s.", self.__chopper_port_name)
         return True
 
@@ -386,78 +418,108 @@ class WFLaserSyncProvider(LaserSyncProvider):
             waveform.write_termination = "\n"
             waveform.read_termination = "\n"
             self.__waveform = waveform
+            if self.__laser_on and not self.__desired_laser_on:
+                # A failed earlier command left output potentially enabled.
+                # Reconnection must disable it before phase motion can resume.
+                waveform.write("OUTPut OFF")
+                self.__laser_on = False
+                self.__laser_started_at = None
         except Exception as exc:
-            self.__waveform = None
-            self.__set_waveform_error_locked(f"Waveform generator unavailable at {self.__waveform_resource_name}: {exc}")
+            self.__mark_waveform_disconnected_locked(f"Waveform generator unavailable or reconnect shutdown failed at {self.__waveform_resource_name}: {exc}")
             return False
         self.__clear_waveform_error_locked()
         LOGGER.info("Connected to waveform generator at %s.", self.__waveform_resource_name)
         return True
 
-    def __apply_target_frequency_locked(self) -> bool:
-        if self.__target_chopper_frequency_hz is None:
+    def __poll_chopper_status_locked(self) -> bool:
+        # Publish a complete observation atomically, never a mixture of old and
+        # new fields. Opening a serial port is not evidence of device state.
+        values = {}
+        for command in ("enable?", "freq?", "blade?", "ref?", "output?", "refoutfreq?"):
+            response = self.__query_chopper_command_locked(command)
+            if response is None:
+                return False
+            try:
+                value = float(response)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("expected a finite non-negative number")
+                if command != "refoutfreq?" and not value.is_integer():
+                    raise ValueError("expected an integer")
+                values[command] = value
+            except ValueError as exc:
+                self.__mark_chopper_disconnected_locked(f"Invalid chopper {command} response {response!r}: {exc}")
+                return False
+        if values["enable?"] not in (0, 1) or values["freq?"] <= 0 or values["blade?"] not in range(15):
+            self.__mark_chopper_disconnected_locked("Invalid chopper enable, frequency, or blade readback.")
             return False
-        if not self.__send_chopper_command_locked(f"freq={self.__target_chopper_frequency_hz}"):
+        blade = int(values["blade?"])
+        reference = int(values["ref?"])
+        output = int(values["output?"])
+        max_reference = 3 if blade in (0, 6, 7) else 1
+        max_output = 4 if blade >= 10 else (2 if blade in (0, 6, 7) else 1)
+        if reference > max_reference or output > max_output:
+            self.__mark_chopper_disconnected_locked("Invalid chopper reference or output mode readback.")
             return False
-        self.__frequency_needs_apply = False
+        now = self.__monotonic()
+        was_fresh = self.__chopper_readback_is_fresh_locked()
+        previous_target = self.__target_chopper_frequency_hz
+        previous_mode = (self.__chopper_blade, self.__chopper_reference, self.__chopper_output)
+        enabled = bool(values["enable?"])
+        if enabled and self.__chopper_enabled is not True:
+            self.__chopper_started_at = now
+        elif not enabled:
+            self.__chopper_started_at = None
+        self.__chopper_enabled = enabled
+        self.__desired_chopper_on = enabled
+        self.__chopper_blade = blade
+        self.__chopper_reference = reference
+        self.__chopper_output = output
+        self.__target_chopper_frequency_hz = (
+            int(values["freq?"]) if self.__chopper_uses_internal_reference_locked() else None
+        )
+        # TARGET reference output is synthesized, not a speed observation.
+        self.__measured_chopper_frequency_hz = values["refoutfreq?"] if output != 0 else None
+        self.__last_chopper_poll = now
+        self.__last_good_chopper_poll = now
+        if (not was_fresh or previous_target != self.__target_chopper_frequency_hz
+                or previous_mode != (blade, reference, output)
+                or not self.__chopper_is_at_target_locked()):
+            self.__chopper_stable_since = None
+        if self.__chopper_is_at_target_locked() and self.__chopper_stable_since is None:
+            self.__chopper_stable_since = now
+        if output == 0:
+            self.__set_chopper_error_locked("Chopper reference output is TARGET; actual wheel frequency is unavailable.")
+        elif not self.__chopper_uses_internal_reference_locked():
+            self.__set_chopper_error_locked("Chopper uses an external reference; internal target is not the active speed target.")
+        elif not self.__chopper_target_comparison_supported_locked():
+            self.__set_chopper_error_locked("Chopper reference output mode does not support target comparison.")
+        else:
+            self.__clear_chopper_error_locked()
         return True
 
-    def __poll_chopper_frequency_locked(self, now: float) -> None:
-        self.__last_chopper_poll = now
-        response = self.__query_chopper_command_locked("refoutfreq?")
-        if response is None:
-            return
-        try:
-            frequency_hz = float(response)
-        except Exception as exc:
-            self.__mark_chopper_disconnected_locked(f"Invalid chopper frequency response: {exc}")
-            return
-        if not math.isfinite(frequency_hz) or frequency_hz < 0:
-            self.__set_chopper_error_locked(f"Invalid chopper frequency response: {response!r}")
-            self.__measured_chopper_frequency_hz = None
-            return
-        self.__measured_chopper_frequency_hz = frequency_hz
+    def __chopper_uses_internal_reference_locked(self) -> bool:
+        return self.__chopper_reference in ((0, 1) if self.__chopper_blade in (0, 6, 7) else (0,))
 
-    def __recover_chopper_if_needed_locked(self, now: float) -> None:
-        if not self.__desired_chopper_on or self.__chopper_is_at_target_locked() or self.__chopper_recovery_exhausted:
-            return
-        if now < self.__next_chopper_recovery_at:
-            return
-        self.__attempt_chopper_enable_locked(now)
+    def __chopper_target_comparison_supported_locked(self) -> bool:
+        return self.__chopper_output_to_reference_ratio_locked() is not None
 
-    def __attempt_chopper_enable_locked(self, now: float) -> tuple[bool, str]:
-        self.__discard_expired_attempts_locked(now)
-        if len(self.__chopper_attempts) >= self.__recovery_max_attempts:
-            self.__chopper_recovery_exhausted = True
-            self.__set_chopper_error_locked(
-                f"Automatic chopper recovery exhausted after {self.__recovery_max_attempts} attempts in "
-                f"{self.__recovery_window_seconds:.0f} seconds."
-            )
-            return False, self.__chopper_error
-        self.__chopper_attempts.append(now)
-        self.__next_chopper_recovery_at = now + self.__recovery_delay_seconds
-        if not self.__ensure_chopper_connection_locked(now):
-            return False, "Chopper controller is disconnected; retry remains pending."
-        if not self.__apply_target_frequency_locked():
-            return False, "Failed to apply chopper target frequency; retry remains pending."
-        if not self.__send_chopper_command_locked("enable=1"):
-            return False, "Failed to enable chopper; retry remains pending."
-        attempt_number = len(self.__chopper_attempts)
-        LOGGER.info(
-            "Requested chopper enable attempt %d of %d at %d Hz.",
-            attempt_number,
-            self.__recovery_max_attempts,
-            self.__target_chopper_frequency_hz,
-        )
-        return True, (
-            f"Chopper enable requested at {self.__target_chopper_frequency_hz} Hz "
-            f"(attempt {attempt_number} of {self.__recovery_max_attempts})."
-        )
-
-    def __discard_expired_attempts_locked(self, now: float) -> None:
-        threshold = now - self.__recovery_window_seconds
-        while self.__chopper_attempts and self.__chopper_attempts[0] < threshold:
-            self.__chopper_attempts.popleft()
+    def __chopper_output_to_reference_ratio_locked(self) -> float | None:
+        # MC2000B manual TTN102010-D02, sections 5.3/5.4, 6.5 and 8.1-8.4:
+        # freq? is the internal reference; refoutfreq? is the selected output.
+        # High-precision blades normally lock the outer slots and output INNER.
+        # Convert the expected target to the selected output ring. Readiness
+        # tolerance and laser timing use the measured REF OUT frequency.
+        # TARGET is synthesized and never proves wheel motion.
+        if not self.__chopper_uses_internal_reference_locked():
+            return None
+        if self.__chopper_blade in (0, 6, 7):
+            if self.__chopper_output not in (1, 2):
+                return None
+            inner_slots = 10 if self.__chopper_blade == 6 else 2
+            reference_slots = 100 if self.__chopper_reference == 0 else inner_slots
+            output_slots = 100 if self.__chopper_output == 1 else inner_slots
+            return reference_slots / output_slots
+        return 1.0 if self.__chopper_output == 1 else None
 
     def __send_chopper_command_locked(self, command: str) -> bool:
         now = self.__monotonic()
@@ -492,29 +554,43 @@ class WFLaserSyncProvider(LaserSyncProvider):
             flush()
 
     def __read_chopper_response_locked(self, command: str, *, expect_value: bool) -> str:
-        for _ in range(CHOPPER_RESPONSE_LINE_LIMIT):
-            response = self.__normalize_chopper_response(self.__read_chopper_line_locked())
-            if not response:
+        # The command echo only acknowledges received bytes. The terminating
+        # prompt marks the end of the response, including any rejection message.
+        # Read through it so a delayed error cannot be discarded by the next
+        # command's input-buffer reset. Chunks may end in the middle of a line.
+        response = bytearray()
+        prompt_only = False
+        deadline = time.monotonic() + CHOPPER_RESPONSE_TIMEOUT_SECONDS
+        for _ in range(CHOPPER_RESPONSE_BYTE_LIMIT):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("controller response deadline exceeded")
+            chunk = self.__port.read_until(b">")
+            if not chunk:
+                if prompt_only and not expect_value:
+                    return ""
+                raise TimeoutError("controller response did not end with a prompt")
+            response.extend(chunk)
+            if len(response) > CHOPPER_RESPONSE_BYTE_LIMIT:
+                raise ValueError("controller response exceeded byte limit")
+            if b">" not in chunk:
                 continue
-            if response.casefold() == command.casefold():
-                if expect_value:
-                    continue
-                return response
-            return response
-        raise TimeoutError("controller response contained no value")
-
-    def __read_chopper_line_locked(self) -> str:
-        response = self.__port.read_until(b"\r")
-        if not response:
-            raise TimeoutError("controller did not respond")
-        return response.decode("utf-8").strip()
-
-    @staticmethod
-    def __normalize_chopper_response(response: str) -> str:
-        normalized = response.strip()
-        while normalized.startswith(">"):
-            normalized = normalized[1:].lstrip()
-        return normalized
+            decoded = response.decode("ascii").strip()
+            lines = [line.strip() for line in re.split(r"[\r\n>]", decoded) if line.strip()]
+            echoed = any(line.casefold() == command.casefold() for line in lines)
+            lines = [line for line in lines if line.casefold() != command.casefold()]
+            if not lines and (expect_value or not echoed):
+                # An initial prompt can precede an echoed command. Continue to
+                # its terminating prompt; never treat the echo as a value.
+                prompt_only = not echoed
+                continue
+            if expect_value:
+                if len(lines) != 1:
+                    raise ValueError(f"ambiguous controller response: {lines!r}")
+                return lines[0]
+            if lines:
+                raise ValueError(f"controller rejected command: {'; '.join(lines)}")
+            return ""
+        raise TimeoutError("controller response exceeded chunk limit")
 
     def __set_waveform_phase_locked(self, phase: float) -> bool:
         if self.__waveform is None:
@@ -524,51 +600,85 @@ class WFLaserSyncProvider(LaserSyncProvider):
             return True
         except Exception as exc:
             self.__mark_waveform_disconnected_locked(f"Waveform generator phase command failed: {exc}")
-            self.__laser_on = False
             self.__desired_laser_on = False
-            self.__laser_started_at = None
             return False
 
-    def __disable_laser_for_chopper_fault_locked(self) -> None:
-        message = "Chopper left its target frequency while laser was enabled; laser disabled."
-        if self.__waveform is not None:
-            try:
-                self.__waveform.write("OUTPut OFF")
-            except Exception as exc:
-                self.__mark_waveform_disconnected_locked(f"Waveform generator safety shutdown failed: {exc}")
-        self.__desired_laser_on = False
-        self.__laser_on = False
-        self.__laser_started_at = None
-        self.__set_chopper_error_locked(message, log_level=logging.ERROR)
 
     def __chopper_is_at_target_locked(self) -> bool:
+        expected_output = self.__expected_output_frequency_locked()
         return (
-            self.__desired_chopper_on
-            and self.__port_is_open_locked()
-            and self.__target_chopper_frequency_hz is not None
+            self.__chopper_readback_is_fresh_locked()
+            and self.__chopper_enabled is True
+            and expected_output is not None
             and self.__measured_chopper_frequency_hz is not None
-            and abs(self.__measured_chopper_frequency_hz - self.__target_chopper_frequency_hz)
+            and self.__measured_chopper_frequency_hz > 0
+            and abs(self.__measured_chopper_frequency_hz - expected_output)
             <= self.__frequency_tolerance_hz
         )
 
+    def __expected_output_frequency_locked(self) -> float | None:
+        ratio = self.__chopper_output_to_reference_ratio_locked()
+        if ratio is None or self.__target_chopper_frequency_hz is None:
+            return None
+        return self.__target_chopper_frequency_hz / ratio
+
+    def __chopper_readback_is_fresh_locked(self) -> bool:
+        return (
+            self.__port_is_open_locked()
+            and self.__monotonic() - self.__last_good_chopper_poll <= 2 * self.__status_poll_interval_seconds
+        )
+
+    def __chopper_is_settled_locked(self) -> bool:
+        if not self.__chopper_is_at_target_locked():
+            self.__chopper_stable_since = None
+            return False
+        return (self.__chopper_stable_since is not None
+                and self.__monotonic() - self.__chopper_stable_since >= self.__chopper_settling_time)
+
+    def __chopper_is_starting_locked(self) -> bool:
+        return (
+            self.__chopper_readback_is_fresh_locked()
+            and self.__chopper_enabled is True
+            and self.__chopper_target_comparison_supported_locked()
+            and not self.__chopper_is_at_target_locked()
+            and self.__chopper_started_at is not None
+            and self.__monotonic() - self.__chopper_started_at < self.__chopper_startup_time
+        )
+
     def __status_locked(self) -> LaserSyncProviderStatus:
-        measured_frequency_hz = self.__measured_chopper_frequency_hz
+        fresh = self.__chopper_readback_is_fresh_locked()
+        measured_frequency_hz = self.__measured_chopper_frequency_hz if fresh else None
         chopper_spinning = measured_frequency_hz is not None and measured_frequency_hz > 0
-        chopper_on = self.__chopper_is_at_target_locked()
+        enabled = self.__chopper_enabled if fresh else None
+        at_target = self.__chopper_is_at_target_locked() if fresh and self.__chopper_target_comparison_supported_locked() else None
+        error = self.__chopper_error
+        settled = self.__chopper_is_settled_locked()
+        remaining = (max(0.0, self.__chopper_settling_time - (self.__monotonic() - self.__chopper_stable_since))
+                     if self.__chopper_stable_since is not None else None)
+        if not fresh and error is None:
+            error = "Chopper controller readback is unavailable or stale."
         return LaserSyncProviderStatus(
             desired_laser_on=self.__desired_laser_on,
             laser_on=self.__laser_on,
             desired_chopper_on=self.__desired_chopper_on,
-            chopper_on=chopper_on,
-            chopper_starting_up=self.__desired_chopper_on and not chopper_on and not self.__chopper_recovery_exhausted,
+            chopper_on=enabled is True,
+            chopper_starting_up=self.__chopper_is_starting_locked(),
             chopper_spinning=chopper_spinning,
-            target_chopper_frequency_hz=self.__target_chopper_frequency_hz,
+            target_chopper_frequency_hz=self.__target_chopper_frequency_hz if fresh else None,
             measured_chopper_frequency_hz=measured_frequency_hz,
-            chopper_connected=self.__port_is_open_locked(),
+            chopper_connected=fresh,
             waveform_connected=self.__waveform is not None,
             chopper_recovery_exhausted=self.__chopper_recovery_exhausted,
-            chopper_error=self.__chopper_error,
+            chopper_error=error,
             waveform_error=self.__waveform_error,
+            chopper_enabled=enabled,
+            chopper_at_target=at_target,
+            frequency_tolerance_hz=self.__frequency_tolerance_hz,
+            expected_output_frequency_hz=self.__expected_output_frequency_locked() if fresh else None,
+            output_frequency_tolerance_hz=self.__frequency_tolerance_hz,
+            requested_chopper_frequency_hz=self.__requested_chopper_frequency_hz,
+            chopper_settled=settled,
+            chopper_settling_remaining=remaining,
         )
 
     def __port_is_open_locked(self) -> bool:
@@ -578,6 +688,11 @@ class WFLaserSyncProvider(LaserSyncProvider):
         port = self.__port
         self.__port = None
         self.__measured_chopper_frequency_hz = None
+        self.__target_chopper_frequency_hz = None
+        self.__chopper_enabled = None
+        self.__chopper_started_at = None
+        self.__chopper_stable_since = None
+        self.__last_good_chopper_poll = float("-inf")
         if port is not None:
             try:
                 port.close()
@@ -588,9 +703,9 @@ class WFLaserSyncProvider(LaserSyncProvider):
     def __mark_waveform_disconnected_locked(self, message: str, *, log_level: int = logging.WARNING) -> None:
         waveform = self.__waveform
         self.__waveform = None
-        self.__laser_on = False
+        # Communication loss does not establish that the output has disabled.
+        # Keep the last accepted state, qualified by waveform_connected=False.
         self.__desired_laser_on = False
-        self.__laser_started_at = None
         if waveform is not None:
             try:
                 waveform.close()

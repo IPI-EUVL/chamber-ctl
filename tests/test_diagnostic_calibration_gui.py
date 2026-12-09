@@ -55,7 +55,7 @@ def gui():
     for name in (
         "start_button", "one_shot_button", "flush_button", "stop_button", "calibration_combo",
         "calibration_refresh_button", "laser_toggle", "chopper_toggle", "pll_toggle",
-        "restore_button", "authorize_recovery_button", "recover_orphan_button", "open_cadence_button",
+        "restore_button", "recover_orphan_button", "open_cadence_button",
     ):
         setattr(panel, "_AcquisitionGUI__" + name, _Widget())
     return panel

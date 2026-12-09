@@ -60,6 +60,42 @@ class BatchDecisionKind(str, Enum):
     COMPLETE = "complete"
 
 
+class BatchDecisionReasonCode(str, Enum):
+    ATTEMPT_INVALID = "attempt_invalid"
+    MULTIPLE_ACTIVE_RUNS = "multiple_active_runs"
+    HISTORY_LOAD_FAILED = "history_load_failed"
+    CONTROLLER_SNAPSHOT_FAILED = "controller_snapshot_failed"
+    CONTROLLER_UNAVAILABLE = "controller_unavailable"
+    CONTROLLER_BUSY = "controller_busy"
+    RUN_ACTIVE = "run_active"
+    RUN_NOT_CURRENT = "run_not_current"
+    FINALIZATION_PENDING = "finalization_pending"
+    TERMINAL_STATUS_UNKNOWN = "terminal_status_unknown"
+    METRIC_REPAIR_REQUIRED = "metric_repair_required"
+    METRIC_REPAIR_EXHAUSTED = "metric_repair_exhausted"
+    METRICS_INVALID = "metrics_invalid"
+    DOSE_BELOW_MINIMUM = "dose_below_minimum"
+    RUNTIME_BELOW_MINIMUM = "runtime_below_minimum"
+    RUN_ABORTED = "run_aborted"
+    TARGET_NOT_REACHED = "target_not_reached"
+    MANUALLY_PAUSED = "manually_paused"
+    PLAN_COMPLETE = "plan_complete"
+    START_REMAINDER = "start_remainder"
+    PLANNER_ERROR_LATCHED = "planner_error_latched"
+    SOURCE_ERROR_LATCHED = "source_error_latched"
+
+
+class BatchBlockingComponent(str, Enum):
+    BATCH_HISTORY = "batch_history"
+    EXPOSURE_CONTROLLER = "exposure_controller"
+    ACTIVE_RUN = "active_run"
+    RUN_FINALIZATION = "run_finalization"
+    METRIC_REPAIR = "metric_repair"
+    RUN_VALIDATION = "run_validation"
+    OPERATOR = "operator"
+    BATCH_PLANNER = "batch_planner"
+
+
 @dataclass(frozen=True)
 class ExposureTemplate:
     name: str
@@ -578,6 +614,8 @@ class SampleProgress:
 class BatchDecision:
     kind: BatchDecisionKind
     message: str
+    reason_code: BatchDecisionReasonCode
+    blocking_component: BatchBlockingComponent | None = None
     run_uuid: uuid.UUID | None = None
     sample: int | None = None
     settings: ExposureSettings | None = None
@@ -601,12 +639,16 @@ def _decision(
     attempt: ExposureAttempt | None = None,
     sample: int | None = None,
     settings: ExposureSettings | None = None,
+    reason_code: BatchDecisionReasonCode,
+    blocking_component: BatchBlockingComponent | None = None,
 ) -> BatchAssessment:
     return BatchAssessment(
         progress=progress,
         decision=BatchDecision(
             kind=kind,
             message=message,
+            reason_code=reason_code,
+            blocking_component=blocking_component,
             run_uuid=attempt.run_uuid if attempt is not None else None,
             sample=attempt.sample if attempt is not None else sample,
             settings=settings,
@@ -696,7 +738,14 @@ def assess_batch(
     for attempt in ordered:
         error = _attempt_error(attempt, planned_samples)
         if error is not None:
-            return _decision(empty_progress, BatchDecisionKind.PAUSE_ERROR, error, attempt=attempt)
+            return _decision(
+                empty_progress,
+                BatchDecisionKind.PAUSE_ERROR,
+                error,
+                attempt=attempt,
+                reason_code=BatchDecisionReasonCode.ATTEMPT_INVALID,
+                blocking_component=BatchBlockingComponent.RUN_VALIDATION,
+            )
 
     active = [attempt for attempt in ordered if attempt.status is None]
     terminal = [attempt for attempt in ordered if attempt.status is not None]
@@ -707,6 +756,8 @@ def assess_batch(
             BatchDecisionKind.PAUSE_ERROR,
             "More than one matching batch run is unterminated.",
             attempt=active[-1],
+            reason_code=BatchDecisionReasonCode.MULTIPLE_ACTIVE_RUNS,
+            blocking_component=BatchBlockingComponent.ACTIVE_RUN,
         )
     if active:
         attempt = active[0]
@@ -716,6 +767,8 @@ def assess_batch(
                 BatchDecisionKind.WAIT_CONTROLLER,
                 controller.error or "Waiting for exposure-controller state.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.CONTROLLER_UNAVAILABLE,
+                blocking_component=BatchBlockingComponent.EXPOSURE_CONTROLLER,
             )
         if not controller.idle and controller.current_run_uuid == attempt.run_uuid:
             return _decision(
@@ -723,12 +776,16 @@ def assess_batch(
                 BatchDecisionKind.WAIT_ACTIVE,
                 f"Batch run {attempt.run_uuid} is still active.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.RUN_ACTIVE,
+                blocking_component=BatchBlockingComponent.ACTIVE_RUN,
             )
         return _decision(
             terminal_progress,
             BatchDecisionKind.PAUSE_ERROR,
             f"Batch run {attempt.run_uuid} is unterminated but is not the current controller run.",
             attempt=attempt,
+            reason_code=BatchDecisionReasonCode.RUN_NOT_CURRENT,
+            blocking_component=BatchBlockingComponent.ACTIVE_RUN,
         )
 
     finalizing = [
@@ -744,6 +801,8 @@ def assess_batch(
             BatchDecisionKind.WAIT_FINALIZATION,
             f"Waiting {remaining:.1f}s for run {attempt.run_uuid} data finalization.",
             attempt=attempt,
+            reason_code=BatchDecisionReasonCode.FINALIZATION_PENDING,
+            blocking_component=BatchBlockingComponent.RUN_FINALIZATION,
         )
 
     for attempt in terminal:
@@ -754,6 +813,8 @@ def assess_batch(
                 BatchDecisionKind.PAUSE_ERROR,
                 f"Run {attempt.run_uuid} has unknown terminal status {attempt.status!r}.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.TERMINAL_STATUS_UNKNOWN,
+                blocking_component=BatchBlockingComponent.RUN_VALIDATION,
             )
 
     for attempt in terminal:
@@ -764,12 +825,16 @@ def assess_batch(
                     BatchDecisionKind.PAUSE_ERROR,
                     f"Metric repair for run {attempt.run_uuid} exhausted its retry limit.",
                     attempt=attempt,
+                    reason_code=BatchDecisionReasonCode.METRIC_REPAIR_EXHAUSTED,
+                    blocking_component=BatchBlockingComponent.METRIC_REPAIR,
                 )
             return _decision(
                 empty_progress,
                 BatchDecisionKind.REPAIR_METRICS,
                 f"Run {attempt.run_uuid} needs dose and runtime recalculation.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.METRIC_REPAIR_REQUIRED,
+                blocking_component=BatchBlockingComponent.METRIC_REPAIR,
             )
 
     for attempt in terminal:
@@ -779,6 +844,8 @@ def assess_batch(
                 BatchDecisionKind.PAUSE_ERROR,
                 f"Run {attempt.run_uuid} has non-finite dose or runtime.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.METRICS_INVALID,
+                blocking_component=BatchBlockingComponent.RUN_VALIDATION,
             )
         if float(attempt.dose) < config.minimum_dose:
             return _decision(
@@ -786,6 +853,8 @@ def assess_batch(
                 BatchDecisionKind.PAUSE_ERROR,
                 f"Run {attempt.run_uuid} dose {attempt.dose} is below {config.minimum_dose} mJ/cm2.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.DOSE_BELOW_MINIMUM,
+                blocking_component=BatchBlockingComponent.RUN_VALIDATION,
             )
         if float(attempt.runtime) < config.minimum_runtime:
             return _decision(
@@ -793,6 +862,8 @@ def assess_batch(
                 BatchDecisionKind.PAUSE_ERROR,
                 f"Run {attempt.run_uuid} runtime {attempt.runtime} is below {config.minimum_runtime}s.",
                 attempt=attempt,
+                reason_code=BatchDecisionReasonCode.RUNTIME_BELOW_MINIMUM,
+                blocking_component=BatchBlockingComponent.RUN_VALIDATION,
             )
 
     progress = _progress_for(plan, terminal, config)
@@ -812,6 +883,8 @@ def assess_batch(
             BatchDecisionKind.PAUSE_FAILURE,
             f"Run {attempt.run_uuid} ended ABORTED: {attempt.end_reason or 'no reason recorded'}",
             attempt=attempt,
+            reason_code=BatchDecisionReasonCode.RUN_ABORTED,
+            blocking_component=BatchBlockingComponent.OPERATOR,
         )
 
     first_incomplete = next(
@@ -830,25 +903,42 @@ def assess_batch(
                 BatchDecisionKind.PAUSE_FAILURE,
                 f"Sample {first_incomplete.sample + 1} remains below its plan target after run {latest.run_uuid}.",
                 attempt=latest,
+                reason_code=BatchDecisionReasonCode.TARGET_NOT_REACHED,
+                blocking_component=BatchBlockingComponent.OPERATOR,
             )
 
     if manually_paused:
-        return _decision(progress, BatchDecisionKind.PAUSED, "Batch is manually paused.")
+        return _decision(
+            progress,
+            BatchDecisionKind.PAUSED,
+            "Batch is manually paused.",
+            reason_code=BatchDecisionReasonCode.MANUALLY_PAUSED,
+            blocking_component=BatchBlockingComponent.OPERATOR,
+        )
 
     if first_incomplete is None:
-        return _decision(progress, BatchDecisionKind.COMPLETE, "Every sample met or overshot its plan target.")
+        return _decision(
+            progress,
+            BatchDecisionKind.COMPLETE,
+            "Every sample met or overshot its plan target.",
+            reason_code=BatchDecisionReasonCode.PLAN_COMPLETE,
+        )
 
     if not controller.available:
         return _decision(
             progress,
             BatchDecisionKind.WAIT_CONTROLLER,
             controller.error or "Waiting for exposure-controller state.",
+            reason_code=BatchDecisionReasonCode.CONTROLLER_UNAVAILABLE,
+            blocking_component=BatchBlockingComponent.EXPOSURE_CONTROLLER,
         )
     if not controller.idle or controller.current_run_uuid is not None:
         return _decision(
             progress,
             BatchDecisionKind.WAIT_CONTROLLER,
             "Exposure controller is busy.",
+            reason_code=BatchDecisionReasonCode.CONTROLLER_BUSY,
+            blocking_component=BatchBlockingComponent.EXPOSURE_CONTROLLER,
         )
 
     entry = next(entry for entry in plan.entries if entry.sample == first_incomplete.sample)
@@ -859,6 +949,7 @@ def assess_batch(
         f"Sample {entry.sample + 1} needs {first_incomplete.remainder:.6g} {entry.mode.value}.",
         sample=entry.sample,
         settings=settings,
+        reason_code=BatchDecisionReasonCode.START_REMAINDER,
     )
 
 
@@ -1230,12 +1321,12 @@ class DdsControllerStateSource:
     def acquire_automation(self, owner_name: str) -> str:
         with self._lock:
             event = self._acquire_automation_event
-        return self._call_controller_event(event, owner_name.encode("utf-8"), 10.0)
+        return self._call_controller_event(event, owner_name.encode("utf-8"), 30.0)
 
     def release_automation(self) -> str:
         with self._lock:
             event = self._release_automation_event
-        return self._call_controller_event(event, bytes(), 10.0)
+        return self._call_controller_event(event, bytes(), 60.0)
 
     def start_exposure(
         self,
@@ -1321,6 +1412,8 @@ def _assessment_fingerprint(assessment: BatchAssessment) -> tuple:
     )
     return (
         decision.kind,
+        decision.reason_code,
+        decision.blocking_component,
         decision.message,
         decision.run_uuid,
         decision.sample,
@@ -1331,7 +1424,11 @@ def _assessment_fingerprint(assessment: BatchAssessment) -> tuple:
 
 def format_assessment(batch_uuid: uuid.UUID, assessment: BatchAssessment) -> str:
     decision = assessment.decision
-    lines = [f"Batch {batch_uuid}: {decision.kind.value}: {decision.message}"]
+    component = "none" if decision.blocking_component is None else decision.blocking_component.value
+    lines = [
+        f"Batch {batch_uuid}: {decision.kind.value}: {decision.message}",
+        f"  reason={decision.reason_code.value}, blocking_component={component}",
+    ]
     for item in assessment.progress:
         unit = "mJ/cm2" if item.mode is TargetMode.DOSE else "s"
         discrepancy = ""
@@ -1357,6 +1454,7 @@ class BatchCoordinator:
         *,
         config: BatchCoordinatorConfig = BatchCoordinatorConfig(),
         output: Callable[[str], None] = print,
+        action_output: Callable[[str, str, dict[str, Any]], None] | None = None,
         wall_clock: Callable[[], float] = time.time,
         acknowledged_runs: Iterable[uuid.UUID] = (),
         manually_paused: bool = False,
@@ -1368,6 +1466,7 @@ class BatchCoordinator:
         self.controller = controller
         self.config = config
         self._output = output
+        self._action_output = action_output
         self._wall_clock = wall_clock
         self._owns_sources = owns_sources
         self._lock = threading.RLock()
@@ -1380,8 +1479,10 @@ class BatchCoordinator:
         self._source_failures = 0
         self._source_error_paused = False
         self._source_error_message = ""
+        self._source_error_component: BatchBlockingComponent | None = None
         self._logic_error_paused = False
         self._logic_error_message = ""
+        self._logic_error_component: BatchBlockingComponent | None = None
         self._last_assessment: BatchAssessment | None = None
         self._last_fingerprint: tuple | None = None
 
@@ -1409,7 +1510,13 @@ class BatchCoordinator:
             self._last_assessment = None
             self._last_fingerprint = None
 
-    def _source_failure_assessment(self, message: str) -> BatchAssessment:
+    def _source_failure_assessment(
+        self,
+        message: str,
+        *,
+        reason_code: BatchDecisionReasonCode,
+        blocking_component: BatchBlockingComponent,
+    ) -> BatchAssessment:
         progress = self._last_assessment.progress if self._last_assessment is not None else _progress_for(
             self.plan,
             (),
@@ -1424,7 +1531,30 @@ class BatchCoordinator:
             progress,
             kind,
             f"Source refresh failed ({self._source_failures}/{self.config.source_failure_limit}): {message}",
+            reason_code=reason_code,
+            blocking_component=blocking_component,
         )
+
+    def _record_source_failure(
+        self,
+        exc: Exception,
+        *,
+        reason_code: BatchDecisionReasonCode,
+        blocking_component: BatchBlockingComponent,
+    ) -> BatchAssessment:
+        self._source_failures += 1
+        detail = f"{type(exc).__name__}: {exc}"
+        if self._source_failures >= self.config.source_failure_limit:
+            self._source_error_paused = True
+            self._source_error_message = detail
+            self._source_error_component = blocking_component
+        assessment = self._source_failure_assessment(
+            detail,
+            reason_code=reason_code,
+            blocking_component=blocking_component,
+        )
+        self._publish(assessment)
+        return assessment
 
     def _publish(self, assessment: BatchAssessment, *, force: bool = False) -> None:
         fingerprint = _assessment_fingerprint(assessment)
@@ -1433,21 +1563,44 @@ class BatchCoordinator:
             self._last_fingerprint = fingerprint
             self._output(format_assessment(self.batch_uuid, assessment))
 
+    def _record_action(self, action: str, stage: str, **details: Any) -> None:
+        if self._action_output is None:
+            return
+        try:
+            self._action_output(action, stage, details)
+        except Exception as exc:
+            try:
+                self._output(
+                    f"Batch {self.batch_uuid}: action telemetry failed for {action} {stage}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            except Exception:
+                pass
+
     def poll_once(self) -> BatchAssessment:
         with self._lock:
             try:
                 attempts = self.history.load_attempts(self.batch_uuid)
-                controller = self.controller.snapshot()
-                if not controller.available:
-                    raise RuntimeError(controller.error or "Exposure-controller state is unavailable.")
             except Exception as exc:
-                self._source_failures += 1
-                if self._source_failures >= self.config.source_failure_limit:
-                    self._source_error_paused = True
-                    self._source_error_message = f"{type(exc).__name__}: {exc}"
-                assessment = self._source_failure_assessment(f"{type(exc).__name__}: {exc}")
-                self._publish(assessment)
-                return assessment
+                return self._record_source_failure(
+                    exc,
+                    reason_code=BatchDecisionReasonCode.HISTORY_LOAD_FAILED,
+                    blocking_component=BatchBlockingComponent.BATCH_HISTORY,
+                )
+            try:
+                controller = self.controller.snapshot()
+            except Exception as exc:
+                return self._record_source_failure(
+                    exc,
+                    reason_code=BatchDecisionReasonCode.CONTROLLER_SNAPSHOT_FAILED,
+                    blocking_component=BatchBlockingComponent.EXPOSURE_CONTROLLER,
+                )
+            if not controller.available:
+                return self._record_source_failure(
+                    RuntimeError(controller.error or "Exposure-controller state is unavailable."),
+                    reason_code=BatchDecisionReasonCode.CONTROLLER_UNAVAILABLE,
+                    blocking_component=BatchBlockingComponent.EXPOSURE_CONTROLLER,
+                )
 
             self._source_failures = 0
             repaired_this_poll: set[uuid.UUID] = set()
@@ -1471,8 +1624,25 @@ class BatchCoordinator:
                 repaired_this_poll.add(run_uuid)
                 self._repair_attempts[run_uuid] = self._repair_attempts.get(run_uuid, 0) + 1
                 attempt_number = self._repair_attempts[run_uuid]
+                self._record_action(
+                    "metric.repair",
+                    "start",
+                    run_uuid=str(run_uuid),
+                    attempt=attempt_number,
+                    attempt_limit=self.config.repair_attempt_limit,
+                )
                 try:
                     dose, runtime = self.history.repair_metrics(run_uuid)
+                    self._record_action(
+                        "metric.repair",
+                        "result",
+                        run_uuid=str(run_uuid),
+                        attempt=attempt_number,
+                        attempt_limit=self.config.repair_attempt_limit,
+                        ok=True,
+                        dose=dose,
+                        runtime=runtime,
+                    )
                     self._output(
                         f"Batch {self.batch_uuid}: repaired run {run_uuid} "
                         f"(attempt {attempt_number}/{self.config.repair_attempt_limit}): "
@@ -1486,6 +1656,15 @@ class BatchCoordinator:
                     if repaired_attempt is not None and not _metrics_need_repair(repaired_attempt):
                         self._repair_attempts.pop(run_uuid, None)
                 except Exception as exc:
+                    self._record_action(
+                        "metric.repair",
+                        "result",
+                        run_uuid=str(run_uuid),
+                        attempt=attempt_number,
+                        attempt_limit=self.config.repair_attempt_limit,
+                        ok=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
                     self._output(
                         f"Batch {self.batch_uuid}: repair run {run_uuid} failed "
                         f"({attempt_number}/{self.config.repair_attempt_limit}): {type(exc).__name__}: {exc}"
@@ -1507,6 +1686,7 @@ class BatchCoordinator:
             if assessment.decision.kind is BatchDecisionKind.PAUSE_ERROR:
                 self._logic_error_paused = True
                 self._logic_error_message = assessment.decision.message
+                self._logic_error_component = assessment.decision.blocking_component
             elif self._logic_error_paused and assessment.decision.kind in (
                 BatchDecisionKind.PAUSED,
                 BatchDecisionKind.START_REMAINDER,
@@ -1516,6 +1696,8 @@ class BatchCoordinator:
                     assessment.progress,
                     BatchDecisionKind.PAUSE_ERROR,
                     f"Planner error remains paused until resume: {self._logic_error_message}",
+                    reason_code=BatchDecisionReasonCode.PLANNER_ERROR_LATCHED,
+                    blocking_component=self._logic_error_component or BatchBlockingComponent.BATCH_PLANNER,
                 )
             if self._source_error_paused and assessment.decision.kind in (
                 BatchDecisionKind.PAUSED,
@@ -1526,6 +1708,8 @@ class BatchCoordinator:
                     assessment.progress,
                     BatchDecisionKind.PAUSE_ERROR,
                     f"Source error remains paused until resume: {self._source_error_message}",
+                    reason_code=BatchDecisionReasonCode.SOURCE_ERROR_LATCHED,
+                    blocking_component=self._source_error_component,
                 )
             self._publish(assessment)
             return assessment
@@ -1543,8 +1727,10 @@ class BatchCoordinator:
             self._manual_pause = False
             self._source_error_paused = False
             self._source_error_message = ""
+            self._source_error_component = None
             self._logic_error_paused = False
             self._logic_error_message = ""
+            self._logic_error_component = None
             self._source_failures = 0
             self._repair_attempts.clear()
             self._blocked_repair_runs.clear()

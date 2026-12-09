@@ -5,6 +5,7 @@ from tkinter import ttk
 from tkinter import messagebox
 import math
 import pickle
+import time
 import uuid
 import segment_bytes
 from collections.abc import Callable, Iterable
@@ -19,6 +20,7 @@ from chamber_ctl import ECS_IP
 from chamber_ctl.data.calibration import (
     CalibrationRepository,
     SourceCalibrationBinding,
+    SourceConfiguration,
     SourceKey,
     source_configuration_run_tags,
 )
@@ -39,6 +41,14 @@ from euv_acquisition.source_identity import RED_PITAYA_SOURCE_ID, RED_PITAYA_SOU
 import chamber_ctl.subsystems.sample_motion as stage_client
 
 
+def exposure_configuration_state(experiment_uuid, automation_owner: str | None) -> str:
+    if experiment_uuid is not None:
+        return f"Exposure active | Run UUID: {experiment_uuid}"
+    if automation_owner is not None:
+        return f"No exposure running | Automation: {automation_owner}"
+    return "No exposure running | Settings editable"
+
+
 class ExposureControllerGUI():
     LIVE_STATUS_UPDATE_MS = 100
 
@@ -47,11 +57,22 @@ class ExposureControllerGUI():
         root,
         own_window: bool = True,
         source_options_provider: Callable[[], Iterable[SourceKey]] | None = None,
+        configuration_root=None,
     ):
         self.__own_window = own_window
         self.__exp_itf = ExperimentInterface("exposure", UUID_EXPOSURE_CONTROLLER, exp_settings_type=ExposureSettings)
-        self.__exp_ctl = ExperimentControllerGUI(root, self.__exp_itf, own_window=own_window)
         self.__root = root
+        if configuration_root is None:
+            workspace = ttk.Notebook(root)
+            workspace.pack(fill=tk.BOTH, expand=True)
+            self.__live_root = ttk.Frame(workspace)
+            self.__configuration_root = ttk.Frame(workspace)
+            workspace.add(self.__live_root, text="Exposure")
+            workspace.add(self.__configuration_root, text="Configure & Queue")
+        else:
+            self.__live_root = root
+            self.__configuration_root = configuration_root
+        self.__exp_ctl = ExperimentControllerGUI(self.__live_root, self.__exp_itf, own_window=own_window)
         self.__source_options_provider = source_options_provider
 
         self.__samples = build_sample_data()
@@ -66,7 +87,13 @@ class ExposureControllerGUI():
         self.__source_calibration_options = {}
         self.__source_calibrations: tuple[SourceCalibrationBinding, ...] = ()
         self.__primary_source: SourceKey | None = None
+        self.__applied_source_configuration: SourceConfiguration | None = None
+        self.__pending_legacy_calibration = None
+        self.__initial_read_handles = {}
+        self.__initial_settings_loaded = False
+        self.__initial_queue_loaded = False
         self.__source_calibration_text = tk.StringVar(value="None")
+        self.__exp_itf.set_start_validator(self.__validate_start)
 
         self.__reload_presets()
 
@@ -97,6 +124,7 @@ class ExposureControllerGUI():
         self.__settings_locked = False
         self.__settings_lock_reason = ""
         self.__automation_lock_text = tk.StringVar(value="Settings are editable.")
+        self.__configuration_state_text = tk.StringVar(value="No exposure running | Settings editable")
 
         c_uuid = uuid.uuid4()
         s_uuid = uuid.uuid4()
@@ -224,9 +252,6 @@ class ExposureControllerGUI():
             source_calibration_summary(selected.calibrations, selected.primary_source)
         )
         self.__refresh_observer_live_sources()
-        self.__exp_itf.set_run_tags(
-            source_configuration_run_tags(selected.calibrations, selected.primary_source)
-        )
 
     def __available_sources(self) -> tuple[SourceKey, ...]:
         sources = {SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)}
@@ -301,8 +326,8 @@ class ExposureControllerGUI():
             subsystem.KVDescriptor(types.VectorTypeSpecifier(types.ByteTypeSpecifier(), 2), b"status", True, True, False),
         )
 
-        self.__refresh_observer_live_sources()
-        self.__refresh_queue_from_remote(update_status=False)
+        # This callback runs on DDS's receive thread. Startup reads and widget
+        # updates are polled by Tk so their replies can be received immediately.
 
     def __live_source_keys(self) -> tuple[SourceKey, ...]:
         sources = {binding.source_key for binding in self.__source_calibrations}
@@ -332,6 +357,7 @@ class ExposureControllerGUI():
             )
         except ValueError:
             return SourceKey(RED_PITAYA_SOURCE_KIND, RED_PITAYA_SOURCE_ID)
+
 
     def __refresh_observer_live_sources(self) -> None:
         handle = getattr(self, "_ExposureControllerGUI__subsystem", None)
@@ -416,6 +442,28 @@ class ExposureControllerGUI():
         return "Active"
 
     @staticmethod
+    def __format_chopper_status(status) -> str:
+        if getattr(status, "chopper_connected", None) is False:
+            return "Unknown (disconnected)"
+        enabled = getattr(status, "chopper_enabled", None)
+        if enabled is None:
+            enabled = status.chopper_on
+        if not enabled:
+            return "Stopping" if getattr(status, "chopper_spinning", None) else "Inactive"
+        if status.chopper_starting_up:
+            return "Starting Up"
+        at_target = getattr(status, "chopper_at_target", None)
+        if at_target is None and getattr(status, "chopper_enabled", None) is True:
+            return "Enabled (readiness unknown)"
+        if getattr(status, "chopper_spinning", None) is False:
+            return "Enabled (not spinning)"
+        if at_target is False:
+            return "Running (outside target tolerance)"
+        if at_target is True:
+            return "Running (at target)"
+        return "Active"
+
+    @staticmethod
     def __format_target_status(state) -> str:
         if state is None:
             return "Unknown"
@@ -484,7 +532,7 @@ class ExposureControllerGUI():
                 except Exception:
                     laser_status = None
             if laser_status is not None:
-                chopper_text = self.__format_active_status(laser_status.chopper_on, laser_status.chopper_starting_up, "Starting Up")
+                chopper_text = self.__format_chopper_status(laser_status)
             self.__status_chopper_value.config(text=chopper_text)
 
         if self.__status_chopper_phase_value is not None:
@@ -536,7 +584,8 @@ class ExposureControllerGUI():
             self.__root.after(self.LIVE_STATUS_UPDATE_MS, self.__update_live_status)
 
     def __get_acquisition_status(self) -> dict | None:
-        status_value = self.__acquisition_status_kv.value if self.__acquisition_status_kv is not None else None
+        status_kv = getattr(self, "_ExposureControllerGUI__acquisition_status_kv", None)
+        status_value = status_kv.value if status_kv is not None else None
         try:
             status_payload = bytes(status_value) if isinstance(status_value, list) else status_value
             status = json.loads(bytes(status_payload).decode("utf-8")) if status_payload is not None else None
@@ -625,11 +674,11 @@ class ExposureControllerGUI():
         target_value = self.__target_input.get()
         target_type = self.__target_type_var.get()
         if target_type == "time":
-            settings["target_time"] = target_value
             settings["target_dose"] = "0"  # Default value
+            settings["target_time"] = target_value
         else:
-            settings["target_dose"] = target_value
             settings["target_time"] = "0"  # Default value
+            settings["target_dose"] = target_value
 
         # Operator
         settings["operator"] = self.__operator_combo.get()
@@ -654,6 +703,16 @@ class ExposureControllerGUI():
 
         settings["calibration_profile_id"] = ""
         settings["calibration_revision"] = "0"
+        control_source = self.__configured_source()
+        bindings = getattr(self, "_ExposureControllerGUI__source_calibrations", ())
+        control_binding = next((item for item in bindings if item.source_key == control_source), None)
+        if control_binding is not None:
+            settings["calibration_profile_id"] = str(control_binding.profile_id)
+            settings["calibration_revision"] = str(control_binding.revision)
+        elif not bindings and getattr(self, "_ExposureControllerGUI__pending_legacy_calibration", None):
+            profile_id, revision = self.__pending_legacy_calibration
+            settings["calibration_profile_id"] = str(profile_id)
+            settings["calibration_revision"] = str(revision)
 
         return settings
 
@@ -663,8 +722,21 @@ class ExposureControllerGUI():
         if self.__settings_locked:
             self.__automation_lock_text.set(self.__settings_lock_reason)
             return
+        self.__sync_initial_calibration()
+        try:
+            selected = self.__selected_source_configuration()
+            self.__validate_source_configuration(selected)
+        except ValueError as exc:
+            messagebox.showerror("Exposure Controller", str(exc), parent=self.__root)
+            return
         settings = self.__get_current_settings()
-        self.__exp_ctl.do_update_settings(settings)
+
+        def applied():
+            self.__applied_source_configuration = selected
+            self.__pending_legacy_calibration = None
+            self.__exp_itf.set_run_tags(source_configuration_run_tags(selected.calibrations, selected.primary_source))
+
+        self.__exp_ctl.do_update_settings(settings, on_applied=applied)
 
     @staticmethod
     def __settings_to_bytes(settings: dict[str, str]) -> bytes:
@@ -693,7 +765,7 @@ class ExposureControllerGUI():
         combobox.set(value)
 
     def __migrate_legacy_calibration(self, profile_id, revision) -> None:
-        if self.__source_calibrations:
+        if self.__applied_source_configuration is not None:
             return
         try:
             normalized_profile_id = uuid.UUID(str(profile_id))
@@ -702,25 +774,116 @@ class ExposureControllerGUI():
             return
         if revision < 1:
             return
-        status = self.__get_acquisition_status() or {}
-        source_key = SourceKey(
-            str(status.get("configured_source_kind") or RED_PITAYA_SOURCE_KIND),
-            str(status.get("configured_source_id") or RED_PITAYA_SOURCE_ID),
-        )
+        self.__pending_legacy_calibration = (normalized_profile_id, revision)
+        source_key = self.__configured_source()
+        if source_key is None:
+            if not self.__source_calibrations:
+                self.__source_calibration_text.set("Waiting for the configured acquisition source.")
+            return
         binding = SourceCalibrationBinding(
             source_key.source_kind,
             source_key.source_id,
             normalized_profile_id,
             revision,
         )
-        self.__source_calibrations = (binding,)
-        self.__primary_source = source_key
-        self.__source_calibration_text.set(
-            source_calibration_summary(self.__source_calibrations, self.__primary_source)
-        )
+        self.__applied_source_configuration = SourceConfiguration((binding,), source_key)
+        if not self.__source_calibrations:
+            self.__source_calibrations = (binding,)
+            self.__primary_source = source_key
+            self.__source_calibration_text.set(source_calibration_summary((binding,), source_key))
         self.__exp_itf.set_run_tags(
-            source_configuration_run_tags(self.__source_calibrations, self.__primary_source)
+            source_configuration_run_tags((binding,), source_key)
         )
+        self.__pending_legacy_calibration = None
+
+    def __configured_source(self) -> SourceKey | None:
+        status = self.__get_acquisition_status() or {}
+        try:
+            return SourceKey(status.get("configured_source_kind"), status.get("configured_source_id"))
+        except ValueError:
+            return None
+
+    def __read_initial_value(self, target, key):
+        """Poll retained transaction handles without blocking DDS or Tk."""
+        if self.__subsystem is None:
+            return None
+        identity = target, key
+        pending = self.__initial_read_handles.get(identity)
+        if pending is None:
+            try:
+                handle = self.__subsystem.get_kv(target, key, client.KVP_RET_HANDLE)
+            except OSError:
+                return None
+            if handle is None:
+                return None
+            pending = handle, time.monotonic()
+            self.__initial_read_handles[identity] = pending
+        handle, started = pending
+        if handle.get_state() == client.TRANSOP_STATE_PENDING:
+            if time.monotonic() - started >= 5.0:
+                self.__initial_read_handles.pop(identity)
+            return None
+        self.__initial_read_handles.pop(identity)
+        return handle.get_value() if handle.get_state() == client.TRANSOP_STATE_OK else None
+
+    def __sync_initial_calibration(self) -> None:
+        """Apply asynchronous settings/source discovery only on the Tk thread."""
+        if not self.__initial_settings_loaded:
+            payload = self.__read_initial_value(uuids.UUID_EXPOSURE_CONTROLLER, b"settings")
+            if payload is not None:
+                try:
+                    settings = ExposureSettings.decode(bytes(payload).decode("utf-8"))
+                except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
+                    pass
+                else:
+                    self.__initial_settings_loaded = True
+                    self.__migrate_legacy_calibration(settings.get_calibration_profile_id(), settings.get_calibration_revision())
+        if self.__pending_legacy_calibration is not None:
+            self.__migrate_legacy_calibration(*self.__pending_legacy_calibration)
+
+    def __sync_initial_queue(self) -> None:
+        if self.__initial_queue_loaded:
+            return
+        payload = self.__read_initial_value(uuids.UUID_EXPERIMENT_QUEUE_CONTROLLER, b"queue")
+        if payload is None:
+            return
+        try:
+            items = self.__decode_queue_blob(payload)
+        except (AssertionError, TypeError, ValueError, UnicodeDecodeError):
+            return
+        self.__queue_list = items
+        self.__initial_queue_loaded = True
+        self.__refresh_queue_listbox()
+
+    def __selected_source_configuration(self) -> SourceConfiguration:
+        if not self.__source_calibrations or self.__primary_source is None:
+            raise ValueError("Select acquisition sources and their calibrations in Configure & Queue, then Apply Settings.")
+        return SourceConfiguration(self.__source_calibrations, self.__primary_source)
+
+    def __validate_source_configuration(self, configuration: SourceConfiguration) -> None:
+        source = self.__configured_source()
+        if source is None:
+            raise ValueError("Waiting for the configured acquisition source. Retry when acquisition status is available.")
+        if configuration.calibration_for(source) is None:
+            raise ValueError(
+                f"No calibration is selected for configured acquisition source {source.source_kind}/{source.source_id}. "
+                "Add its calibration in Configure & Queue, then Apply Settings."
+            )
+        repository = CalibrationRepository(self.__data_path)
+        try:
+            for binding in configuration.calibrations:
+                if repository.get(binding.profile_id, binding.revision) is None:
+                    raise ValueError(f"Calibration {binding.profile_id} revision {binding.revision} is not available. "
+                                     "Select an available calibration in Configure & Queue, then Apply Settings.")
+        finally:
+            repository.close()
+
+    def __validate_start(self) -> None:
+        self.__sync_initial_calibration()
+        selected = self.__selected_source_configuration()
+        self.__validate_source_configuration(selected)
+        if selected != self.__applied_source_configuration:
+            raise ValueError("Acquisition source or calibration changes have not been applied. Click Apply Settings before starting.")
 
     def __sync_settings_from_experiment(self):
         exp = self.__exp_itf.get_experiment()
@@ -1019,6 +1182,9 @@ class ExposureControllerGUI():
             self.__sync_settings_from_experiment()
 
         automation_owner = self.__exp_itf.get_automation_owner()
+        self.__configuration_state_text.set(
+            exposure_configuration_state(self.__exp_itf.get_experiment_uuid(), automation_owner)
+        )
         should_lock = has_experiment or automation_owner is not None
         if has_experiment:
             reason = "Settings locked while an exposure is active."
@@ -1033,7 +1199,7 @@ class ExposureControllerGUI():
             self.__set_settings_controls_enabled(not should_lock)
 
     def initialize_component(self):
-        live_metrics = ttk.Frame(self.__root, padding=(18, 8))
+        live_metrics = ttk.Frame(self.__live_root, padding=(18, 8))
         live_metrics.pack(fill=tk.X, padx=10, pady=(0, 2))
         live_metrics.columnconfigure(0, weight=1, uniform="exposure-live-dose")
         live_metrics.columnconfigure(2, weight=1, uniform="exposure-live-dose")
@@ -1052,11 +1218,9 @@ class ExposureControllerGUI():
         ttk.Label(rate_metric, textvariable=self.__live_dose_rate_text, font=("TkDefaultFont", 30, "bold")).pack(anchor=tk.W)
         ttk.Label(rate_metric, textvariable=self.__live_dose_rate_window_text).pack(anchor=tk.W, pady=(2, 0))
 
-        # Main container with two sections: canvas and settings
-        main_container = ttk.Frame(self.__root)
+        main_container = ttk.Frame(self.__live_root)
         main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        # Left side: Sample visualization canvas
         stage_container = ttk.LabelFrame(main_container, text="Sample selection")
         stage_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         stage_container.columnconfigure(0, weight=1)
@@ -1065,9 +1229,24 @@ class ExposureControllerGUI():
         self.__canvas = tk.Canvas(stage_container, width=500, height=300, bg="white")
         self.__canvas.grid(row=0, column=0, sticky=tk.NSEW, padx=4, pady=4)
 
-        queue_section = ttk.LabelFrame(stage_container, text="Experiment Queue")
-        queue_section.grid(row=1, column=0, sticky=tk.EW, padx=4, pady=(0, 4))
+        configuration_header = ttk.Frame(self.__configuration_root, padding=(14, 8))
+        configuration_header.pack(fill=tk.X)
+        ttk.Label(configuration_header, text="EXPOSURE STATE", font=("TkDefaultFont", 9, "bold")).pack(
+            side=tk.LEFT,
+            padx=(0, 12),
+        )
+        ttk.Label(configuration_header, textvariable=self.__configuration_state_text).pack(side=tk.LEFT)
+
+        configuration_container = ttk.Frame(self.__configuration_root)
+        configuration_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        configuration_container.columnconfigure(0, weight=3)
+        configuration_container.columnconfigure(1, weight=2)
+        configuration_container.rowconfigure(0, weight=1)
+
+        queue_section = ttk.LabelFrame(configuration_container, text="Experiment Queue")
+        queue_section.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 5))
         queue_section.columnconfigure(0, weight=1)
+        queue_section.rowconfigure(1, weight=1)
 
         queue_info = ttk.Frame(queue_section)
         queue_info.grid(row=0, column=0, sticky=tk.EW, padx=6, pady=(6, 2))
@@ -1080,11 +1259,12 @@ class ExposureControllerGUI():
         self.__queue_status_label.grid(row=1, column=0, sticky=tk.W)
 
         queue_body = ttk.Frame(queue_section)
-        queue_body.grid(row=1, column=0, sticky=tk.EW, padx=6, pady=(0, 6))
+        queue_body.grid(row=1, column=0, sticky=tk.NSEW, padx=6, pady=(0, 6))
         queue_body.columnconfigure(0, weight=1)
+        queue_body.rowconfigure(0, weight=1)
 
-        self.__queue_listbox = tk.Listbox(queue_body, height=8)
-        self.__queue_listbox.grid(row=0, column=0, sticky=tk.EW)
+        self.__queue_listbox = tk.Listbox(queue_body, height=16)
+        self.__queue_listbox.grid(row=0, column=0, sticky=tk.NSEW)
 
         queue_buttons = ttk.Frame(queue_body)
         queue_buttons.grid(row=0, column=1, sticky=tk.NS, padx=(8, 0))
@@ -1102,8 +1282,8 @@ class ExposureControllerGUI():
         right_container = ttk.Frame(main_container)
         right_container.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
 
-        settings_container = ttk.LabelFrame(right_container, text="Experiment Settings")
-        settings_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+        settings_container = ttk.LabelFrame(configuration_container, text="Experiment Settings")
+        settings_container.grid(row=0, column=1, sticky=tk.NSEW, padx=(5, 0))
 
         status_container = ttk.LabelFrame(right_container, text="Current Status")
         status_container.pack(side=tk.RIGHT, fill=tk.Y, expand=False)
@@ -1379,9 +1559,12 @@ class ExposureControllerGUI():
         self.__root.after(50, self.redraw_gui)
 
     def sync_settings(self):
-        self.__sync_settings_from_run_state()
-
-        self.__root.after(500, self.sync_settings)
+        try:
+            self.__sync_initial_calibration()
+            self.__sync_initial_queue()
+            self.__sync_settings_from_run_state()
+        finally:
+            self.__root.after(500, self.sync_settings)
     
 
 

@@ -12,6 +12,8 @@ import segment_bytes
 
 import ipi_ecs.core.tcp as tcp
 import ipi_ecs.dds.client as client
+from ipi_ecs.dds.resource_session import ResourceSession
+from ipi_ecs.dds.command_watchdog import CommandHeartbeat
 import ipi_ecs.dds.magics as magics
 import ipi_ecs.dds.subsystem as subsystem
 import ipi_ecs.dds.types as types
@@ -38,6 +40,14 @@ class TargetClient:
 
         self.__did_config = False
         self.__subsystem = None
+        self.__operator_session = None
+        self.__activity_session = None
+        self.__heartbeat_lock = threading.RLock()
+        self.__heartbeat_nonce = None
+        self.__heartbeat_sequence = 0
+        self.__heartbeat_last = 0.0
+        self.__heartbeat_pending = False
+        self.__heartbeat_kv = None
 
         self.__current_state = None
         self.__motion_state = None
@@ -77,6 +87,10 @@ class TargetClient:
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
         self.__subsystem = handle
+        self.__operator_session = ResourceSession(handle, [(UUID_TARGET_CONTROLLER, b"control")],
+                                                 mode=b"operator", purpose="Target operator controls")
+        self.__heartbeat_kv = handle.add_remote_kv(UUID_TARGET_CONTROLLER,
+            subsystem.KVDescriptor(types.ByteTypeSpecifier(), b"control_heartbeat", False, False, True))
 
         self.__status_kv = handle.add_remote_kv(UUID_TARGET_CONTROLLER, subsystem.KVDescriptor(types.VectorTypeSpecifier(types.ByteTypeSpecifier(), 2), b"status", True, True, False))
         self.__status_kv.on_new_data_received(self.__on_status_update)
@@ -172,7 +186,7 @@ class TargetClient:
     
     def set_profile(self, profile: TargetMotionProfile, config: TargetMotionConfig) -> mt_events.Awaiter:
         if self.__profile_kv is not None:
-            awaiter = self.__profile_kv.try_set(segment_bytes.encode([profile.encode(), config.encode()]))
+            awaiter = self.__operator_session.set(self.__profile_kv, segment_bytes.encode([profile.encode(), config.encode()]))
 
             if awaiter is not None:
                 awaiter.then(lambda _: self.__set_profile_cache(profile, config))
@@ -188,43 +202,101 @@ class TargetClient:
     
     def start_motion(self):
         if self.__start_event_sender is not None:
-            return self.__start_event_sender.call(bytes(), []).after()
+            if self.__activity_session is not None and self.__activity_session.get_state() in ("invalid", "released", "failed"):
+                self.__activity_session.close()
+                self.__activity_session = None
+            if self.__activity_session is None:
+                self.__activity_session = ResourceSession(self.__subsystem, [(UUID_TARGET_CONTROLLER, b"control")],
+                                                         mode=b"activity", purpose="Manual target motion")
+            session = self.__activity_session
+            value, _, reason = wait_for(session.acquire(), 10.0)
+            if value is None:
+                raise RuntimeError(f"Target activity ownership failed: {reason}")
+            with self.__heartbeat_lock:
+                nonce = self.__heartbeat_nonce = uuid.uuid4()
+                self.__heartbeat_sequence = 0
+                self.__heartbeat_pending = True
+                self.__heartbeat_last = time.monotonic()
+            try:
+                value, _, reason = wait_for(session.set(self.__heartbeat_kv, CommandHeartbeat(nonce, 0).encode()), 5.0)
+                if value != magics.OP_OK:
+                    raise RuntimeError(f"Target activity heartbeat was rejected: {reason}")
+            except Exception:
+                self.__heartbeat_nonce = None
+                session.close()
+                raise
+            finally:
+                self.__heartbeat_pending = False
+            return self.__activity_session.call(self.__start_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
         
         return None
     
     def stop_motion(self):
+        self.__heartbeat_nonce = None
         if self.__stop_event_sender is not None:
-            return self.__stop_event_sender.call(bytes(), []).after()
+            session = (self.__activity_session if self.__activity_session is not None and self.__activity_session.is_active()
+                       else self.__operator_session)
+            result = session.call(self.__stop_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
+            if self.__activity_session is not None:
+                retiring = self.__activity_session
+                self.__activity_session = None
+                result.then(lambda _event: retiring.release(reason=b"Manual target motion stopped")).catch(
+                    lambda *args, **kwargs: retiring.release(reason=b"Manual target stop failed"))
+            return result
         
         return None
+
+    def refresh_control_authority(self):
+        """Refresh only this client's manual activity from its responsive UI loop."""
+        with self.__heartbeat_lock:
+            session, nonce = self.__activity_session, self.__heartbeat_nonce
+            now = time.monotonic()
+            if (session is None or not session.is_active() or nonce is None
+                    or self.__heartbeat_pending or now - self.__heartbeat_last < 0.3):
+                return
+            self.__heartbeat_sequence += 1
+            self.__heartbeat_last = now
+            self.__heartbeat_pending = True
+            payload = CommandHeartbeat(nonce, self.__heartbeat_sequence).encode()
+            def done(_result):
+                with self.__heartbeat_lock:
+                    if self.__heartbeat_nonce == nonce:
+                        self.__heartbeat_pending = False
+            def failed(*args, **kwargs):
+                with self.__heartbeat_lock:
+                    if self.__heartbeat_nonce == nonce:
+                        self.__heartbeat_nonce = None
+                        self.__heartbeat_pending = False
+                self.__logger.log("Target manual activity heartbeat was lost; an explicit Start is required.", level="WARNING")
+            session.set(self.__heartbeat_kv, payload).then(done).catch(failed)
     
     def set_start_position(self):
         if self.__set_start_event_sender is not None:
-            return self.__set_start_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__set_start_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
         
         return None
     
     def set_current_position(self, position: float):
         if self.__set_position_event_sender is not None:
-            return self.__set_position_event_sender.call(position, []).after()
+            return self.__operator_session.call(self.__set_position_event_sender, position, target=[UUID_TARGET_CONTROLLER]).after()
         
         return None
     
     def home(self):
         if self.__home_event_sender is not None:
-            return self.__home_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__home_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
         
         return None
 
     def reset_motion(self):
         if self.__reset_event_sender is not None:
-            return self.__reset_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__reset_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
 
         return None
 
     def clear_error(self):
         if self.__clear_error_event_sender is not None:
-            return self.__clear_error_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__clear_error_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
 
         return None
 
@@ -232,7 +304,7 @@ class TargetClient:
         if self.__jog_kv is None:
             return False
 
-        awaiter = self.__jog_kv.try_set([float(lin_speed), float(rot_speed)])
+        awaiter = self.__operator_session.set(self.__jog_kv, [float(lin_speed), float(rot_speed)])
         if awaiter is None:
             return False
 
@@ -244,13 +316,13 @@ class TargetClient:
 
     def set_offset_here(self):
         if self.__set_offset_here_event_sender is not None:
-            return self.__set_offset_here_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__set_offset_here_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
 
         return None
 
     def clear_offset(self):
         if self.__clear_offset_event_sender is not None:
-            return self.__clear_offset_event_sender.call(bytes(), []).after()
+            return self.__operator_session.call(self.__clear_offset_event_sender, bytes(), target=[UUID_TARGET_CONTROLLER]).after()
 
         return None
 
@@ -333,6 +405,10 @@ class TargetClient:
         return self.__run and self.__client.ok()
 
     def close(self):
+        self.__heartbeat_nonce = None
+        for session in (self.__activity_session, self.__operator_session):
+            if session is not None:
+                session.close()
         self.__client.close()
         self.__logger_sock.close()
 
@@ -587,6 +663,7 @@ def main(args: argparse.Namespace):
 
     try:
         while m_client.ok() and m_cli.ok():
+            m_client.refresh_control_authority()
             time.sleep(0.1)
 
     except KeyboardInterrupt:

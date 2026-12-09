@@ -965,9 +965,21 @@ class DummyOscilloscope(OscilloscopeStream):
         except (AttributeError, TypeError, ValueError):
             return False
 
+        chopper_ready = getattr(status, "chopper_at_target", None)
+        if chopper_ready is None:
+            # Older status publishers used chopper_on to mean ready for sync.
+            # An explicit enable readback with unknown readiness must fail closed.
+            chopper_ready = (
+                status.chopper_on
+                if getattr(status, "chopper_enabled", None) is None
+                else False
+            )
+
         return (
             status.laser_on
             and status.chopper_on
+            and chopper_ready
+            and getattr(status, "chopper_connected", None) is not False
             and not status.laser_warming_up
             and not status.chopper_starting_up
             and abs(open_phase - preinit_phase) > self.PHASE_EPSILON
@@ -1243,6 +1255,11 @@ class DataReader:
         return None
 
 class OscilloscopeSubsystem(exp_client.ExperimentClient):
+    OWNERSHIP_MIGRATION_REASON = (
+        b"The legacy oscilloscope exposure service does not support activity ownership. "
+        b"Use EUV Acquisition Controller or the Siglent recorder."
+    )
+
     def __init__(self, scope: OscilloscopeStream):
         self.STEP_DOSE_TGT = 1.0 # mJ/cm2, start stepping once dose is within this range of target
         self.__out_queue = queue.Queue()
@@ -1622,7 +1639,21 @@ class OscilloscopeSubsystem(exp_client.ExperimentClient):
         self.__stop_experiment_event_sender = sh.add_event_provider(f"stop_exposure".encode("utf-8"))
         self.__do_timed_exposure_event = sh.add_event_provider(b"laser_do_timed_exposure")
 
-        self._setup_subsystem(sh)
+        self.__setup_legacy_lifecycle(sh)
+
+    def __setup_legacy_lifecycle(self, sh):
+        # The old step-dose procedure commands the laser from a second owner.
+        # Reject lifecycle entry explicitly until it is moved into orchestration;
+        # registering the old handlers would accept a run that cannot operate it.
+        for event in (b"can_begin_exposure", b"preinit_exposure", b"init_exposure", b"stopped_exposure"):
+            sh.add_event_handler(event).on_called(self.__reject_legacy_lifecycle)
+        sh.add_kv_handler(b"exp_state").on_get(
+            lambda _requester: (magics.TRANSOP_STATE_OK,
+                                segment_bytes.encode([b"\x00", self.OWNERSHIP_MIGRATION_REASON]))
+        ).set_type(types.ByteTypeSpecifier())
+
+    def __reject_legacy_lifecycle(self, _requester, _payload, handle):
+        handle.fail(self.OWNERSHIP_MIGRATION_REASON)
 
     def _can_start(self, settings: ExposureSettings, state: RunState) -> tuple[bool, bytes]:
         print("Started exposure with UUID: ", state.get_uuid())

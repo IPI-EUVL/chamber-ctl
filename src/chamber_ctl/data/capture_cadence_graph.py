@@ -17,6 +17,7 @@ import h5py
 import numpy as np
 import portalocker
 
+from chamber_ctl.data.calibration import SourceKey
 from chamber_ctl.data.capture_cadence import (
     CadenceQuality,
     GapConfidence,
@@ -169,15 +170,29 @@ def _capture_session(entry: Any, resources: dict[str, str]) -> tuple[uuid.UUID, 
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CaptureCadenceGraphValidationError("Capture-session provenance is invalid JSON.") from exc
-    expected = {
+    required = {
         "session_id",
         "calibration_profile_id",
         "calibration_revision",
         "calibration_hash",
         "chopper_frequency_hz",
     }
-    if not isinstance(value, dict) or set(value) != expected:
+    source_fields = {"role", "source_kind", "source_id"}
+    allowed = required | source_fields | {"primary_source"}
+    if not isinstance(value, dict) or not required.issubset(value) or not set(value).issubset(allowed):
         raise CaptureCadenceGraphValidationError("Capture-session provenance has unknown or missing fields.")
+    present_source_fields = set(value) & source_fields
+    if present_source_fields and present_source_fields != source_fields:
+        raise CaptureCadenceGraphValidationError("Capture-session provenance has incomplete source identity.")
+    try:
+        if present_source_fields:
+            if value["role"] != "authoritative":
+                raise ValueError("Capture-session role must be authoritative.")
+            SourceKey(value["source_kind"], value["source_id"])
+        if "primary_source" in value:
+            SourceKey.from_dict(value["primary_source"])
+    except ValueError as exc:
+        raise CaptureCadenceGraphValidationError(f"Capture-session source provenance is invalid: {exc}") from exc
     try:
         session_id = uuid.UUID(str(value["session_id"]))
         chopper_frequency_hz = float(value["chopper_frequency_hz"])
