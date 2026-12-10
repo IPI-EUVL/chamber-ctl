@@ -8,6 +8,7 @@ import pytest
 import chamber_ctl.subsystems.laser as laser
 import chamber_ctl.subsystems.sample_motion as sample
 import chamber_ctl.subsystems.target_controller as target
+from chamber_ctl.subsystems import ljs_target_motion, wf_laser
 
 
 SIMULATION_DEFAULTS = laser.LaserDefaults(
@@ -159,8 +160,8 @@ def isolated_provider_constructors(inert_backends, monkeypatch, tmp_path):
     logger = SimpleNamespace(log=lambda *args, **kwargs: None)
     for module in (laser, sample, target):
         monkeypatch.setattr(module, "LogClient", lambda *args, **kwargs: logger)
-    monkeypatch.setattr(laser, "WFLaserSyncProvider", physical)
-    monkeypatch.setattr(target, "LJSerialTargetMotion", physical, raising=False)
+    monkeypatch.setattr(wf_laser, "WFLaserSyncProvider", physical)
+    monkeypatch.setattr(ljs_target_motion, "LJSerialTargetMotion", physical)
     monkeypatch.setattr(sample, "PiStageController", physical)
     monkeypatch.setattr(sample, "StepperClient", physical)
     monkeypatch.setattr(target.TargetController, "_TargetController__load_profile", lambda self: None)
@@ -212,7 +213,8 @@ def test_physical_construction_failure_never_falls_back_to_mock(isolated_provide
     def unavailable(*_args, **_kwargs):
         raise ConnectionError("Physical device unavailable")
 
-    monkeypatch.setattr(module, driver, unavailable)
+    driver_module = {laser: wf_laser, target: ljs_target_motion}.get(module, module)
+    monkeypatch.setattr(driver_module, driver, unavailable)
     monkeypatch.setattr(laser, "DummyLaserSyncProvider", lambda *_a: pytest.fail("Implicit laser mock fallback"))
     monkeypatch.setattr(target, "MockTargetMotion", lambda *_a: pytest.fail("Implicit target mock fallback"))
     monkeypatch.setattr(sample, "MockStageController", lambda *_a: pytest.fail("Implicit stage mock fallback"))
@@ -224,8 +226,8 @@ def test_physical_construction_failure_never_falls_back_to_mock(isolated_provide
 def test_physical_factories_preserve_driver_arguments(monkeypatch):
     expected, config, logger, client = object(), object(), object(), object()
     calls = []
-    monkeypatch.setattr(laser, "WFLaserSyncProvider", lambda: expected)
-    monkeypatch.setattr(target, "LJSerialTargetMotion", lambda *args, **kwargs: calls.append((args, kwargs)) or expected)
+    monkeypatch.setattr(wf_laser, "WFLaserSyncProvider", lambda: expected)
+    monkeypatch.setattr(ljs_target_motion, "LJSerialTargetMotion", lambda *args, **kwargs: calls.append((args, kwargs)) or expected)
     monkeypatch.setattr(sample, "StepperClient", lambda *args: calls.append(args) or client)
     monkeypatch.setattr(sample, "PiStageController", lambda *args: calls.append(args) or expected)
 

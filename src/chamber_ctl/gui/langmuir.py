@@ -17,7 +17,7 @@ from ipi_ecs.db.db_library import Library
 from ipi_ecs.dds import client, magics, subsystem, types
 from ipi_ecs.gui.experiment_controller_gui import ExperimentInterface
 
-from chamber_ctl import ECS_IP
+from chamber_ctl import ECS_IP, ECS_PORT
 from chamber_ctl.data.langmuir_preview import LangmuirPreview
 from chamber_ctl.gui.langmuir_preview import LangmuirPhosphor
 from chamber_ctl.gui.acquisition import diagnostic_calibration_options
@@ -356,7 +356,8 @@ class LangmuirControllerGUI:
         self._root = root
         self._own_window = own_window
         self._interface = interface if interface is not None else ExperimentInterface(
-            "langmuir", UUID_LANGMUIR_CONTROLLER, exp_settings_type=LangmuirSettings)
+            "langmuir", UUID_LANGMUIR_CONTROLLER, exp_settings_type=LangmuirSettings,
+            dds_ip=ECS_IP, dds_port=ECS_PORT)
         self._status_interface = status_interface if status_interface is not None else LangmuirStatusInterface()
         self._closed = False
         self._close_result = None

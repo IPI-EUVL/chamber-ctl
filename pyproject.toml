@@ -4,22 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ipi-chamber-ctl"
-version = "0.1.5"
-description = "IPI EUVL chamber control system"
+version = "0.1.6"
+description = "IPI chamber remote clients, experiment library, and optional hardware services"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "pyserial>=3.5,<4",
-  "ipi-ecs>=0.1.9",
+  "ipi-ecs>=0.1.10",
+  "segment-bytes",
+  "mt-events>=0.1.2",
+  "platformdirs>=4.2",
   "prompt_toolkit>=3.0",
   "numpy>=2.4.0",
   "h5py>=3.11",
-  "ipi-euv-acquisition>=0.1.11",
+  "ipi-euv-acquisition[storage]>=0.1.11",
   "matplotlib>=3.8",
   "plotly>=5.24",
   "portalocker>=4.1,<5",
-  "pyvisa>=1.16.0",
-  "scipy>=1.17.0"
 ]
 
 license = { text = "MIT" }
@@ -36,6 +36,10 @@ chamber-lifecycle-manager = "chamber_ctl.services.lifecycle_manager_service:main
 chamber-ctl = "chamber_ctl.cli.main:main"
 chamber-siglent-recorder = "chamber_ctl.subsystems.siglent_observer:main"
 chamber-vacuum-alarm = "chamber_ctl.gui.vacuum_alarm:main"
+chamber-setup = "chamber_ctl.cli.setup:main"
+chamber-gui = "chamber_ctl.cli.client:main"
+chamber-browser = "chamber_ctl.cli.browser:launch"
+chamber-install-check = "chamber_ctl.cli.install_check:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -43,7 +47,21 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+chamber_ctl = ["examples/*.ipynb"]
+
 [project.optional-dependencies]
+hardware = [
+  "ipi-ecs[win]>=0.1.10; sys_platform == 'win32'",
+  "pyserial>=3.5,<4",
+  "pyvisa>=1.16.0",
+  "pyvisa-py>=0.7",
+  "scipy>=1.17.0",
+]
+notebook = [
+  "jupyterlab>=4.4,<5",
+  "ipykernel>=6.29,<8",
+]
 dev = [
   "pytest>=8",
   "ruff>=0.6",

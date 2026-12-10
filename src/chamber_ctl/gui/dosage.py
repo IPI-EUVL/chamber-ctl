@@ -19,6 +19,7 @@ import ipi_ecs.dds.magics as magics
 
 from ipi_ecs.logging.client import LogClient
 from chamber_ctl import ECS_IP, ECS_PORT
+from chamber_ctl.config import resolve_library_path
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.interfaces.scope_interface import PhosphorScopeTk
 from chamber_ctl.subsystems.oscilloscope import calculate_dose_of_experiment, DataReader, calculate_dose_of_segment
@@ -26,8 +27,8 @@ from chamber_ctl.data.dose_analysis import load_hdf5_snapshot_pulses
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader
 
 class PulseDosageDisplay:
-    __PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, data_path=None):
+        self.__PATH = str(resolve_library_path(data_path, must_exist=False))
         self.__run = True
         self.__remote_kv = None
 
@@ -36,7 +37,7 @@ class PulseDosageDisplay:
 
         self.__logger_sock = tcp.TCPClientSocket()
 
-        self.__logger_sock.connect(("127.0.0.1", 11751))
+        self.__logger_sock.connect((ECS_IP, 11751))
         self.__logger_sock.start()
 
         self.__logger = LogClient(self.__logger_sock, origin_uuid=c_uuid)

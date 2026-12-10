@@ -26,8 +26,17 @@ from ipi_ecs.logging.client import LogClient
 from ipi_ecs.dds.command_watchdog import CommandWatchdog
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.laser_provider import LaserSyncProvider, LaserSyncProviderStatus
-from chamber_ctl.subsystems.wf_laser import WFLaserSyncProvider
 from euv_acquisition.timing import LaserTimingState
+
+
+def __getattr__(name):
+    # Retain the historical provider export without loading device drivers for
+    # remote clients that only need LaserSyncStatus and the DDS interface.
+    if name == "WFLaserSyncProvider":
+        from chamber_ctl.subsystems.wf_laser import WFLaserSyncProvider
+        return WFLaserSyncProvider
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 class DummyLaserSyncProvider:
     def __init__(self, laser_warmup_time=5, chopper_startup_time=5, chopper_settling_time=5):
@@ -327,6 +336,17 @@ class LaserSyncStatus:
         return status
 
 def create_hardware_provider() -> LaserSyncProvider:
+    try:
+        from chamber_ctl.subsystems.wf_laser import WFLaserSyncProvider
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"serial", "pyvisa"}:
+            raise
+        raise ModuleNotFoundError(
+            'Local laser hardware requires device drivers. Install them with '
+            'python -m pip install "ipi-chamber-ctl[hardware]".',
+            name=exc.name,
+        ) from exc
+
     return WFLaserSyncProvider()
 
 def create_simulated_provider() -> LaserSyncProvider:

@@ -16,7 +16,8 @@ from ipi_ecs.logging.client import LogClient
 from ipi_ecs.gui.experiment_controller_gui import ExperimentInterface, ExperimentControllerGUI
 from ipi_ecs.cli.captive_cli import wait_for
 
-from chamber_ctl import ECS_IP
+from chamber_ctl import ECS_IP, ECS_PORT
+from chamber_ctl.config import resolve_library_path
 from chamber_ctl.data.calibration import (
     CalibrationRepository,
     SourceCalibrationBinding,
@@ -58,9 +59,11 @@ class ExposureControllerGUI():
         own_window: bool = True,
         source_options_provider: Callable[[], Iterable[SourceKey]] | None = None,
         configuration_root=None,
+        data_path=None,
     ):
         self.__own_window = own_window
-        self.__exp_itf = ExperimentInterface("exposure", UUID_EXPOSURE_CONTROLLER, exp_settings_type=ExposureSettings)
+        self.__exp_itf = ExperimentInterface("exposure", UUID_EXPOSURE_CONTROLLER,
+            exp_settings_type=ExposureSettings, dds_ip=ECS_IP, dds_port=ECS_PORT)
         self.__root = root
         if configuration_root is None:
             workspace = ttk.Notebook(root)
@@ -82,7 +85,7 @@ class ExposureControllerGUI():
         self.__sample_type_options = []
         self.__operator_options = []
         
-        self.__data_path = os.path.join(os.environ["EUVL_PATH"], "datasets")
+        self.__data_path = str(resolve_library_path(data_path, must_exist=False))
         self.__presets = SettingsPresets(self.__data_path)
         self.__source_calibration_options = {}
         self.__source_calibrations: tuple[SourceCalibrationBinding, ...] = ()
@@ -131,7 +134,7 @@ class ExposureControllerGUI():
 
         self.__logger_sock = TCPClientSocket()
 
-        self.__logger_sock.connect(("127.0.0.1", 11751))
+        self.__logger_sock.connect((ECS_IP, 11751))
         self.__logger_sock.start()
 
         self.__logger = LogClient(self.__logger_sock, origin_uuid=c_uuid)

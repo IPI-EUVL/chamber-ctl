@@ -1,8 +1,8 @@
-import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from chamber_ctl.subsystems.settings_presets import SettingsPresets
+from chamber_ctl.config import resolve_library_path
 
 
 class PresetListFrame(ttk.LabelFrame):
@@ -93,8 +93,7 @@ class SettingsPresetsGUI:
 		self.__root = root
 		self.__own_window = own_window
 
-		if data_path is None:
-			data_path = os.path.join(os.environ["EUVL_PATH"], "datasets")
+		data_path = str(resolve_library_path(data_path, must_exist=False))
 
 		self.__presets = SettingsPresets(data_path)
 		self.__status_var = tk.StringVar(value="Ready.")

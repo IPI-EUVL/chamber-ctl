@@ -29,7 +29,16 @@ from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, R
 
 from chamber_ctl.subsystems import uuids
 from chamber_ctl.subsystems.target_motion import TargetMotion, TargetMotionConfig, TargetMotionProfile, MotionSegment, MotionState
-from chamber_ctl.subsystems.ljs_target_motion import LJSerialTargetMotion
+
+
+def __getattr__(name):
+    # Shared motion state stays importable on remote clients; only an explicit
+    # request for the physical provider loads serial/LabJack support.
+    if name == "LJSerialTargetMotion":
+        from chamber_ctl.subsystems.ljs_target_motion import LJSerialTargetMotion
+        return LJSerialTargetMotion
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 class MockTargetMotion(TargetMotion):
     def __init__(self, config: TargetMotionConfig = None):
@@ -154,6 +163,17 @@ class MockTargetMotion(TargetMotion):
         self.set_raw_position(0.0, 0.0)
     
 def create_hardware_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:
+    try:
+        from chamber_ctl.subsystems.ljs_target_motion import LJSerialTargetMotion
+    except ModuleNotFoundError as exc:
+        if exc.name != "serial":
+            raise
+        raise ModuleNotFoundError(
+            'Local target-motion hardware requires device drivers. Install them with '
+            'python -m pip install "ipi-chamber-ctl[hardware]".',
+            name=exc.name,
+        ) from exc
+
     return LJSerialTargetMotion(config, logger, port="COM3")
 
 def create_simulated_provider(config: TargetMotionConfig, logger: LogClient | None) -> TargetMotion:

@@ -24,7 +24,6 @@ import numpy as np
 import segment_bytes
 #matplotlib.use("TkAgg")
 
-from scipy import signal
 from datetime import datetime
 
 from ipi_ecs.core.daemon import StopFlag, Daemon
@@ -1011,6 +1010,8 @@ class DummyOscilloscope(OscilloscopeStream):
 
         t_square += rand_off_t
         if self.__is_transmitting():
+            from scipy import signal
+
             V = ((signal.square(t_square, 0.1) + 1.0) / 2.0) * 0.4
             V += rand_off_v
         else:

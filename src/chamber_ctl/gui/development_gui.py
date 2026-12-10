@@ -5,7 +5,6 @@ import threading
 import time
 import tkinter as tk
 import uuid
-import os
 from tkinter import ttk, messagebox
 
 import ipi_ecs.core.tcp as tcp
@@ -17,6 +16,7 @@ from ipi_ecs.cli.captive_cli import wait_for
 from ipi_ecs.core import daemon
 from ipi_ecs.logging.client import LogClient
 
+from chamber_ctl import ECS_IP
 from chamber_ctl.subsystems import uuids
 
 
@@ -28,9 +28,6 @@ def _fmt_timestamp(ts) -> str:
 	except (TypeError, ValueError):
 		return str(ts)
 	
-ECS_IP = os.environ.get("ECS_HOST", "127.0.0.1")
-
-
 class DevelopmentMetricsDDSClient:
 	def __init__(self):
 		self.__run = True

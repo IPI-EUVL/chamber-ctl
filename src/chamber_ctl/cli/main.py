@@ -3,6 +3,8 @@ import argparse
 from chamber_ctl.cli.acquisition import add_parser as add_acquisition_parser
 from chamber_ctl.cli.calibration import add_parser as add_calibration_parser
 from chamber_ctl.cli.browser import add_parser as add_browser_parser
+from chamber_ctl.cli.client import add_parser as add_client_parser
+from chamber_ctl.cli.setup import add_parser as add_setup_parser
 
 
 def experiments_main(args):
@@ -21,6 +23,8 @@ def main():
     add_acquisition_parser(subparsers)
     add_calibration_parser(subparsers)
     add_browser_parser(subparsers)
+    add_client_parser(subparsers)
+    add_setup_parser(subparsers)
 
     args = parser.parse_args()
     

@@ -399,7 +399,7 @@ class LaserSyncTestGUI:
         c_uuid = uuid.uuid4()
 
         self.__logger_sock = tcp.TCPClientSocket()
-        self.__logger_sock.connect(("127.0.0.1", 11751))
+        self.__logger_sock.connect((ECS_IP, 11751))
         self.__logger_sock.start()
 
         self.__logger = LogClient(self.__logger_sock, origin_uuid=c_uuid)

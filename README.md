@@ -1,7 +1,148 @@
 # IPI Chamber Control
 
-Process-computer control software for the IPI EUV chamber. The package provides
-the chamber subsystems, command-line tools, and the central Tk GUI.
+Remote clients, experiment analysis, and hardware services for the IPI EUV chamber.
+The default package includes the central Tk GUI, the writable experiment browser,
+and the numerical data API. Hardware dependencies are opt-in.
+
+## Install on an analysis or remote-control computer
+
+On Windows, start with Git and Python 3.11+ installed, including Python's Tcl/Tk
+component. Download the `install` directory (or the small **IPI-Client-Setup** ZIP)
+and double-click **Setup.cmd**. Keep its four files together. Setup creates a
+private virtual environment, obtains the IPI packages from Git, and installs
+their third-party dependencies from the Python package index. It uses uv when
+available and otherwise installs uv into a private tools environment.
+
+On first setup, select the **datasets directory containing `library.sqlite3`**,
+such as the locally synced library on Box. The optional ECS hostname/IP is only
+needed for remote chamber operation. If repository access requires authentication,
+Git must already have access using the user's normal Git credentials.
+
+Setup creates desktop shortcuts for **IPI LP Notebooks**, **IPI Experiment Browser**,
+**IPI Chamber Control**, and **Update IPI Client**. Jupyter uses the environment's **IPI LP analysis**
+kernel. The experiment browser retains metadata/tag editing and saving analysis
+revisions. Raw LP readers and numerical analysis are available from the same
+environment. No manual venv activation, administrator rights, or machine-wide
+environment variables are required. Installation and updates require network access.
+
+The default installation folder is `%LOCALAPPDATA%\IPI\ChamberClient`, usually
+`C:\Users\YourName\AppData\Local\IPI\ChamberClient`. This is a per-user location;
+the installer does not require a `C:\euvl` directory. The Python environment lives
+under `environments\client`, and notebooks live separately in `Notebooks`.
+An existing installation from the earlier bundled installer reuses its environment.
+Setup keeps its update scripts and requirements inside the installation folder,
+so the original download can be removed after installation.
+
+Close the client GUIs and Jupyter before updating, then double-click **Update IPI
+Client** or rerun **Setup.cmd**. Updates fetch the current Git revisions, reinstall
+the IPI packages even when their version numbers are unchanged, and update their
+dependencies in the same environment. Saved settings, notebooks and unrelated
+additional packages are retained. Ordinary daily launchers do not update packages.
+Use `Configure-Library.cmd` in the installation folder to change the library or host.
+
+Client preferences are stored in the platform's user configuration directory as
+`chamber-ctl/client.json`. Explicit command arguments take precedence over existing
+`EUVL_PATH`/`ECS_HOST` settings, which take precedence over saved preferences.
+`EUVL_PATH` remains the **parent** of `datasets` for existing chamber installations;
+`--data-path` and saved preferences identify the **datasets directory itself**.
+An optional `CHAMBER_CTL_CONFIG` points at a separate preferences file. The public
+remote launcher uses the standard ECS service ports.
+
+For an existing Python environment, the package options are:
+
+| Installation | Functionality |
+| --- | --- |
+| `ipi-chamber-ctl` | Remote GUIs, writable experiment browser, NumPy/HDF5 readers and analysis |
+| `ipi-chamber-ctl[notebook]` | Core plus JupyterLab and ipykernel |
+| `ipi-chamber-ctl[hardware]` | Core plus serial/VISA, legacy simulator SciPy, and Windows service support |
+
+The Python minimum is 3.11, matching NumPy 2.4's supported interpreters. GUI use
+requires a Python build with Tcl/Tk. The Windows installer checks the selected Python.
+The physical sample-stage package and vendor runtimes such as LabJack LJM remain
+separate device-specific installations; remote clients do not require them.
+
+The standard requirements file can also be used directly in an existing virtual
+environment; it contains ordinary Python Git requirements:
+
+```powershell
+python -m pip install --upgrade -r install/client-requirements.txt
+```
+
+The installer additionally refreshes and reinstalls the IPI packages to pick up
+new commits with unchanged package versions. After installing:
+
+```powershell
+chamber-setup
+chamber-browser --type langmuir
+chamber-gui --host 192.168.1.100
+chamber-install-check --notebook
+```
+
+The setup command can also run without dialogs:
+
+```powershell
+chamber-setup --data-path 'C:\Users\YourName\Box\EUVL\datasets' --host 192.168.1.100
+```
+
+`chamber-install-check` exercises a temporary synthetic library, HDF5 waveform
+round-trip, NumPy current conversion, GUI imports and Tk plotting without contacting
+chamber services. If a library is configured, the check opens that library read-only;
+this does not change the browser's editing capabilities. `--notebook` additionally
+checks JupyterLab/ipykernel, and `--no-gui` permits a headless data-only check.
+
+## Start an LP analysis notebook
+
+Setup places **LP_Data_Quickstart.ipynb** in the installation's `Notebooks`
+directory. Open **IPI LP Notebooks**, open that notebook in JupyterLab, and use
+the **IPI LP analysis** kernel. Run the cells from the top with Shift+Enter.
+The notebook prints its Python executable and resolved library path first.
+
+The walkthrough uses `ExperimentReader` to query and list LP runs, lets you
+select one by row or UUID, and uses `iter_langmuir_waveforms` to read a capture.
+It exposes ordinary NumPy arrays for sample times, raw channel voltages,
+capture timestamps and converted probe current. Recorded voltage waveforms are
+available when that channel was captured. The optional final cell loads all
+captures in the selected run, preserving each capture's own time axis.
+
+Leave `DATA_PATH = None` to use the configured library, or set it to an explicit
+datasets directory. Edit `QUERY` for name/date/tag filters, then select a run.
+The walkthrough reads the library without modifying it. The separate experiment
+browser retains its normal editing capabilities. Array rows are waveform records;
+a hardware-averaged record can represent multiple contributing pulses.
+
+The template is included in the Python package, so Git updates deliver its latest
+version. Setup copies it only when that notebook filename is absent and preserves
+any existing copy and your edits. To obtain another fresh copy, choose a different
+output directory with `python -m chamber_ctl.cli.examples --output <directory>`
+using the client environment's Python.
+
+For an isolated installer test on a development machine, pass both `-InstallDir`
+and `-ConfigPath` to give the test its own environment and preferences. Use
+`-NoShortcuts -NoLaunch` to avoid replacing the normal desktop shortcuts or opening
+Jupyter automatically. `-RequirementsPath` can select local source directories
+for chamber/ECS while their packaging changes are still uncommitted. Launch
+`Open-LP-Notebooks.cmd` inside that test installation when ready.
+
+## Git sources and installer maintenance
+
+`install/client-requirements.txt` selects the IPI repositories and branches:
+chamber and ECS use `main`, acquisition uses `master`, and `segment_bytes` and
+`mt_events` use `main`. Push fixes to the selected branches, then run Update IPI
+Client on the analysis computer. A new ZIP is not required for ordinary package
+fixes. Only committed remote revisions are installed; another computer's local
+working-tree changes are never included.
+
+Requirements may use a branch, tag or commit when a different revision is needed.
+Advanced setup options include `-InstallDir`,
+`-PythonExe`, `-RequirementsPath`, `-DataPath`, `-EcsHost`, `-ConfigPath`,
+`-NoShortcuts`, and `-NoLaunch`. A custom requirements file is retained for later
+updates. `installed-requirements.txt` records the installed versions and Git commit
+IDs for troubleshooting.
+
+Keep the environment outside the synced data folder. Virtual environments should
+be recreated by setup when moving to another computer, rather than copied. To
+distribute the installer initially, ZIP the four files in `install`; no wheels,
+Python runtime or package release build is required.
 
 ## Local simulation
 

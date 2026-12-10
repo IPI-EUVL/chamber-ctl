@@ -92,6 +92,7 @@ def test_acquisition_workspace_shares_one_exposure_gui_across_live_and_configura
     monkeypatch.setattr(central_gui, "AcquisitionGUI", build_acquisition)
 
     gui = object.__new__(CentralGUI)
+    gui._CentralGUI__data_path = "configured-library"
     gui._CentralGUI__notebook = root_notebook
     gui._CentralGUI__configured_sources = lambda: ()
     gui._CentralGUI__register_component = lambda *_args: None
@@ -106,7 +107,8 @@ def test_acquisition_workspace_shares_one_exposure_gui_across_live_and_configura
     assert exposure_call["configuration_root"] is workspace.tabs[1][0]
     assert acquisition_call["root"] is workspace.tabs[2][0]
     assert "diagnostic_calibration_provider" not in acquisition_call
-    assert acquisition_call["data_path"] == central_gui.DEFAULT_DATA_PATH
+    assert acquisition_call["data_path"] == "configured-library"
+    assert exposure_call["data_path"] == "configured-library"
 
 
 
@@ -334,6 +336,7 @@ def test_acquisition_workspace_keeps_diagnostic_configuration_independent(monkey
     monkeypatch.setattr(central_gui, "AcquisitionGUI", build_acquisition)
 
     gui = object.__new__(CentralGUI)
+    gui._CentralGUI__data_path = "configured-library"
     gui._CentralGUI__notebook = root_notebook
     gui._CentralGUI__configured_sources = lambda: ()
     gui._CentralGUI__register_component = lambda *_args: None
@@ -350,6 +353,6 @@ def test_acquisition_workspace_keeps_diagnostic_configuration_independent(monkey
     assert acquisition_call == {
         "root": workspace.tabs[-1][0],
         "own_window": False,
-        "data_path": central_gui.DEFAULT_DATA_PATH,
+        "data_path": "configured-library",
     }
     assert len(errors) == (len(workspace.tabs) - 1 if exposure_fails else 0)

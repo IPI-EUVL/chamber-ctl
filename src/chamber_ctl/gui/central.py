@@ -9,6 +9,7 @@ import time
 import threading
 
 from chamber_ctl import ECS_IP
+from chamber_ctl.config import resolve_library_path
 from chamber_ctl.data.calibration import SourceKey
 from chamber_ctl.gui.experiments_gui import ExperimentsGUI
 from chamber_ctl.gui.exposure_controller import ExposureControllerGUI
@@ -28,8 +29,17 @@ from ipi_ecs.core import daemon
 from ipi_ecs.dds import client, subsystem as dds_subsystem
 
 
-DEFAULT_DATA_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
 DEFAULT_EXPERIMENT_NAME = "exposure"
+
+
+def __getattr__(name):
+	# Preserve the historical import for simulation/external launchers, while
+	# resolving configuration only when the path is actually requested.
+	if name == "DEFAULT_DATA_PATH":
+		return str(resolve_library_path(must_exist=False))
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 DEFAULT_LIFECYCLE_UUID = uuid.uuid3(uuid.NAMESPACE_OID, "Lifecycle Manager")
 ACQUISITION_WORKSPACE_TABS = ("Exposure", "Configure & Queue", "Capture Diagnostics")
 CONFIGURED_SOURCE_STATUS_PREFIX = "Configured source: "
@@ -310,8 +320,9 @@ class SubsystemStatusMonitor:
 
 
 class CentralGUI:
-	def __init__(self, root: tk.Tk):
+	def __init__(self, root: tk.Tk, *, data_path=None):
 		self.__root = root
+		self.__data_path = str(resolve_library_path(data_path, must_exist=False))
 		self.__components: list[tuple[str, object, str]] = []
 		self.__known_subsystems = _known_subsystems_from_uuids()
 		self.__status_rows: list[dict] = []
@@ -705,7 +716,7 @@ class CentralGUI:
 	def __build_experiments_tab(self):
 		tab = ttk.Frame(self.__notebook)
 		self.__notebook.add(tab, text="Experiments")
-		db_path = os.path.join(DEFAULT_DATA_PATH, "library.sqlite3")
+		db_path = os.path.join(self.__data_path, "library.sqlite3")
 		if not os.path.isfile(db_path):
 			outer = ttk.Frame(tab, padding=12)
 			outer.pack(fill=tk.BOTH, expand=True)
@@ -717,7 +728,7 @@ class CentralGUI:
 			ttk.Label(outer, text=f"Expected: {db_path}").pack(anchor=tk.W, pady=(4, 0))
 			return
 		try:
-			comp = ExperimentsGUI(tab, DEFAULT_DATA_PATH, DEFAULT_EXPERIMENT_NAME, own_window=False)
+			comp = ExperimentsGUI(tab, self.__data_path, DEFAULT_EXPERIMENT_NAME, own_window=False)
 			self.__register_component("Experiments", comp, "on_close")
 		except Exception as exc:
 			self.__add_error_content(tab, "Experiments", exc)
@@ -740,6 +751,7 @@ class CentralGUI:
 				own_window=False,
 				source_options_provider=self.__configured_sources,
 				configuration_root=configuration_tab,
+				data_path=self.__data_path,
 			)
 			self.__register_component("Acquisition / Exposure", comp, "close")
 		except Exception as exc:
@@ -753,7 +765,7 @@ class CentralGUI:
 			comp = AcquisitionGUI(
 				diagnostics_tab,
 				own_window=False,
-				data_path=DEFAULT_DATA_PATH,
+				data_path=self.__data_path,
 			)
 			self.__register_component("Acquisition / Capture Diagnostics", comp, "close")
 		except Exception as exc:
@@ -765,7 +777,7 @@ class CentralGUI:
 		try:
 			comp = BatchControllerGUI(
 				tab,
-				DEFAULT_DATA_PATH,
+				self.__data_path,
 				own_window=False,
 				source_options_provider=self.__configured_sources,
 			)
@@ -780,7 +792,7 @@ class CentralGUI:
 		tab = ttk.Frame(self.__notebook)
 		self.__notebook.add(tab, text="Settings Presets")
 		try:
-			comp = SettingsPresetsGUI(tab, DEFAULT_DATA_PATH, own_window=False)
+			comp = SettingsPresetsGUI(tab, self.__data_path, own_window=False)
 			self.__register_component("Settings Presets", comp, "close")
 		except Exception as exc:
 			self.__add_error_content(tab, "Settings Presets", exc)
@@ -793,7 +805,7 @@ class CentralGUI:
 		tab = self.__source_tab = ttk.Frame(self.__notebook)
 		self.__notebook.add(tab, text="Source")
 		try:
-			comp = SourceControlGUI(tab, own_window=False, data_path=DEFAULT_DATA_PATH,
+			comp = SourceControlGUI(tab, own_window=False, data_path=self.__data_path,
 				on_open_acquisition=self.__open_diagnostics,
 				on_open_laser=lambda: self.__notebook.select(self.__laser_tab),
 				on_open_vacuum=lambda: self.__notebook.select(self.__vacuum_tab))
@@ -805,7 +817,7 @@ class CentralGUI:
 		tab = ttk.Frame(self.__notebook)
 		self.__notebook.add(tab, text="Langmuir")
 		try:
-			component = LangmuirControllerGUI(tab, own_window=False, data_path=DEFAULT_DATA_PATH)
+			component = LangmuirControllerGUI(tab, own_window=False, data_path=self.__data_path)
 			self.__register_component("Langmuir", component, "close")
 		except Exception as exc:
 			self.__add_error_content(tab, "Langmuir", exc)
@@ -897,9 +909,9 @@ class CentralGUI:
 		finish()
 
 
-def main():
+def main(*, data_path=None):
 	root = tk.Tk()
-	CentralGUI(root)
+	CentralGUI(root, data_path=data_path)
 	root.mainloop()
 
 

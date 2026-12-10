@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import time
 import tkinter as tk
+from typing import TYPE_CHECKING
 
 import numpy as np
 import matplotlib
@@ -12,7 +15,16 @@ from matplotlib.ticker import FuncFormatter
 
 from ipi_ecs.core.daemon import StopFlag, Daemon
 
-from chamber_ctl.subsystems.oscilloscope import OscilloscopeStream, ScopeReader
+if TYPE_CHECKING:
+    from chamber_ctl.subsystems.oscilloscope import OscilloscopeStream
+
+
+def __getattr__(name):
+    if name in {"OscilloscopeStream", "ScopeReader"}:
+        from chamber_ctl.subsystems import oscilloscope
+        return getattr(oscilloscope, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 class PhosphorScopeTk:
     def __init__(
@@ -245,6 +257,8 @@ def __update_thread(phosphor : PhosphorScopeTk, scope: OscilloscopeStream, stop_
 
 
 if __name__ == "__main__":
+    from chamber_ctl.subsystems.oscilloscope import ScopeReader
+
     root = tk.Tk()
     root.title("TkAgg Phosphor Pulse Overlay Demo")
 

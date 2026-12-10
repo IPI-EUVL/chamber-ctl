@@ -1,0 +1,7 @@
+# Install current committed client code. Rerun Setup / Update IPI Client to update.
+# Hardware drivers are intentionally not requested by the analyst installation.
+ipi-chamber-ctl[notebook] @ git+https://github.com/IPI-EUVL/chamber-ctl.git@main
+ipi-ecs @ git+https://github.com/IPI-EUVL/ecs.git@main
+ipi-euv-acquisition[storage] @ git+https://github.com/IPI-EUVL/acquisition.git@master
+segment-bytes @ git+https://github.com/IPI-EUVL/segment_bytes.git@main
+mt-events @ git+https://github.com/IPI-EUVL/mt_events.git@main

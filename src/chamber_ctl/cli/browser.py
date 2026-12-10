@@ -2,28 +2,34 @@
 from __future__ import annotations
 
 import argparse
-import os
-from pathlib import Path
+import sys
+from chamber_ctl.config import resolve_library_path
 
 
 def add_parser(subparsers):
     parser = subparsers.add_parser("browse", help="Open the offline experiment browser and analysis tools.")
-    parser.add_argument("--type", choices=("exposure", "langmuir"), default="exposure",
-                        dest="experiment_type", help="Experiment type shown initially.")
-    parser.add_argument("--data-path", help="Library directory; defaults to EUVL_PATH/datasets.")
+    add_arguments(parser)
     parser.set_defaults(func=main)
 
 
+def add_arguments(parser):
+    parser.add_argument("--type", choices=("exposure", "langmuir"), default="exposure",
+                        dest="experiment_type", help="Experiment type shown initially.")
+    parser.add_argument("--data-path", help="Datasets directory; defaults to EUVL_PATH/datasets or the saved library.")
+
+
 def data_path(value):
-    if value:
-        path = Path(value).expanduser()
-    elif os.environ.get("EUVL_PATH"):
-        path = Path(os.environ["EUVL_PATH"]) / "datasets"
-    else:
-        raise ValueError("Set EUVL_PATH or provide --data-path to the experiment library.")
-    if not (path / "library.sqlite3").is_file():
-        raise ValueError(f"No experiment library found at {path}.")
-    return path
+    return resolve_library_path(value)
+
+
+def launch():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_arguments(parser)
+    arguments = sys.argv[1:]
+    # Keep the older `python -m ...browser browse ...` spelling working too.
+    if arguments[:1] == ["browse"]:
+        arguments = arguments[1:]
+    return main(parser.parse_args(arguments))
 
 
 def main(args=None):
@@ -45,4 +51,4 @@ def main(args=None):
 
 
 if __name__ == "__main__":
-    main()
+    launch()
