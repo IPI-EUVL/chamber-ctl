@@ -101,8 +101,17 @@ The walkthrough uses `ExperimentReader` to query and list LP runs, lets you
 select one by row or UUID, and uses `iter_langmuir_waveforms` to read a capture.
 It exposes ordinary NumPy arrays for sample times, raw channel voltages,
 capture timestamps and converted probe current. Recorded voltage waveforms are
-available when that channel was captured. The optional final cell loads all
-captures in the selected run, preserving each capture's own time axis.
+available when that channel was captured. It also loads saved chamber pressure
+and calibrated EUV intensity into NumPy arrays, with host timestamps, units and
+per-observation statuses. These series use a common elapsed-time origin but are
+not pulse-aligned; warnings and missing-data gaps remain visible.
+
+The conditions cell uses `load_langmuir_run(...).conditions`, including pressure
+fallbacks for older captures. This reads every capture in the selected run and
+may download many files from Box; set `LOAD_CONDITIONS = False` to skip that step
+and keep the default waveform read to one capture. Optional plots show one
+waveform and the pressure/EUV histories. The optional final cell loads all raw
+captures into memory, preserving each capture's own time axis.
 
 Leave `DATA_PATH = None` to use the configured library, or set it to an explicit
 datasets directory. Edit `QUERY` for name/date/tag filters, then select a run.
@@ -120,7 +129,7 @@ For an isolated installer test on a development machine, pass both `-InstallDir`
 and `-ConfigPath` to give the test its own environment and preferences. Use
 `-NoShortcuts -NoLaunch` to avoid replacing the normal desktop shortcuts or opening
 Jupyter automatically. `-RequirementsPath` can select local source directories
-for chamber/ECS while their packaging changes are still uncommitted. Launch
+for testing local chamber/ECS changes. Launch
 `Open-LP-Notebooks.cmd` inside that test installation when ready.
 
 ## Git sources and installer maintenance
